@@ -1,0 +1,533 @@
+import AVFoundation
+import CaptureKit
+import CoreAudio
+import PatterCore
+
+struct Caption: Identifiable {
+    struct ID: Hashable {
+        let source, epoch, segment: UInt64
+    }
+    let id: ID
+    let sourceID: UInt64
+    let source: String
+    let start: UInt64
+    let end: UInt64
+    let text: String
+    let translation: String?
+    var speakerTurns: [SpeakerTurn] = []
+    var languages: [String] = []
+    var timelineOrigin: UInt64? = nil
+}
+
+enum PipelineEvent {
+    case started(UInt64, UInt64, String)
+    case stopped(UInt64, UInt64?)
+    case caption(Caption)
+    case preview(Caption)
+    case emptyFinal(Caption.ID)
+    case issue(String)
+    case sessionFailure(String)
+    case powerMode(CaptionPowerMode)
+}
+
+enum CaptionPowerMode: String {
+    case normal, lowPower, hot
+
+    static func current() -> Self {
+        let system = ProcessInfo.processInfo
+        if system.thermalState == .critical || system.thermalState == .serious { return .hot }
+        return system.isLowPowerModeEnabled ? .lowPower : .normal
+    }
+
+    func allowsDraft(last: UInt64?, now: UInt64) -> Bool {
+        switch self {
+        case .normal: return true
+        case .hot: return false
+        case .lowPower:
+            guard let last else { return true }
+            return now - last >= 3_000_000_000
+        }
+    }
+}
+
+/// A file can wait on the decoder without losing its original media time.
+/// Only read another bounded chunk when the preceding finals have been claimed.
+final class FileFeed {
+    private let file: FileAudioTrack
+    private var cursor: UInt64 = 0
+
+    init(_ file: FileAudioTrack) { self.file = file }
+
+    func advance(core: OpaquePointer, id: UInt64, epoch: UInt64, now: UInt64) throws -> Bool {
+        var stats = PatterSourceStats()
+        guard patter_core_stats(core, id, epoch, &stats) else { throw PatterError("File source expired") }
+        guard stats.ready_segments == 0 else { return false }
+        let pcm = try file.readDue(nowNS: now)
+        if !pcm.isEmpty {
+            guard pcm.withUnsafeBufferPointer({
+                patter_core_push(core, id, epoch, cursor, file.startNS + cursor * 62_500, $0.baseAddress, $0.count)
+            }) else { throw PatterError("File audio clock rejected") }
+            cursor += UInt64(pcm.count)
+        }
+        if file.isFinished && !patter_core_flush(core, id, epoch) { throw PatterError("File source expired") }
+        return file.isFinished
+    }
+}
+
+protocol ProcessAudioInput: AnyObject {
+    var failure: AudioCaptureError? { get }
+    func read(maxFrames: Int, channel: Int) -> CapturedPCM?
+    func discardChannel(_ channel: Int)
+    func stop()
+}
+extension ProcessAudioCapture: ProcessAudioInput {}
+
+struct ProcessAudioLane {
+    // Keep both channel identifiers exactly representable in SQLite and JSON.
+    static let rightChannelBase: UInt64 = 1 << 48
+    let id: UInt64
+    let channel: Int?
+
+    static func lanes(for object: UInt32, stereo: Bool) -> [Self] {
+        let id = UInt64(object)
+        if stereo { return [Self(id: id, channel: 0), Self(id: rightChannelBase | id, channel: 1)] }
+        return [Self(id: id, channel: nil)]
+    }
+
+    func name(_ source: String) -> String {
+        guard let channel else { return source }
+        return source + " · " + (channel == 0 ? l("Left", "左声道") : l("Right", "右声道"))
+    }
+}
+
+private final class InputTrack {
+    let name: String
+    let timelineOrigin: UInt64
+    private(set) var epoch: UInt64
+    let capture: ProcessAudioInput?
+    let file: FileFeed?
+    let speakerChannel: Int?
+    var eof: Date?
+    private var converter: AVAudioConverter?
+    private var outputStart: UInt64 = 0
+    private var expectedInput: UInt64?
+    var reportedLoss: UInt64 = 0
+    var lastDraftAt: UInt64?
+    private(set) var speakerScope = UUID().uuidString
+    private(set) var earliestHostTime: UInt64 = 0
+    var route = InferenceRoute.local
+    var runner: RoutedInferenceWorker?
+
+    init(name: String, epoch: UInt64, capture: ProcessAudioInput, channel: Int?, origin: UInt64) {
+        self.name = name
+        timelineOrigin = origin
+        self.epoch = epoch
+        self.capture = capture
+        file = nil
+        speakerChannel = channel
+    }
+
+    init(name: String, epoch: UInt64, file: FileAudioTrack) {
+        self.name = name
+        timelineOrigin = file.startNS
+        self.epoch = epoch
+        self.file = FileFeed(file)
+        speakerChannel = file.channel
+        capture = nil
+    }
+
+    func turns(for result: InferenceResult, start: UInt64, end: UInt64) -> [SpeakerTurn] {
+        guard let channel = speakerChannel, let text = result.text, !text.isEmpty else { return result.speakerTurns ?? [] }
+        return [SpeakerTurn(start: 0, end: Double(end - start) / 1e9, speakers: [channel + 1],
+                            text: text, language: result.language, translation: result.translation)]
+    }
+
+    func changeRoute(_ route: InferenceRoute, epoch: UInt64) {
+        self.route = route
+        self.epoch = epoch
+        speakerScope = UUID().uuidString
+        earliestHostTime = AudioGetCurrentHostTime()
+        converter?.reset()
+        expectedInput = nil
+        reportedLoss = 0
+        lastDraftAt = nil
+    }
+
+    func resample(_ chunk: CapturedPCM) throws -> (UInt64, [Float]) {
+        if let expectedInput, expectedInput != chunk.sampleStart {
+            converter?.reset()
+            let gap = chunk.sampleStart > expectedInput ? chunk.sampleStart - expectedInput : 0
+            outputStart += max(1, UInt64(Double(gap) * 16000 / chunk.sampleRate))
+        }
+        expectedInput = chunk.sampleStart + UInt64(chunk.samples.count)
+        let start = outputStart
+        if chunk.sampleRate == 16_000 {
+            outputStart += UInt64(chunk.samples.count)
+            return (start, chunk.samples)
+        }
+        if converter == nil {
+            guard let input = AVAudioFormat(standardFormatWithSampleRate: chunk.sampleRate, channels: 1),
+                  let output = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1),
+                  let resampler = AVAudioConverter(from: input, to: output) else {
+                throw PatterError(l("Unsupported audio format.", "不支持的音频格式。"))
+            }
+            resampler.primeMethod = .none
+            converter = resampler
+        }
+        let resampler = converter!
+        let capacity = AVAudioFrameCount(ceil(Double(chunk.samples.count) * 16000 / chunk.sampleRate)) + 128
+        guard let input = AVAudioPCMBuffer(pcmFormat: resampler.inputFormat, frameCapacity: AVAudioFrameCount(chunk.samples.count)),
+              let output = AVAudioPCMBuffer(pcmFormat: resampler.outputFormat, frameCapacity: capacity) else {
+            throw PatterError(l("Audio buffer unavailable.", "音频缓冲不可用。"))
+        }
+        input.frameLength = input.frameCapacity
+        chunk.samples.withUnsafeBufferPointer {
+            input.floatChannelData![0].update(from: $0.baseAddress!, count: $0.count)
+        }
+        var provided = false
+        var error: NSError?
+        let status = resampler.convert(to: output, error: &error) { _, flag in
+            if provided { flag.pointee = .noDataNow; return nil }
+            provided = true
+            flag.pointee = .haveData
+            return input
+        }
+        if status == .error { throw error ?? PatterError(l("Resampling failed.", "音频重采样失败。")) as NSError }
+        outputStart += UInt64(output.frameLength)
+        return (start, Array(UnsafeBufferPointer(start: output.floatChannelData![0], count: Int(output.frameLength))))
+    }
+}
+
+/// Owns tap lifecycle and the Rust session on one serial queue, outside the HAL callback.
+final class LivePipeline {
+    private let queue = DispatchQueue(label: "app.patter.capture-consumer", qos: .userInitiated)
+    private let core = patter_core_new()!
+    private let executable: URL
+    private let startupTimeout: TimeInterval
+    private let readPowerMode: () -> CaptionPowerMode
+    private var powerMode = CaptionPowerMode.normal
+    private var nextPowerCheck: UInt64 = 0
+    private let prepareCapture: (AudioProcessSource, CaptureCancellation, Bool) throws -> ProcessAudioInput
+    private var tracks: [UInt64: InputTrack] = [:]
+    private struct PendingSource {
+        let token: UUID
+        let cancellation: CaptureCancellation
+        var route: InferenceRoute
+    }
+    private var pending: [UInt64: PendingSource] = [:]
+    private let preparation: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "app.patter.tap-preparation"
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
+    private struct ActiveRequest {
+        let token: UUID
+        let start: Date
+    }
+    private var busy = [UInt64: ActiveRequest]()
+    private var target: String?
+    private var modelRoot: URL?
+    private var timer: DispatchSourceTimer?
+    var onEvent: ((PipelineEvent) -> Void)?
+
+    init(executable: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/patter-mlx-worker"),
+         startupTimeout: TimeInterval = 20,
+         readPowerMode: @escaping () -> CaptionPowerMode = CaptionPowerMode.current,
+         prepareCapture: @escaping (AudioProcessSource, CaptureCancellation, Bool) throws -> ProcessAudioInput = {
+             try ProcessAudioCapture(sources: [$0], cancellation: $1, stereo: $2)
+         }) {
+        self.executable = executable
+        self.startupTimeout = startupTimeout
+        self.readPowerMode = readPowerMode
+        self.prepareCapture = prepareCapture
+    }
+
+    deinit { patter_core_free(core) }
+
+    func start(_ sources: [AudioProcessSource], models: URL, translation: String?,
+               routes: [UInt64:InferenceRoute] = [:], stereoSources: Set<UInt32> = []) {
+        queue.async { [self] in
+            if tracks.isEmpty && pending.isEmpty { modelRoot = models; target = translation }
+            for source in sources {
+                let stereo = stereoSources.contains(source.id)
+                let lanes = ProcessAudioLane.lanes(for: source.id, stereo: stereo)
+                let possible = ProcessAudioLane.lanes(for: source.id, stereo: true)
+                guard possible.allSatisfy({ tracks[$0.id] == nil && pending[$0.id] == nil }) else { continue }
+                let token = UUID()
+                let cancellation = CaptureCancellation()
+                for lane in lanes {
+                    pending[lane.id] = PendingSource(token: token, cancellation: cancellation, route: routes[UInt64(source.id)] ?? .local)
+                }
+                queue.asyncAfter(deadline: .now() + startupTimeout) { [weak self] in
+                    guard let self else { return }
+                    let waiting = lanes.filter { self.pending[$0.id]?.token == token }
+                    guard !waiting.isEmpty else { return }
+                    for lane in waiting { self.remove(lane.id) }
+                    self.emit(.sessionFailure(source.name + " · " + l("Core Audio did not finish starting. Check system audio recording access and retry.",
+                                                                       "Core Audio 启动超时。请检查系统音频录制权限后重试。")))
+                }
+                preparation.addOperation { [self] in
+                    guard !cancellation.isCancelled else { return }
+                    let outcome = Result { try prepareCapture(source, cancellation, stereo) }
+                    queue.async { [self] in
+                        var requests = [(ProcessAudioLane, InferenceRoute)]()
+                        for lane in lanes where pending[lane.id]?.token == token {
+                            if let entry = pending.removeValue(forKey: lane.id) { requests.append((lane, entry.route)) }
+                        }
+                        guard !requests.isEmpty else {
+                            if case .success(let tap) = outcome { tap.stop() }
+                            return
+                        }
+                        switch outcome {
+                        case .success(let tap):
+                            let origin = DispatchTime.now().uptimeNanoseconds
+                            // A lane may have been stopped while its sibling was starting.
+                            for lane in lanes where !requests.contains(where: { $0.0.id == lane.id }) {
+                                tap.discardChannel(lane.channel ?? 0)
+                            }
+                            for (lane, route) in requests {
+                                let epoch = patter_core_start(core, lane.id)
+                                guard epoch != 0 else {
+                                    tap.discardChannel(lane.channel ?? 0)
+                                    emit(.stopped(lane.id, nil))
+                                    emit(.issue(source.name + " · " + l("Source could not start.", "来源启动失败。")))
+                                    continue
+                                }
+                                let track = InputTrack(name: lane.name(source.name), epoch: epoch, capture: tap,
+                                                       channel: lane.channel, origin: origin)
+                                track.route = route
+                                tracks[lane.id] = track
+                                emit(.started(lane.id, epoch, track.name))
+                            }
+                            if requests.contains(where: { tracks[$0.0.id] != nil }) { beginPolling() } else { tap.stop() }
+                        case .failure(let error):
+                            for (lane, _) in requests { emit(.stopped(lane.id, nil)) }
+                            reportCaptureFailure(error, source: source.name)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func startFile(_ url: URL, id: UInt64, models: URL, translation: String?, route: InferenceRoute = .local,
+                   channel: Int? = nil, startNS: UInt64? = nil) {
+        queue.async { [self] in
+            do {
+                if tracks.isEmpty && pending.isEmpty { modelRoot = models; target = translation }
+                let file = try FileAudioTrack(url: url, startNS: startNS ?? DispatchTime.now().uptimeNanoseconds, channel: channel)
+                let epoch = patter_core_start(core, id)
+                guard epoch != 0 else { throw PatterError("Could not start file source") }
+                let base = url.deletingPathExtension().lastPathComponent
+                let name = base + (channel.map { " · " + l("Channel", "声道") + " " + String($0 + 1) } ?? "")
+                tracks[id] = InputTrack(name: name, epoch: epoch, file: file)
+                tracks[id]?.route = route
+                emit(.started(id, epoch, name))
+                beginPolling()
+            } catch {
+                emit(.stopped(id, nil)); emit(.issue(error.localizedDescription))
+            }
+        }
+    }
+
+    private func beginPolling() {
+        guard timer == nil else { return }
+        let pulse = DispatchSource.makeTimerSource(queue: queue)
+        pulse.schedule(deadline: .now(), repeating: .milliseconds(35), leeway: .milliseconds(5))
+        pulse.setEventHandler { [weak self] in self?.tick() }
+        timer = pulse
+        pulse.resume()
+    }
+
+    /// Discard work authorized for the old destination. Independent tracks keep
+    /// their clocks, buffers and in-flight requests.
+    func changeRoutes(_ updates: [UInt64: InferenceRoute]) {
+        queue.async { [self] in
+            for (id, route) in updates {
+                if pending[id] != nil {
+                    pending[id]?.route = route
+                    continue
+                }
+                guard let track = tracks[id] else { continue }
+                busy.removeValue(forKey: id)
+                track.runner?.stop()
+                track.runner = nil
+                _ = patter_core_stop(core, id, track.epoch)
+                let epoch = patter_core_start(core, id)
+                guard epoch != 0 else {
+                    remove(id)
+                    emit(.issue(track.name + " · " + l("Could not switch device.", "无法切换推理设备。")))
+                    continue
+                }
+                track.changeRoute(route, epoch: epoch)
+                emit(.started(id, epoch, track.name))
+            }
+        }
+    }
+
+    func stop(_ id: UInt64) { queue.async { self.remove(id) } }
+    func stopAll() { queue.async { self.removeAll() } }
+    func shutdown() { queue.sync { removeAll() } }
+    private func removeAll() {
+        for id in Set(tracks.keys).union(pending.keys) { remove(id) }
+    }
+
+    /// On return, affected rings discard input, queued models are cancelled
+    /// and callbacks from retired epochs can no longer publish.
+    func exclude(_ ids: Set<UInt64>) { queue.sync { ids.forEach(remove) } }
+
+    private func reportCaptureFailure(_ error: Error, source: String) {
+        let message = source + " · " + error.localizedDescription
+        if let failure = error as? AudioCaptureError, case .permission = failure {
+            let taps = tracks.compactMap { $0.value.capture == nil ? nil : $0.key }
+            for id in Set(taps).union(pending.keys) { remove(id) }
+            emit(.sessionFailure(message))
+        } else { emit(.issue(message)) }
+    }
+
+    private func remove(_ id: UInt64) {
+        if let preparation = pending.removeValue(forKey: id) {
+            if !pending.values.contains(where: { $0.token == preparation.token }) { preparation.cancellation.cancel() }
+            emit(.stopped(id, nil))
+        }
+        guard let track = tracks.removeValue(forKey: id) else { return }
+        _ = patter_core_stop(core, id, track.epoch)
+        if let tap = track.capture {
+            if tracks.values.contains(where: { $0.capture === tap }) { tap.discardChannel(track.speakerChannel ?? 0) }
+            else { tap.stop() }
+        }
+        busy.removeValue(forKey: id)
+        track.runner?.stop()
+        track.runner = nil
+        if tracks.isEmpty {
+            timer?.cancel()
+            timer = nil
+            nextPowerCheck = 0
+            if powerMode != .normal { powerMode = .normal; emit(.powerMode(.normal)) }
+        }
+        emit(.stopped(id, track.epoch))
+    }
+
+    private func emit(_ event: PipelineEvent) {
+        guard let onEvent else { return }
+        DispatchQueue.main.async { onEvent(event) }
+    }
+
+    private func tick() {
+        for (id, track) in tracks {
+            do {
+                if let failure = track.capture?.failure { throw failure }
+                for _ in 0..<24 {
+                    guard let chunk = track.capture?.read(maxFrames: 4096, channel: track.speakerChannel ?? 0) else {
+                        if let failure = track.capture?.failure { throw failure }
+                        break
+                    }
+                    // HAL may still hold audio captured before the route changed.
+                    guard chunk.hostTime >= track.earliestHostTime else { continue }
+                    let (start, pcm) = try track.resample(chunk)
+                    let time = AudioConvertHostTimeToNanos(chunk.hostTime)
+                    guard pcm.withUnsafeBufferPointer({
+                        patter_core_push(core, id, track.epoch, start, time, $0.baseAddress, $0.count)
+                    }) else { throw PatterError(l("Source clock changed. Restart this source.", "音频时钟已变化，请重新开始该来源。")) }
+                }
+                if let file = track.file, track.eof == nil,
+                   try file.advance(core: core, id: id, epoch: track.epoch, now: DispatchTime.now().uptimeNanoseconds) {
+                    track.eof = Date()
+                }
+                var stats = PatterSourceStats()
+                if patter_core_stats(core, id, track.epoch, &stats) {
+                    if let eof = track.eof, stats.ready_segments == 0, busy[id] == nil, Date().timeIntervalSince(eof) > 3 {
+                        remove(id)
+                        continue
+                    }
+                    let lost = stats.dropped_segments + stats.discontinuities
+                    if lost > track.reportedLoss {
+                        track.reportedLoss = lost
+                        emit(.issue(track.name + " · " + l("Audio gap", "音频有缺口")))
+                    }
+                }
+            } catch {
+                remove(id)
+                reportCaptureFailure(error, source: track.name)
+            }
+        }
+        for (id, job) in busy where Date().timeIntervalSince(job.start) > 120 {
+            let name = tracks[id]?.name ?? ""
+            emit(.issue(name + " · " + l("Inference timed out. Restart this source to retry.", "推理超时，请重新开始此来源。")))
+            remove(id)
+        }
+        // The GPU scheduler has one local child. Independent network stages
+        // can progress while that child is busy, bounded by four source jobs.
+        guard !tracks.isEmpty, busy.count < 4 else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if now >= nextPowerCheck {
+            nextPowerCheck = now + 1_000_000_000
+            let updated = tracks.values.contains { $0.route.asr == nil } ? readPowerMode() : .normal
+            if updated != powerMode { powerMode = updated; emit(.powerMode(updated)) }
+        }
+        let excluded = Array(busy.keys)
+        func next(_ draft: Bool) -> UnsafeMutablePointer<PatterSegment>? {
+            var skipped = excluded
+            if draft && powerMode != .normal {
+                skipped += tracks.compactMap { id, track in
+                    track.route.asr == nil && !powerMode.allowsDraft(last: track.lastDraftAt, now: now) ? id : nil
+                }
+            }
+            return skipped.withUnsafeBufferPointer {
+                patter_core_next_available(core, $0.baseAddress, $0.count, draft)
+            }
+        }
+        let final = next(false)
+        let isDraft = final == nil
+        guard let ptr = final ?? next(true) else { return }
+        defer { patter_segment_free(ptr) }
+        let segment = ptr.pointee
+        let id = segment.source_id, epoch = segment.epoch, start = segment.start_ns, end = segment.end_ns
+        let key = Caption.ID(source: id, epoch: epoch, segment: segment.segment_id)
+        guard let track = tracks[id], let root = modelRoot else { return }
+        track.lastDraftAt = isDraft ? now : nil
+        let name = track.name
+        let token = UUID()
+        if track.runner == nil {
+            track.runner = RoutedInferenceWorker(asr: ModelLibrary.selectedURL(for:"asr", in:root),
+                mt: ModelLibrary.selectedURL(for:"mt", in:root), route:.local,
+                diarizer: ModelLibrary.selectedDiarizer(in:root), executable: executable)
+        }
+        busy[id] = ActiveRequest(token: token, start: Date())
+        let samples = Array(UnsafeBufferPointer(start: segment.samples, count: segment.count))
+        let publishOriginal: (InferenceResult) -> Void = { [weak self] reply in
+            guard let self, let text = reply.text, !text.isEmpty else { return }
+            self.queue.async {
+                guard self.busy[id]?.token == token, patter_core_is_current(self.core, id, epoch) else { return }
+                self.emit(.caption(Caption(id: key, sourceID: id, source: name, start: start, end: end, text: text, translation: nil,
+                                           speakerTurns: track.turns(for: reply, start: start, end: end), languages: reply.languages ?? [],
+                                           timelineOrigin: track.timelineOrigin)))
+            }
+        }
+        track.runner!.run(samples: samples, target: isDraft ? nil : target, sourceID: isDraft || track.speakerChannel != nil ? nil : track.speakerScope,
+                    cacheScope:"\(track.speakerScope):\(key.segment)", isDraft:isDraft,
+                    route: track.route, original: isDraft ? nil : publishOriginal) { [weak self] result in
+            guard let self else { return }
+            self.queue.async {
+                guard self.busy[id]?.token == token else { return }
+                self.busy.removeValue(forKey: id)
+                guard patter_core_is_current(self.core, id, epoch) else { return }
+                switch result {
+                case .success(let reply):
+                    if let text = reply.text, !text.isEmpty {
+                        let line = Caption(id: key, sourceID: id, source: name, start: start, end: end, text: text, translation: reply.translation,
+                                           speakerTurns: track.turns(for: reply, start: start, end: end), languages:reply.languages ?? [],
+                                           timelineOrigin: track.timelineOrigin)
+                        self.emit(isDraft ? .preview(line) : .caption(line))
+                    } else if !isDraft { self.emit(.emptyFinal(key)) }
+                    if !isDraft, self.tracks[id]?.eof != nil { self.tracks[id]?.eof = Date() }
+                    if let why = reply.translationError { self.emit(.issue(name + " · " + why)) }
+                case .failure(let error):
+                    self.emit(.issue(name + " · " + error.localizedDescription))
+                    self.remove(id)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Compare a fixed native two-speaker separator and a diarized baseline on annotated, unmodified AMI room audio."""
+import argparse
+import base64
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import wave
+import xml.etree.ElementTree as ET
+import zipfile
+
+from separation_metrics import baseline_errors, pair_errors, words
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("recording", type=Path, help="official 16 kHz mono WAV, e.g. ES2002a.Array1-01.wav")
+parser.add_argument("manual", type=Path, help="AMI public manual annotation v1.6.2 ZIP")
+parser.add_argument("--worker", required=True, type=Path)
+parser.add_argument("--probe", required=True, type=Path)
+parser.add_argument("--weights", required=True, type=Path)
+parser.add_argument("--asr", type=Path, default=Path.home() / "Library/Application Support/Patter/Models/asr")
+parser.add_argument("--diarization", required=True, type=Path)
+args = parser.parse_args()
+meeting = args.recording.name.split(".")[0]
+width = 8
+maximum_examples = 8
+annotations = []
+with zipfile.ZipFile(args.manual) as manual:
+    for speaker in "ABCD":
+        root = ET.fromstring(manual.read(f"words/{meeting}.{speaker}.words.xml"))
+        for node in root.findall("w"):
+            if node.get("punc") == "true" or not node.text or not words(node.text):
+                continue
+            start, end = float(node.attrib["starttime"]), float(node.attrib["endtime"])
+            if end > start:
+                annotations.append((start, end, speaker, node.text))
+annotations.sort()
+
+
+def windows(duration):
+    # Freeze all selection from human timestamps before running inference. No model output
+    # or source SNR is available during selection. Clips never share reference words.
+    bins = {"overlap":0, "alternating":0}
+    next_free = 0
+    for start in range(0, int(duration)-width, 2):
+        if start < next_free:
+            continue
+        end = start+width
+        rows = [row for row in annotations if row[0]<end and row[1]>start]
+        if any(row[0]<start-0.08 or row[1]>end+0.08 for row in rows):
+            continue
+        speakers = sorted({row[2] for row in rows})
+        if len(speakers)!=2:
+            continue
+        groups = [[row for row in rows if row[2]==speaker] for speaker in speakers]
+        refs = [" ".join(row[3] for row in group) for group in groups]
+        if min(len(words(text)) for text in refs)<3:
+            continue
+        overlap = sum(max(0,min(a[1],b[1],end)-max(a[0],b[0],start)) for a in groups[0] for b in groups[1])
+        category = "overlap" if overlap>=0.75 else "alternating" if overlap<0.05 else None
+        if category is None or bins[category]>=maximum_examples:
+            continue
+        bins[category]+=1
+        next_free=end
+        yield dict(category=category, start=start, end=end, referenceOverlap=round(overlap,3),
+                   referenceWords=sum(len(words(text)) for text in refs), speakers=speakers, reference=refs)
+
+
+def pcm_job(identifier, audio, source=False):
+    row = {"id":identifier, "pcm16Base64":base64.b64encode(audio).decode()}
+    if source:
+        row["sourceID"]=identifier
+    return row
+
+
+def to_pcm16(path, channel):
+    return subprocess.check_output(["ffmpeg","-v","error","-i",str(path),"-af",f"pan=mono|c0=c{channel}",
+                                    "-ac","1","-ar","16000","-f","s16le","pipe:1"])
+
+
+with tempfile.TemporaryDirectory(prefix="patter-ami-meeting-") as tmp:
+    folder=Path(tmp)
+    with wave.open(str(args.recording)) as recording:
+        if recording.getparams()[:3]!=(1,2,16000):
+            parser.error("provide the corpus 16 kHz mono PCM16 recording")
+        cases=list(windows(recording.getnframes()/16000))
+        if not cases:
+            parser.error("no qualifying two-speaker segments")
+        jobs=[]
+        with subprocess.Popen([str(args.probe.resolve()),str(args.weights)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as probe:
+            for i,case in enumerate(cases):
+                recording.setpos(case["start"]*16000)
+                audio=recording.readframes(width*16000)
+                source=folder/f"{i}-in.wav";output=folder/f"{i}-out.wav"
+                with wave.open(str(source),"wb") as clip:
+                    clip.setparams((1,2,16000,0,"NONE",""));clip.writeframes(audio)
+                probe.stdin.write(json.dumps({"input":str(source),"output":str(output)})+"\n");probe.stdin.flush()
+                stats=json.loads(probe.stdout.readline())
+                if stats.get("error"):raise ValueError(stats["error"])
+                case["separatorMs"]=stats["elapsedMs"]
+                jobs.append(pcm_job(f"{i}-mix",audio,True))
+                for channel in (0,1):
+                    jobs.append(pcm_job(f"{i}-{channel}",to_pcm16(output,channel)))
+            probe.stdin.close()
+    cmd=[str(args.worker.resolve()),"--asr",str(args.asr),"--diarization",str(args.diarization)]
+    run=subprocess.run(cmd,input="".join(json.dumps(j)+"\n" for j in jobs),text=True,capture_output=True,check=True,timeout=250)
+    replies={r["id"]:r for r in map(json.loads,run.stdout.splitlines())}
+    if len(replies)!=len(jobs) or any("error" in r for r in replies.values()):raise ValueError("Worker failed")
+    for i,case in enumerate(cases):
+        baseline=replies[f"{i}-mix"]
+        case["detectedOverlap"]=round(sum(turn["end"]-turn["start"] for turn in baseline.get("speakerTurns",[]) if len(turn["speakers"])>1),3)
+        case["monoAttributedErrors"]=baseline_errors(case["reference"],baseline)
+        case["separatedErrors"]=pair_errors(case["reference"],[replies[f"{i}-0"]["text"],replies[f"{i}-1"]["text"]])
+        case["gatedErrors"]=case["separatedErrors"] if case["detectedOverlap"]>=0.32 else case["monoAttributedErrors"]
+        del case["reference"]
+    summary={}
+    for group in ("overlap","alternating"):
+        rows=[r for r in cases if r["category"]==group]
+        count=sum(r["referenceWords"] for r in rows)
+        summary[group]={"windows":len(rows),"referenceWords":count,"enabled":sum(r["detectedOverlap"]>=0.32 for r in rows),
+                        "WERPercent":{key:round(100*sum(r[key] for r in rows)/count,2) if count else None
+                                      for key in ("monoAttributedErrors","separatedErrors","gatedErrors")}}
+    print(json.dumps({"filename":args.recording.name,"recordingSHA256":hashlib.sha256(args.recording.read_bytes()).hexdigest(),
+                      "manualSHA256":hashlib.sha256(args.manual.read_bytes()).hexdigest(),"summary":summary,"cases":cases},indent=2))

@@ -1,0 +1,192 @@
+import AppKit
+import ScreenCaptureKit
+import SwiftUI
+
+/// Render Patter's own settings view for layout review without reading the desktop.
+@MainActor
+enum InterfacePreview {
+    @available(macOS 14.4, *)
+    private static func ownWindowScope(_ window: NSWindow) async throws -> (SCContentFilter, SCStreamConfiguration) {
+        let id = CGWindowID(window.windowNumber)
+        let content = try await SCShareableContent.currentProcess
+        guard let owned = content.windows.first(where: { $0.windowID == id && $0.owningApplication?.processID == getpid() }) else {
+            throw PatterError("The fixture window is unavailable")
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: owned)
+        let configuration = SCStreamConfiguration()
+        let scale = CGFloat(filter.pointPixelScale)
+        configuration.width = max(1, Int((filter.contentRect.width * scale).rounded()))
+        configuration.height = max(1, Int((filter.contentRect.height * scale).rounded()))
+        configuration.showsCursor = false
+        configuration.ignoreShadowsSingleWindow = true
+        return (filter, configuration)
+    }
+
+    @available(macOS 14.4, *)
+    private static func captureOwnWindow(_ window: NSWindow) async throws -> CGImage {
+        let (filter, configuration) = try await ownWindowScope(window)
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+    }
+
+    @available(macOS 14.4, *)
+    private static func renderOwnWindow(_ window: NSWindow) throws -> CGImage {
+        var result: Result<CGImage, Error>?
+        let capture = Task {
+            do { result = .success(try await captureOwnWindow(window)) }
+            catch { result = .failure(error) }
+        }
+        let deadline = ContinuousClock.now + .seconds(8)
+        while result == nil && ContinuousClock.now < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.025)) }
+        defer { capture.cancel() }
+        guard let result else { throw PatterError("Timed out reading the fixture window") }
+        return try result.get()
+    }
+
+    static func render(in directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        app.finishLaunching()
+        let wide = NSSize(width: 880, height: 640)
+        var shots: [(String, AppState.Page, NSAppearance.Name, NSSize)] = [
+            ("settings-light", .captions, .aqua, wide),
+            ("settings-dark", .captions, .darkAqua, wide),
+            ("settings-compact", .captions, .aqua, NSSize(width: 665, height: 440))
+        ]
+        for page in AppState.Page.settings.dropFirst() { shots.append(("settings-" + page.rawValue, page, .aqua, wide)) }
+        for page in AppState.Page.workspace { shots.append(("window-" + page.rawValue, page, .aqua, wide)) }
+        for (name, page, appearance, size) in shots {
+            let state = AppState(initialPage: page)
+            // The same window the app opens, so toolbar and sidebar glass match.
+            let window = ControlWindow.make(size: size, state: state)
+            window.appearance = NSAppearance(named: appearance)
+            app.appearance = window.appearance
+            window.setContentSize(size)
+            window.center()
+            window.makeKeyAndOrderFront(nil)
+            app.activate(ignoringOtherApps: true)
+            defer { window.close() }
+            settle(app)
+            try snapshot(window, to: directory.appending(path: name + ".png"))
+        }
+        // The quick panel opens from the menu bar icon. Here a plain window stands in for
+        // the menu bar and sits behind the panel, so its glass samples a neutral backdrop.
+        for (name, appearance) in [("quick-panel-light", NSAppearance.Name.aqua), ("quick-panel-dark", .darkAqua)] {
+            let state = AppState()
+            let backdrop = NSSize(width: 420, height: 760)
+            let anchor = NSWindow(contentRect: NSRect(origin: .zero, size: backdrop), styleMask: [.borderless],
+                                  backing: .buffered, defer: false)
+            anchor.isReleasedWhenClosed = false
+            anchor.appearance = NSAppearance(named: appearance)
+            app.appearance = anchor.appearance
+            let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+            anchor.setFrameOrigin(NSPoint(x: screen.midX - backdrop.width / 2, y: screen.maxY - backdrop.height))
+            anchor.orderFrontRegardless()
+            let popover = NSPopover()
+            popover.animates = false
+            let host = NSHostingController(rootView: QuickPanelView(state: state, reader: state.screenTranslation, model: QuickPanelModel()))
+            host.sizingOptions = .preferredContentSize
+            popover.contentViewController = host
+            guard let content = anchor.contentView else { throw PatterError("Could not anchor the quick panel") }
+            popover.show(relativeTo: NSRect(x: backdrop.width / 2 - 10, y: backdrop.height - 24, width: 20, height: 24),
+                         of: content, preferredEdge: .minY)
+            defer { popover.close(); anchor.close() }
+            settle(app)
+            guard let panel = host.view.window else { throw PatterError("The quick panel did not open") }
+            try snapshot(panel, to: directory.appending(path: name + ".png"))
+        }
+    }
+
+    /// Service AppKit activation and key-window events before capturing control colors.
+    private static func settle(_ app: NSApplication) {
+        let deadline = Date().addingTimeInterval(0.6)
+        while Date() < deadline {
+            if let event = app.nextEvent(matching: .any, until: deadline, inMode: .default, dequeue: true) {
+                app.sendEvent(event)
+            }
+            app.updateWindows()
+        }
+    }
+
+    private static func snapshot(_ window: NSWindow, to url: URL) throws {
+        let bitmap: NSBitmapImageRep
+        if #available(macOS 14.4, *) {
+            bitmap = NSBitmapImageRep(cgImage: try renderOwnWindow(window))
+        } else if let view = window.contentView, let rendered = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: rendered)
+            bitmap = rendered
+        } else {
+            throw PatterError("Could not render the window")
+        }
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { throw PatterError("Could not encode preview") }
+        try png.write(to: url, options: .atomic)
+    }
+
+    static func translateImage(_ path: String, target: String, windowFixture: Bool = false, watchSeconds: Double = 0) throws {
+        let defaults = UserDefaults.standard
+        let prior = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        if ProcessInfo.processInfo.environment["PATTER_USE_LOCAL_FIXTURE"] == "1" {
+            var local = prior
+            local["inferenceEndpoints.v1"] = try JSONEncoder().encode(RemoteConfiguration())
+            defaults.setVolatileDomain(local, forName: UserDefaults.argumentDomain)
+        }
+        defer { defaults.setVolatileDomain(prior, forName: UserDefaults.argumentDomain) }
+        let state = AppState()
+        let reader = state.screenTranslation
+        var window: NSWindow?
+        var feed: ScreenFrameFeed?
+        var captures = 0, requests = 0
+        let started = Date()
+        if windowFixture {
+            guard #available(macOS 14.4, *), let image = NSImage(contentsOfFile: path) else { throw PatterError("The window fixture requires macOS 14.4 and an image") }
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            app.finishLaunching()
+            let frame = CGRect(origin: .zero, size: image.size)
+            let owned = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            owned.isReleasedWhenClosed = false
+            let view = NSImageView(frame: frame)
+            view.image = image
+            view.imageScaling = .scaleProportionallyUpOrDown
+            owned.contentView = view
+            owned.center()
+            owned.orderFrontRegardless()
+            window = owned
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            reader.run(repeatCapture: watchSeconds > 0, frame: nil, translate: { text in
+                requests += 1
+                return try await state.translateText(text, to: target)
+            }) {
+                let captured: CGImage
+                if watchSeconds > 0 {
+                    if feed == nil {
+                        let (filter, configuration) = try await ownWindowScope(owned)
+                        let stream = ScreenFrameFeed()
+                        feed = stream
+                        try await stream.start(filter: filter, configuration: configuration)
+                    }
+                    guard let feed else { throw CancellationError() }
+                    captured = try await feed.next()
+                } else { captured = try await captureOwnWindow(owned) }
+                captures += 1
+                return captured
+            }
+        } else { reader.readImage(url: URL(fileURLWithPath: path), target: target, state: state) }
+        defer { window?.close() }
+        defer { feed?.stop() }
+        defer { reader.stop() }
+        let deadline = Date().addingTimeInterval(watchSeconds > 0 ? watchSeconds : 180)
+        while reader.busy && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        guard (!reader.busy || reader.watching), !reader.lines.isEmpty, reader.lines.allSatisfy({ $0.translation != nil }) else {
+            throw PatterError(reader.status.isEmpty ? "No translated text" : reader.status)
+        }
+        if watchSeconds > 0 {
+            let stats = ["captures": captures, "translationCalls": requests, "elapsedSeconds": Int(Date().timeIntervalSince(started))]
+            FileHandle.standardOutput.write(try JSONEncoder().encode(stats) + Data([10]))
+        }
+        for line in reader.lines {
+            let data = try JSONEncoder().encode(["text": line.text, "translation": line.translation ?? ""])
+            FileHandle.standardOutput.write(data + Data([10]))
+        }
+    }
+}

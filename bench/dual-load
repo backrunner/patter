@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Measure overlapping independent voices at original playback speed on the packaged scheduler."""
+import argparse
+import array
+import bisect
+import hashlib
+import json
+import math
+from pathlib import Path
+import platform
+import re
+import subprocess
+import tempfile
+import wave
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--app", type=Path, default=Path("dist/Patter.app"))
+parser.add_argument("--sources", type=int, choices=[1, 2, 4], default=2)
+parser.add_argument("--seconds", type=int, default=1800)
+parser.add_argument("--output", type=Path, required=True)
+args = parser.parse_args()
+lanes = range(args.sources)
+if not 25 <= args.seconds <= 7200:
+    parser.error("choose a duration between 25 and 7200 seconds")
+args.output.mkdir(parents=True, exist_ok=True)
+rate = 16000
+voices = [
+    ("Samantha", ["The library opens on Friday morning.", "I returned my books at the library.", "The librarian is reading a new book."]),
+    ("Daniel", ["The train leaves the station at noon.", "We are waiting at the railway station.", "The next train goes to Boston."]),
+    ("Karen", ["The garden has plenty of flowers.", "We planted roses in the garden.", "The gardener watered the flowers."]),
+    ("Moira", ["The kitchen is ready for dinner.", "I baked some bread in the oven.", "The chef prepared a hot dinner."])
+]
+
+
+def frames(folder, index, voice, text):
+    path = folder / f"clip-{index}.wav"
+    subprocess.run(["say", "-v", voice, "-r", "155", "-o", str(path), "--file-format=WAVE", "--data-format=LEI16@16000", text], check=True)
+    with wave.open(str(path)) as stream:
+        assert stream.getparams()[:3] == (1, 2, rate)
+        pcm = array.array("h", stream.readframes(stream.getnframes()))
+    # Acoustic reference boundaries use 10 ms windows at an RMS of -45 dBFS.
+    frame = 160
+    voiced = [i for i in range(0, len(pcm), frame) if sum(v*v for v in pcm[i:i+frame]) > (32768*10**(-45/20))**2*frame]
+    if not voiced:
+        raise RuntimeError("No voiced frames in fixture")
+    return pcm[voiced[0]:voiced[-1]+frame].tobytes()
+
+
+def percentile(values, q):
+    return round(sorted(values)[math.ceil(len(values)*q)-1], 1)
+
+
+def words(text):
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def distance(expected, observed):
+    row = list(range(len(observed)+1))
+    for index, word in enumerate(expected):
+        nxt = [index+1]
+        for j, other in enumerate(observed):
+            nxt.append(min(row[j+1]+1, nxt[-1]+1, row[j]+(word != other)))
+        row = nxt
+    return row[-1]
+
+
+with tempfile.TemporaryDirectory(prefix="patter-dual-load-") as scratch:
+    folder = Path(scratch)
+    clips = [[frames(folder, f"{s}-{i}", voice, line) for i,line in enumerate(lines)] for s,(voice,lines) in enumerate(voices[:args.sources])]
+    expected = [[] for _ in lanes]
+    ends = [[] for _ in lanes]
+    paths = [folder / f"stream-{s}.wav" for s in lanes]
+    audio = [wave.open(str(p), "wb") for p in paths]
+    cursor = [0] * args.sources
+    start, index = rate, 0
+    overlap = 0
+    try:
+        for stream in audio:
+            stream.setparams((1, 2, rate, 0, "NONE", ""))
+        while True:
+            clip = index % len(clips[0])
+            beginnings = [start + s * rate//8 for s in lanes]
+            stops = [beginnings[s] + len(clips[s][clip])//2 for s in lanes]
+            if max(stops) + rate//2 > args.seconds * rate:
+                break
+            for s in lanes:
+                audio[s].writeframesraw(bytes(2*(beginnings[s]-cursor[s])))
+                audio[s].writeframesraw(clips[s][clip])
+                expected[s].append(beginnings[s]*1000/rate)
+                ends[s].append(stops[s]*1000/rate)
+                cursor[s] = stops[s]
+            overlap += max(0, min(stops)-max(beginnings))
+            start = max(stops) + round(0.6*rate)
+            index += 1
+        for s in lanes:
+            audio[s].writeframesraw(bytes(2*(args.seconds*rate-cursor[s])))
+    finally:
+        for stream in audio: stream.close()
+    binary = args.app.resolve() / "Contents/MacOS/Patter"
+    log = args.output / "events.jsonl"
+    with log.open("w") as out:
+        subprocess.run(["sandbox-exec", "-p", "(version 1)(allow default)(deny network-outbound)", str(binary), "--benchmark-files",
+                        *map(str, paths), "--to", "Chinese", "--once", "natural", "--details"],
+                       stdout=out, check=True, timeout=args.seconds+150)
+    rows = [json.loads(row) for row in log.read_text().splitlines()]
+    if rows[-1]["event"] != "passed" or rows[-1]["workersRemaining"] != 0:
+        raise RuntimeError("Session did not release its inference worker")
+    clock = rows[0]["clockNS"]
+    footprints = [sum(event["processFootprintsBytes"].values()) for event in rows if "processFootprintsBytes" in event]
+    result = dict(mediaSeconds=args.seconds, concurrentSources=args.sources,
+                  sampledGroupPeakMiB=round(max(footprints, default=0)/2**20,2), simultaneousAcousticSeconds=round(overlap/rate, 2),
+                  hardware=subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
+                  system=platform.mac_ver()[0], appSHA256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                  workerSHA256=hashlib.sha256((binary.parents[1]/"Helpers/patter-mlx-worker").read_bytes()).hexdigest(), sources={})
+    valid = True
+    for s in lanes:
+        own = [e for e in rows if e.get("source") == s+1]
+        times = expected[s]
+        grouped = [[] for _ in times]
+        mt = {r["segment"]:r["wallMs"] for r in own if r["event"]=="translation"}
+        drafts = {r["segment"]:r["wallMs"] for r in own if r["event"]=="draft"}
+        for r in own:
+            if r["event"] != "original": continue
+            start_ms = (r["startNS"] - clock) / 1e6
+            i = max(0, min(len(times)-1, bisect.bisect_right(times, start_ms+450)-1))
+            grouped[i].append(r)
+        latencies = dict(onsetToFirstOriginal=[], endToFinalOriginal=[], endToTranslation=[])
+        edits, tokens, missing, missing_mt, crossed = 0, 0, 0, 0, 0
+        for i, group in enumerate(grouped):
+            group.sort(key=lambda r:r["segment"])
+            original = words(" ".join(r["text"] for r in group))
+            target = words(voices[s][1][i % len(voices[s][1])])
+            edits += distance(target, original)
+            tokens += len(target)
+            markers = [{"library", "librarian", "books"}, {"train", "station", "railway", "boston"},
+                       {"garden", "gardener", "roses", "flowers"}, {"kitchen", "dinner", "bread", "oven", "chef"}]
+            foreign = set().union(*(markers[k] for k in lanes if k != s))
+            crossed += bool(foreign.intersection(original))
+            if not group:
+                missing += 1
+                continue
+            latencies["onsetToFirstOriginal"].append(min(min(drafts.get(r["segment"], r["wallMs"]), r["wallMs"]) for r in group)-times[i])
+            latencies["endToFinalOriginal"].append(max(r["wallMs"] for r in group) - ends[s][i])
+            if all(r["segment"] in mt for r in group):
+                latencies["endToTranslation"].append(max(mt[r["segment"]] for r in group) - ends[s][i])
+            else:
+                missing_mt += 1
+        result["sources"][s+1] = dict(phrases=len(times), missing=missing, missingTranslations=missing_mt,
+                                     foreignMarkers=crossed, wordErrorRate=round(edits/tokens, 4),
+                                     milliseconds={k:dict(n=len(v), p50=percentile(v,0.5), p95=percentile(v,0.95), maximum=round(max(v),1))
+                                                   for k,v in latencies.items() if v})
+        valid &= missing == missing_mt == crossed == 0
+    report = json.dumps(result, indent=2)
+    (args.output/"summary.json").write_text(report+"\n")
+    print(report)
+    if not valid:
+        raise SystemExit("One or more source markers, utterances or translations failed")
+

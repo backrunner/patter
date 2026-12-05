@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+app=${1:-dist/Patter.app}
+shift "$(( $# > 0 ? 1 : 0 ))"
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/patter-ocr.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+fixture_account="$scratch/account"
+fixture_support="$fixture_account/Library/Application Support/Patter"
+mkdir -p "$fixture_support"
+ln -s "$HOME/Library/Application Support/Patter/Models" "$fixture_support/Models"
+swift - "$scratch/input.png" <<'SWIFT'
+import AppKit
+let size = NSSize(width: 1050, height: 220)
+let image = NSImage(size: size, flipped: false) { rect in
+    NSColor.white.setFill(); rect.fill()
+    let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 44), .foregroundColor: NSColor.black]
+    ("The library opens on Friday." as NSString).draw(at: CGPoint(x: 30, y: 125), withAttributes: attributes)
+    ("The train leaves at noon." as NSString).draw(at: CGPoint(x: 30, y: 40), withAttributes: attributes)
+    return true
+}
+let png = NSBitmapImageRep(data: image.tiffRepresentation!)!.representation(using: .png, properties: [:])!
+try png.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+SWIFT
+CFFIXED_USER_HOME="$fixture_account" PATTER_USE_LOCAL_FIXTURE=1 \
+    sandbox-exec -p '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))' \
+    "$app/Contents/MacOS/Patter" --translate-image "$scratch/input.png" --to Chinese "$@" >"$scratch/results.jsonl"
+python3 - "$scratch/results.jsonl" <<'PY'
+import json,sys
+events = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8")]
+records = [e for e in events if "text" in e]
+assert any("library" in x["text"].lower() and ("图书馆" in x["translation"] or "圖書館" in x["translation"]) for x in records), records
+assert any("train" in x["text"].lower() and any(word in x["translation"] for word in ("火车","列车","火車","列車","发车")) for x in records), records
+for row in records: print(row["text"], "→", row["translation"])
+for stats in [e for e in events if "captures" in e]:
+    assert stats["captures"] >= 1 and stats["translationCalls"] == 2, stats
+    print(json.dumps(stats))
+PY

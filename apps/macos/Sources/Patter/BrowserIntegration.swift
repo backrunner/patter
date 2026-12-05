@@ -1,0 +1,109 @@
+import AppKit
+import CaptureKit
+import CryptoKit
+import Darwin
+
+enum BrowserIntegration {
+    static let hostName = "app.patter.chrome"
+    static let origin = "chrome-extension://jaiikgpdodnpbamlkgbndjmgiblffmml/"
+    static let support = URL.applicationSupportDirectory.appending(path: "Patter")
+    static let extensionFolder = support.appending(path: "ChromeExtension")
+    static let manifest = URL.applicationSupportDirectory
+        .appending(path: "Google/Chrome/NativeMessagingHosts/" + hostName + ".json")
+    static let bundled = Bundle.main.bundleURL.appending(path: "Contents/Resources/ChromeExtension")
+    private static let notificationScope = SHA256.hash(data: Data(support.standardizedFileURL.path.utf8))
+        .prefix(8).map { String(format: "%02x", $0) }.joined()
+    static let stopNotification = Notification.Name("app.patter.mac.stopChromeSessions." + notificationScope)
+    static let activityNotification = Notification.Name("app.patter.mac.chromeActivityChanged." + notificationScope)
+    static func stopSessions() {
+        DistributedNotificationCenter.default().postNotificationName(stopNotification, object: nil, userInfo: nil, deliverImmediately: true)
+    }
+    static func announceActivity() {
+        DistributedNotificationCenter.default().postNotificationName(activityNotification, object: nil, userInfo: nil, deliverImmediately: true)
+    }
+
+    private struct Registration: Codable {
+        var name: String
+        var description: String
+        var path: String
+        var type: String
+        var allowed_origins: [String]
+    }
+    private static func registered() -> Registration? {
+        guard let data = try? Data(contentsOf: manifest), let registration = try? JSONDecoder().decode(Registration.self, from: data),
+              registration.name == hostName, registration.type == "stdio", registration.allowed_origins == [origin] else { return nil }
+        return registration
+    }
+    static var enabled: Bool {
+        guard let path = Bundle.main.executableURL?.path, registered()?.path == path else { return false }
+        return (try? FileManager.default.destinationOfSymbolicLink(atPath: extensionFolder.path)) == bundled.path
+    }
+    static func enable() throws {
+        let fm = FileManager.default
+        guard let executable = Bundle.main.executableURL, fm.fileExists(atPath: bundled.appending(path: "manifest.json").path) else {
+            throw PatterError(l("Open the packaged Patter app to enable Chrome.", "请从应用程序包打开 Patter 再启用 Chrome。"))
+        }
+        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: manifest.path), registered() == nil {
+            throw PatterError(l("A different native host already uses this name.", "同名原生宿主已经存在。"))
+        }
+        if let existing = try? fm.destinationOfSymbolicLink(atPath: extensionFolder.path) {
+            if existing != bundled.path { try fm.removeItem(at: extensionFolder) }
+        }
+        if (try? fm.destinationOfSymbolicLink(atPath: extensionFolder.path)) == nil {
+            try fm.createSymbolicLink(at: extensionFolder, withDestinationURL: bundled)
+        }
+        let settings = Registration(name: hostName, description: "Patter translation and captions", path: executable.path,
+                                    type: "stdio", allowed_origins: [origin])
+        try fm.createDirectory(at: manifest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(settings).write(to: manifest, options: .atomic)
+    }
+    static func disable() throws {
+        let fm = FileManager.default
+        if registered() != nil { try fm.removeItem(at: manifest) }
+        stopSessions()
+        if (try? fm.destinationOfSymbolicLink(atPath: extensionFolder.path)) != nil { try fm.removeItem(at: extensionFolder) }
+    }
+}
+
+/// Shared leases allow several tab sessions. Process capture requires exclusive access.
+/// File descriptors release the lease when Chrome or the Patter application exits.
+final class BrowserCaptureLease {
+    private let fd: Int32
+    private init(exclusive: Bool, directory: URL, name: String = ".chrome-audio.lock") throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appending(path: name).path
+        let file = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard file >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if flock(file, (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB) != 0 {
+            let code = errno; Darwin.close(file)
+            if code == EWOULDBLOCK {
+                throw PatterError(exclusive
+                    ? l("Stop Chrome tab captions before capturing the Chrome process.", "请先停止 Chrome 标签页字幕，再捕获 Chrome 进程。")
+                    : l("Stop Chrome process capture in Patter before starting tab captions.", "请先在 Patter 停止 Chrome 进程捕获，再启用标签页字幕。"))
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        fd = file
+    }
+    static func acquireNative(in directory: URL = BrowserIntegration.support) throws -> BrowserCaptureLease {
+        try BrowserCaptureLease(exclusive: true, directory: directory)
+    }
+    static func acquireTab(in directory: URL = BrowserIntegration.support) throws -> BrowserCaptureLease {
+        try BrowserCaptureLease(exclusive: false, directory: directory)
+    }
+    static func session() throws -> BrowserCaptureLease {
+        try BrowserCaptureLease(exclusive: false, directory: BrowserIntegration.support, name: ".chrome-session.lock")
+    }
+    static var hasOpenSessions: Bool {
+        let fd = Darwin.open(BrowserIntegration.support.appending(path: ".chrome-session.lock").path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        return flock(fd, LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK
+    }
+    static func isChrome(_ source: AudioProcessSource) -> Bool {
+        let id = AudioSourceCatalog.policyIdentity(source) ?? source.bundleID
+        return id == "com.google.Chrome" || id.hasPrefix("com.google.Chrome.")
+    }
+    deinit { Darwin.close(fd) }
+}

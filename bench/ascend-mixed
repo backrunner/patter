@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11,<3.14"
+# dependencies = ["pyarrow==21.0.0", "opencc-python-reimplemented==0.1.7"]
+# ///
+"""Measure mixed Mandarin/English transcription and actual translation gating on the fixed ASCEND test or validation parquet."""
+
+import argparse
+import base64
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import unicodedata
+from collections import Counter
+from pathlib import Path
+
+import pyarrow.parquet as pq
+from opencc import OpenCC
+from separation_metrics import distance
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("parquet", type=Path)
+parser.add_argument(
+    "--asr-only", action="store_true", help="only evaluate transcription, skipping routing conditions"
+)
+parser.add_argument("--worker", type=Path, required=True)
+parser.add_argument("--asr", type=Path, default=Path.home() / "Library/Application Support/Patter/Models/asr")
+parser.add_argument("--mt", type=Path, default=Path.home() / "Library/Application Support/Patter/Models/mt")
+parser.add_argument("--mixed-limit", type=int, default=500)
+parser.add_argument("--control-limit", type=int, default=100)
+parser.add_argument(
+    "--transcripts", type=Path, help="optional new local NDJSON with reference and output for inspection"
+)
+args = parser.parse_args()
+if min(args.mixed_limit, args.control_limit) < 0 or args.transcripts and args.transcripts.exists():
+    parser.error("Use nonnegative limits and, if requested, a new transcript path.")
+digest = hashlib.sha256(args.parquet.read_bytes()).hexdigest()
+splits = {
+    "a4c81d2b5ed6124f052089a695972808c16e0ce0c365ec9773c5d1a8fcf043a7": "test",
+    "3bdec53d2abfd3dd4f0d86a6df4e27e60f20660edc9b66055ae0ef8ec05cf7e2": "validation",
+}
+if digest not in splits:
+    parser.error(
+        "Use CAiRE/ASCEND revision 737e9800ae31be9932ba8464c80366559bd28424, test or validation parquet."
+    )
+convert = OpenCC("t2s")
+han = re.compile(r"[\u3400-\u9fff]")
+latin = re.compile(r"[a-z]+(?:'[a-z]+)?")
+token = re.compile(r"[\u3400-\u9fff]|[a-z]+(?:'[a-z]+)?|[0-9]+")
+
+
+def normalized(text):
+    return convert.convert(
+        unicodedata.normalize("NFKC", text).casefold().replace("’", "'").replace("[unk]", " ")
+    )
+
+
+groups = {"mixed": [], "zh": [], "en": []}
+for batch in pq.ParquetFile(args.parquet).iter_batches(batch_size=32):
+    for row in batch.to_pylist():
+        if not 0.4 < row["duration"] < 20:
+            continue
+        text = normalized(row["transcription"])
+        label = row["language"]
+        chinese = han.findall(text)
+        english = latin.findall(text)
+        if (
+            label == "mixed"
+            and len(chinese) >= 3
+            and any(len(w) >= 2 for w in english)
+            or label == "zh"
+            and not english
+            and len(chinese) >= 3
+            or label == "en"
+            and not chinese
+            and len(english) >= 3
+        ):
+            groups[label].append(row)
+
+
+def stable_order(row):
+    return hashlib.sha256(("patter-ascend-v1:" + row["id"]).encode()).digest()
+
+
+for label, rows in groups.items():
+    limit = args.mixed_limit if label == "mixed" else args.control_limit
+    groups[label] = sorted(rows, key=stable_order)[:limit]
+
+result = {}
+log = args.transcripts.open("x") if args.transcripts else None
+try:
+    with subprocess.Popen(
+        [str(args.worker.resolve()), "--asr", str(args.asr), "--mt", str(args.mt)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as worker:
+        previous_decodes = 0
+        for label, rows in groups.items():
+            records = []
+            for index, row in enumerate(rows):
+                key = row["id"]
+                pcm = subprocess.check_output(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        "pipe:0",
+                        "-ar",
+                        "16000",
+                        "-ac",
+                        "1",
+                        "-f",
+                        "s16le",
+                        "pipe:1",
+                    ],
+                    input=row["audio"]["bytes"],
+                )
+                encoded = base64.b64encode(pcm).decode()
+                conditions = (
+                    [("English", []), ("Chinese", []), ("zh-Hans", []), ("French", ["English", "Chinese"])]
+                    if label == "mixed"
+                    else [("Chinese", []), ("zh-Hans", [])]
+                    if label == "zh"
+                    else [("English", [])]
+                )
+                if args.asr_only:
+                    conditions = [(None, [])]
+                gates = {}
+                model_calls = {}
+                displayed = {}
+                transcript = None
+                languages = []
+                for target, known in conditions:
+                    req = {
+                        "id": key,
+                        "pcm16Base64": encoded,
+                        "targetLanguage": target,
+                        "skipLanguages": known,
+                        "metrics": True,
+                    }
+                    worker.stdin.write(json.dumps(req) + "\n")
+                    worker.stdin.flush()
+                    reply = json.loads(worker.stdout.readline())
+                    if reply.get("error") or reply.get("translationError"):
+                        raise ValueError(reply)
+                    if transcript is None:
+                        transcript = reply["text"]
+                        languages = reply.get("languages", [])
+                    elif transcript != reply["text"]:
+                        raise RuntimeError(f"ASR changed for identical audio {key}.")
+                    if target is not None:
+                        gates[target] = bool(reply.get("translation"))
+                        if log:
+                            displayed[target] = reply.get("translation")
+                        if "mtDecodes" not in reply["metrics"]:
+                            raise ValueError(
+                                "Rebuild the worker with the mtDecodes metric to measure actual MT routing."
+                            )
+                        count = reply["metrics"]["mtDecodes"]
+                        model_calls[target] = count - previous_decodes
+                        previous_decodes = count
+                ref = normalized(row["transcription"])
+                hyp = normalized(transcript)
+                rg, hg = token.findall(ref), token.findall(hyp)
+                en, cn = latin.findall(hyp), han.findall(hyp)
+                reference_en = latin.findall(ref)
+                records.append(
+                    {
+                        "id": key,
+                        "speaker": row["original_speaker_id"],
+                        "referenceUnits": len(rg),
+                        "errors": distance(rg, hg),
+                        "englishReference": len(reference_en),
+                        "englishErrors": distance(reference_en, en),
+                        "bothScripts": bool(en and cn),
+                        "reportsBoth": {"English", "Chinese"}.issubset(languages),
+                        "translated": gates,
+                        "mtDecodes": model_calls,
+                    }
+                )
+                if log:
+                    log.write(
+                        json.dumps(
+                            {
+                                "id": key,
+                                "reference": row["transcription"],
+                                "hypothesis": transcript,
+                                "language": reply.get("language"),
+                                "languages": languages,
+                                "translated": gates,
+                                "displayed": displayed,
+                                "mtDecodes": model_calls,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                if (index + 1) % 50 == 0:
+                    print(f"{label} {index + 1}/{len(rows)}", file=sys.stderr, flush=True)
+            total = sum(r["referenceUnits"] for r in records)
+            en_total = sum(r["englishReference"] for r in records)
+            counts = Counter(k for r in records for k, v in r["translated"].items() if v)
+            actual = Counter(k for r in records for k, v in r["mtDecodes"].items() if v)
+            result[label] = {
+                "count": len(records),
+                "speakers": dict(Counter(r["speaker"] for r in records)),
+                "units": total,
+                "mixedUnitErrorPercent": round(100 * sum(r["errors"] for r in records) / total, 2)
+                if total
+                else None,
+                "englishOnlyWERPercent": round(100 * sum(r["englishErrors"] for r in records) / en_total, 2)
+                if en_total
+                else None,
+                "retainsBothScripts": sum(r["bothScripts"] for r in records),
+                "reportsBothLanguages": sum(r["reportsBoth"] for r in records),
+                "nonemptyDisplayTranslation": dict(counts),
+                "madeMTGeneration": dict(actual),
+                "items": records,
+            }
+        worker.stdin.close()
+        if worker.wait(timeout=10) != 0:
+            raise RuntimeError("The inference worker did not exit successfully.")
+finally:
+    if log:
+        log.close()
+print(
+    json.dumps(
+        {
+            "corpusRevision": "737e9800ae31be9932ba8464c80366559bd28424",
+            "parquetSHA256": digest,
+            "split": splits[digest],
+            "asrOnly": args.asr_only,
+            "workerSHA256": hashlib.sha256(args.worker.read_bytes()).hexdigest(),
+            "groups": result,
+        },
+        indent=2,
+    )
+)

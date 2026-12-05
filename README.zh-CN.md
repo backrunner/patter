@@ -1,0 +1,227 @@
+<div align="center">
+
+<img src="apps/macos/Resources/Patter.png" alt="Patter 应用图标" width="120" height="120" />
+
+# Patter
+
+**面向 Apple Silicon Mac 的本地优先实时双语字幕、屏幕翻译与网页翻译应用。**
+
+[![Platform](https://img.shields.io/badge/macOS-14.2%2B%20%7C%20Apple%20Silicon-066E57?style=flat-square&logo=apple&logoColor=white)](#环境要求)
+[![Stack](https://img.shields.io/badge/Swift%206.3%20%2B%20Rust%20%2B%20MLX-1F2937?style=flat-square)](#架构概览)
+[![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-2563EB?style=flat-square)](LICENSE)
+
+[English](README.md) · **简体中文**
+
+<br />
+
+<img src="docs/assets/caption-overlay.png" alt="Patter 多来源悬浮双语字幕效果" width="840" />
+
+</div>
+
+---
+
+## 简介
+
+Patter 是一款基于 **Swift**、**Rust** 与 **MLX** 打造的 Apple Silicon 原生 macOS 菜单栏应用。它可以同时听写并翻译多个音频来源——包括单个应用进程、系统声音、本机音频文件或指定 Chrome 标签页——在可拖动的半透明浮窗中实时显示原文与译文，同时提供原生屏幕 OCR 翻译、选中文字翻译与 Chrome 网页翻译。
+
+**默认完全在本机推理：** 听写、OCR 与翻译均在本地运行。只有在「设置 → 连接」中主动配对另一台局域网推理主机或配置自定义 API 端点后，相应阶段的音频或文本才会发往该设备。
+
+---
+
+## 核心特性
+
+- **多来源实时字幕** — 通过按进程隔离的 Core Audio tap 同时听写多个播放中的应用，或启用「系统声音」自动跟随可确认归属的应用（在采集前即执行隐私排除规则）；也支持按原速打开本机音频文件（无需系统音频录制权限）以及按 Chrome 标签页独立采集。
+- **声道与说话人区分** — 支持为立体声进程开启「左右声道各一位说话人」，支持将 2–8 声道采访录音按独立说话人声道分别转写并共享时间轴，亦可选装 **Sortformer** 4 人说话人分段模型并标记多人重叠发言。
+- **双语与混语智能处理** — 对每路音源分别识别语种，保留同句混语原文；中文支持指定简体或繁体输出；支持「仅原文」模式；在「设置 → 语言」勾选已能听懂的语言后自动跳过多余翻译。
+- **可定制浮窗与完整长稿** — 在设置中实时预览原译文排列、字体、字号、行数、底色与透明度；支持位置锁定、鼠标穿透、静音自动隐藏与右键关注单路来源；转写长稿支持跟随滚动、全文搜索、按来源筛选并导出 **TXT**、**SRT**、**WebVTT**。
+- **屏幕、图片与划词翻译** — 基于 macOS 原生 Vision OCR，支持框选翻译（`⌃⌥R`）、全屏快译（`⌃⌥F`）、前台应用选中文字翻译（`⌃⌥T`）、图片翻译以及「持续翻译画面变化」（静止画面自动复用上次结果）。
+- **Chrome 扩展（MV3）** — 通过 Native Messaging 与本机共用同一套模型，支持同站多标签页分别开启字幕，以及网页双语对照、译文替换与一键恢复原文。
+- **局域网推理主机与自定义模型** — 可通过一次性配对链接将听写或翻译卸载到另一台性能更强的 Apple Silicon Mac，也可连接兼容的 `/v1/audio/transcriptions` 与 `/v1/chat/completions` 接口，或直接从 Hugging Face 导入固定版本的 MLX 快照（`owner/model@revision`），导入前自动核对摘要并在独立进程中试加载。
+- **隐私与能效优先** — 会话默认仅驻留内存，开启「在本机保存新定稿」后才写入本机 SQLite 历史并支持按来源导出或整场删除；低电量模式下自动降低草稿刷新频率，严重热压力时切换为逐句显示。
+
+---
+
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center" width="34%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quick-panel-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/quick-panel-light.png" />
+        <img src="docs/assets/quick-panel-light.png" alt="菜单栏快捷面板" width="260" />
+      </picture>
+      <br />
+      <sub><b>菜单栏快捷面板</b></sub>
+    </td>
+    <td align="center" width="66%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/assets/settings-appearance-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/assets/settings-appearance-light.png" />
+        <img src="docs/assets/settings-appearance-light.png" alt="字幕外观设置与实时预览" width="560" />
+      </picture>
+      <br />
+      <sub><b>字幕外观设置与实时预览</b>（自动适配浅色 / 深色模式）</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><b>查看更多界面截图</b>（模型管理、连接与推理主机、屏幕翻译）</summary>
+<br />
+
+| 模型库管理 | 连接与局域网推理主机 | 屏幕翻译 |
+| :---: | :---: | :---: |
+| <img src="docs/assets/settings-models.png" alt="模型库管理" width="280" /> | <img src="docs/assets/settings-connections.png" alt="连接与局域网推理主机" width="280" /> | <img src="docs/assets/screen-translation.png" alt="屏幕翻译设置" width="280" /> |
+
+</details>
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- **Apple Silicon Mac**，系统版本 **macOS 14.2 及以上**
+- **Rust** 工具链（`cargo`、`rustc`）
+- 支持 **Swift 6.3 及以上** 的 **Xcode**，并安装 **Metal Toolchain** 组件
+
+### 从源码构建与运行
+
+首次构建会自动下载已锁定版本的 Rust 与 SwiftPM 依赖，并打包生成包含 MLX worker、Rust 推理主机、Chrome 扩展与矢量图标的 macOS 应用包：
+
+```sh
+./scripts/build-app release
+open dist/Patter.app
+```
+
+> 开发包默认采用 ad hoc 签名（可通过环境变量 `PATTER_SIGN_ID` 指定签名身份）。
+
+### 使用流程
+
+1. **下载模型** — 在「设置 → 模型」下载听写模型；需要译文时再下载翻译模型。
+2. **选择音频来源** — 勾选一个或多个正在播放的应用进程，或启用「系统声音」（遵循「设置 → 隐私」中的排除列表），也可以直接打开本机音频文件。
+3. **开始字幕** — 选择目标语言（或「仅原文」），点击「开始字幕」即可。
+   - **左键单击**菜单栏图标：打开快捷面板，可控制启停、系统声音、目标语言、原译文排列、字号、浮窗显示、鼠标穿透、锁定位置，或发起屏幕/选中文字翻译，底部可进入转写记录与设置（`⌘,`）。
+   - **右键或 Control 单击**菜单栏图标：显示传统菜单，可快速打开长稿、屏幕翻译、恢复浮窗鼠标操作或停止全部采集。
+
+### 安装 Chrome 扩展
+
+1. 在「设置 → 连接」中启用 **Chrome 扩展**。
+2. 点击「在访达中显示」打开随应用打包的 MV3 扩展目录。
+3. 在 Chrome 地址栏打开 `chrome://extensions`，启用右上角「开发者模式」，点击「加载未打包的扩展程序」并选择该目录。
+4. 点击工具栏中的 Patter 图标，即可为当前标签页开启字幕，或进行网页双语对照、译文替换与恢复原文。
+
+### 屏幕与划词翻译快捷键
+
+可在「屏幕翻译」页面开启全局快捷键：
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `⌃⌥R` | 框选屏幕区域并翻译 |
+| `⌃⌥F` | 翻译指针所在的整个显示器 |
+| `⌃⌥T` | 翻译前台应用的选中文字 *（需单独授予辅助功能权限）* |
+
+---
+
+## 模型说明
+
+内置模型按需下载至 `~/Library/Application Support/Patter/Models`，所有文件均锁定 commit 并执行 SHA-256 校验。默认的 4-bit 组合（`Qwen3-ASR-0.6B-4bit` + `Qwen2.5-1.5B-Instruct-4bit`）共约 **1.59 GB**。
+
+| 用途 | 模型名称 | 大小 | 说明 | 上游模型协议 |
+| :--- | :--- | ---: | :--- | :--- |
+| **听写** *（默认）* | `Qwen3-ASR-0.6B-4bit` | ~713 MB | 轻量高速本地多语种语音识别 | Apache-2.0 |
+| **听写** *（可选）* | `Qwen3-ASR-1.7B-4bit` | ~1.61 GB | 更大参数量的语音识别备选 | Apache-2.0 |
+| **翻译** *（默认）* | `Qwen2.5-1.5B-Instruct-4bit` | ~880 MB | 轻量快速的本地字幕与文本翻译 | Apache-2.0 |
+| **翻译** *（可选）* | `Qwen2.5-3B-Instruct-4bit` | ~1.75 GB | 更大参数量的翻译备选 | Qwen Research *（非商业）* |
+| **说话人区分** *（可选）* | `diar_streaming_sortformer_4spk-v2.1-fp16` | ~236 MB | 最多区分 4 位说话人并标记重叠 | NVIDIA Open Model |
+| **语音检测** *（可选）* | `Silero VAD` | ~2.2 MB | 在听写前过滤非语音片段 | MIT |
+
+### 导入 Hugging Face 自定义模型
+
+在「设置 → 模型」中输入仓库名、模型页链接、带版本的 `owner/model@revision` 或 `/tree/` 链接。应用会自动核对架构、权重分片、分词器与文件摘要，并在独立 MLX 进程中试加载通过后纳入模型库。受限或私有仓库可填写读取令牌，令牌仅保留在当次内存操作中。已验证支持导入专用翻译模型（如 **HY-MT1.5**）。
+
+---
+
+## 架构概览
+
+```mermaid
+flowchart LR
+    subgraph Capture["输入采集"]
+        CA["Core Audio Taps<br/>（按进程 / 系统声音 / 音频文件）"]
+        CR["Chrome MV3 扩展<br/>（标签页音频与网页正文）"]
+        SC["ScreenCaptureKit +<br/>Vision OCR / 辅助功能选区"]
+    end
+
+    subgraph Core["Rust 核心 (patter-core)"]
+        SCHED["分路环形缓冲、时钟、<br/>隐私策略、VAD 与调度"]
+    end
+
+    subgraph Infer["推理执行（本机 MLX 或局域网主机）"]
+        MLX["MLX Swift Worker<br/>（ASR · 说话人区分 · VAD · 翻译）"]
+        HOST["patter-host (Rust TLS/HTTP)<br/>或 OpenAI 兼容端点"]
+    end
+
+    subgraph UI["macOS 原生界面 (SwiftUI / AppKit)"]
+        OUT["悬浮字幕 · 转写长稿 ·<br/>屏幕译层 · 网页译文"]
+    end
+
+    CA --> SCHED
+    CR --> SCHED
+    SCHED --> MLX
+    SCHED -. 可选远端 .-> HOST
+    SC --> MLX
+    SC -. 可选远端 .-> HOST
+    MLX --> OUT
+    HOST --> OUT
+```
+
+### 目录结构
+
+| 路径 | 技术栈 | 职责 |
+| :--- | :--- | :--- |
+| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | 菜单栏与快捷面板、悬浮字幕 `NSPanel`、设置、长稿、屏幕 OCR 与划词翻译 |
+| [`packages/CaptureKit`](packages/CaptureKit) | Swift + Core Audio | 音频进程枚举、私有 Core Audio tap、有界环形缓冲 |
+| [`packages/LanguageKit`](packages/LanguageKit) | Swift | 目标语种规范化、简繁字形转换、已懂语种跳译决策 |
+| [`packages/MLXRuntime`](packages/MLXRuntime) | Swift + MLX | 独立 `patter-mlx-worker`，执行 ASR、翻译、Sortformer 与 Silero VAD |
+| [`crates/patter-core`](crates/patter-core) | Rust | C ABI 核心引擎：会话状态机、来源策略、分段与调度 |
+| [`crates/patter-host`](crates/patter-host) | Rust | 基于 TLS/HTTP 的局域网推理主机、一次性配对与 OpenAI 兼容接口 |
+| [`extensions/chrome`](extensions/chrome) | JavaScript (MV3) | Chrome 标签页音频捕获、网页正文分段与 Native Messaging 桥接 |
+| [`scripts`](scripts) | Shell / Swift | 应用打包脚本（`build-app`）与矢量图标渲染器（`render-icon`） |
+| [`bench`](bench) | Python / Swift | 回放冒烟测试、音频文件测试、屏幕 OCR 测试与长会话稳定性基准 |
+
+---
+
+## 验证与基准测试
+
+请先构建 Release 应用包，再运行 Swift 应用测试与端到端基准（模型回放测试需先安装对应的本地模型）：
+
+```sh
+# Rust 单元测试与 Lint
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# Swift 包与 macOS 应用测试
+swift test -c release --package-path packages/CaptureKit
+swift test -c release -Xlinker "-L$PWD/target/release"
+
+# 端到端基准测试
+./bench/replay-smoke
+./bench/live-files
+./bench/screen-image
+./bench/long-session --smoke
+```
+
+进阶基准与探针：
+
+- **两小时长会话压测**：`./bench/long-session --hours 2 --output /tmp/patter-two-hour` 按真实 1× 播放时长验证双路隔离、静音卸载、内存趋势与单路独立停止。
+- **屏幕静帧缓存测量**：`./bench/screen-image dist/Patter.app --test-window 61`（macOS 14.4+）读取合成测试窗口以测量静止画面的重复翻译次数。
+- **系统音频受控探针**：参见 [`bench/CaptureProbe/README.md`](bench/CaptureProbe/README.md)。
+
+---
+
+## 开源协议
+
+Patter 源代码采用 **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)** 协议开源。
+
+> **关于第三方模型权重：** 本仓库及应用安装包不包含任何模型权重。内置列表及自定义模型均由用户在运行时从 Hugging Face 单独下载，并继续受各自上游协议约束（例如 Qwen3-ASR 与 Qwen2.5-1.5B 为 Apache-2.0，Silero VAD 为 MIT，Sortformer 为 NVIDIA Open Model License，Qwen2.5-3B 为 Qwen Research License）。

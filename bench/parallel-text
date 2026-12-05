@@ -1,0 +1,129 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11,<3.15"
+# dependencies = ["sacrebleu==2.5.1"]
+# ///
+"""Evaluate the shipped written-text translator on parallel FLEURS test references."""
+import argparse
+import csv
+import hashlib
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import time
+
+from sacrebleu.metrics import CHRF
+
+ROOT = Path(__file__).resolve().parents[1]
+fleurs = runpy.run_path(str(ROOT / "bench/fleurs-asr"))
+EN, ZH, JA, ES = "en_us", "cmn_hans_cn", "ja_jp", "es_419"
+DIRECTIONS = [(EN, ZH, 100), (ZH, EN, 100), (JA, ZH, 20), (ZH, JA, 20), (ES, ZH, 20), (EN, ES, 20)]
+
+
+def references(locale, folder):
+    file = folder / locale / "test.tsv"
+    if not file.exists():
+        file.parent.mkdir(parents=True, exist_ok=True)
+        fleurs["fetch"](locale, "test.tsv", file)
+    if fleurs["sha256"](file) != fleurs["TSV_SHA256"][locale]:
+        raise ValueError(f"Unexpected official test metadata for {locale}")
+    with file.open(encoding="utf-8", newline="") as source:
+        result = {}
+        for prompt, _, text, *_ in csv.reader(source, delimiter="\t", quoting=csv.QUOTE_NONE):
+            if prompt in result and result[prompt] != text:
+                raise ValueError(f"Conflicting recordings of sentence {prompt}")
+            result[prompt] = text
+        return result
+
+
+def evaluate(worker, source, target, ids, texts, review):
+    metric = CHRF(word_order=2)
+    outputs, expected, rows = [], [], []
+    for prompt in ids:
+        request = {"id": prompt, "text": texts[source][prompt],
+                   "sourceLanguage": fleurs["SUITES"][source][0], "targetLanguage": fleurs["SUITES"][target][0]}
+        started = time.monotonic()
+        worker.stdin.write(json.dumps(request) + "\n")
+        worker.stdin.flush()
+        reply = json.loads(worker.stdout.readline())
+        if reply["id"] != prompt or reply.get("error") or reply.get("translationError"):
+            raise RuntimeError(f"Translation failed for {source}/{target}/{prompt}: {reply}")
+        # Preserve empty and same-language responses in the score.
+        output = reply.get("translation") or reply.get("text") or ""
+        reference = texts[target][prompt]
+        rows.append({"prompt": int(prompt), "ms": round((time.monotonic() - started) * 1000),
+                     "chrF++": round(metric.sentence_score(output, [reference]).score, 3),
+                     "unchanged": output.strip() == request["text"].strip()})
+        outputs.append(output)
+        expected.append(reference)
+        if review is not None:
+            review.write(json.dumps({"source": source, "target": target, "prompt": prompt, "text": request["text"],
+                                     "translation": output, "reference": reference}, ensure_ascii=False) + "\n")
+    score = metric.corpus_score(outputs, [expected])
+    return {"count": len(ids), "chrF++": round(score.score, 3), "metric": str(metric.get_signature()),
+            "unchanged": sum(r["unchanged"] for r in rows), "rows": rows}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--app", type=Path, default=ROOT / "dist/Patter.app")
+    parser.add_argument("--models", type=Path, default=Path.home() / "Library/Application Support/Patter/Models")
+    parser.add_argument("--model", choices=["default", "larger"], default="default")
+    parser.add_argument("--imported", help="Evaluate a repository@revision already installed via Patter")
+    parser.add_argument("--worker", type=Path, help="Use a separate packaged worker and its adjacent Metal bundles")
+    parser.add_argument("--metadata", type=Path, help="Cache of pinned public test.tsv files")
+    parser.add_argument("--review", type=Path, help="Optional private per-sentence material for qualitative review")
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    presets = [m for m in json.loads((ROOT / "packages/MLXRuntime/models.json").read_text()) if m["kind"] == "mt"]
+    if args.imported:
+        imported = json.loads((args.models / "imports.json").read_text())
+        preset = next(m for m in imported if m["kind"] == "mt" and m.get("repository", "") + "@" + m["revision"] == args.imported)
+    else:
+        preset = presets[0 if args.model == "default" else 1]
+    model = args.models / preset.get("storage", "mt")
+    for asset in preset["files"]:
+        path = model / asset["path"]
+        if asset.get("gitBlobSHA1"):
+            header = f"blob {path.stat().st_size}\0".encode()
+            verified = hashlib.sha1(header + path.read_bytes()).hexdigest() == asset["gitBlobSHA1"]
+        else:
+            verified = fleurs["sha256"](path) == asset["sha256"]
+        if not verified:
+            raise ValueError(f"Model file {asset['path']} does not match {preset['revision']}")
+    binary = args.worker.resolve() if args.worker else args.app.resolve() / "Contents/Helpers/patter-mlx-worker"
+    report = {"dataset": "google/fleurs", "revision": fleurs["REV"], "split": "test",
+              "attribution": "FLEURS, Alexis Conneau et al.; parallel sentences from FLORES-101",
+              "license": "CC-BY-4.0", "model": preset["name"], "modelRevision": preset["revision"],
+              "workerSHA256": fleurs["sha256"](binary), "directions": {}}
+    with tempfile.TemporaryDirectory() as scratch:
+        texts = {lang: references(lang, args.metadata or Path(scratch)) for lang in [EN, ZH, JA, ES]}
+        child = subprocess.Popen(["sandbox-exec", "-p", "(version 1)(allow default)(deny network-outbound)",
+                                  str(binary), "--mt", str(model)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        review = args.review.open("w", encoding="utf-8") if args.review else None
+        try:
+            for source, target, count in DIRECTIONS:
+                common = texts[source].keys() & texts[target].keys()
+                ranked = sorted(common, key=lambda k: hashlib.sha256(("patter-parallel-text-v1/" + k).encode()).digest())
+                assert len(ranked) >= count
+                result = evaluate(child, source, target, ranked[:count], texts, review)
+                key = source + "/" + target
+                report["directions"][key] = result
+                args.output.write_text(json.dumps(report, indent=2) + "\n")
+                print(key, result["count"], result["chrF++"], flush=True)
+            child.stdin.close()
+            if child.wait(timeout=20):
+                raise RuntimeError("Worker exited with an error")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            if review is not None:
+                review.close()
+
+
+if __name__ == "__main__":
+    main()
+

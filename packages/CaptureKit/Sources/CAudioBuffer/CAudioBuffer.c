@@ -1,0 +1,182 @@
+#include "CAudioBuffer.h"
+#include <libproc.h>
+#include <mach/mach_time.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+
+// The HAL mono tap writes one native Float32 input stream. Only the HAL thread
+// writes slots; only the consumer advances readIndex. Neither waits for the other.
+enum { framesPerBlock = 1024 };
+typedef struct {
+    float samples[framesPerBlock];
+    uint32_t frames;
+    uint64_t sampleStart;
+    uint64_t hostTime;
+} AudioBlock;
+
+struct PatterAudioRing {
+    PatterAudioRing *right;
+    _Atomic uint64_t writeIndex;
+    _Atomic uint64_t readIndex;
+    _Atomic uint64_t dropped;
+    _Atomic bool discard;
+    _Atomic bool formatChanged;
+    uint64_t nextSample;
+    uint64_t nextReadSample;
+    uint32_t readOffset;
+    uint32_t blocks;
+    double ticksPerFrame;
+    AudioBlock slots[];
+};
+
+PatterAudioRing *PatterRingCreate(double rate, unsigned int blocks) {
+    if (!isfinite(rate) || rate <= 0 || blocks == 0 || blocks > 4096) return NULL;
+    PatterAudioRing *ring = calloc(1, sizeof(*ring) + blocks * sizeof(AudioBlock));
+    if (!ring) return NULL;
+    mach_timebase_info_data_t timebase;
+    mach_timebase_info(&timebase);
+    ring->ticksPerFrame = (1e9 / rate) * timebase.denom / timebase.numer;
+    ring->blocks = blocks;
+    atomic_init(&ring->writeIndex, 0);
+    atomic_init(&ring->readIndex, 0);
+    atomic_init(&ring->dropped, 0);
+    atomic_init(&ring->discard, false);
+    atomic_init(&ring->formatChanged, false);
+    return ring;
+}
+
+PatterAudioRing *PatterStereoRingCreate(double rate, unsigned int blocks) {
+    PatterAudioRing *left = PatterRingCreate(rate, blocks);
+    if (!left) return NULL;
+    left->right = PatterRingCreate(rate, blocks);
+    if (!left->right) { free(left); return NULL; }
+    return left;
+}
+
+PatterAudioRing *PatterRingChannel(PatterAudioRing *root, unsigned int channel) {
+    if (!root || channel > 1) return NULL;
+    return channel == 0 ? root : root->right;
+}
+
+void PatterRingDestroy(PatterAudioRing *ring) {
+    if (ring) free(ring->right);
+    free(ring);
+}
+void PatterRingDiscard(PatterAudioRing *ring) {
+    atomic_store_explicit(&ring->discard, true, memory_order_release);
+}
+
+uint64_t PatterRingTotalDropped(PatterAudioRing *ring) {
+    return atomic_load_explicit(&ring->dropped, memory_order_relaxed);
+}
+
+bool PatterRingHasData(PatterAudioRing *ring) {
+    if (atomic_load_explicit(&ring->discard, memory_order_acquire)) return false;
+    return atomic_load_explicit(&ring->readIndex, memory_order_relaxed) !=
+           atomic_load_explicit(&ring->writeIndex, memory_order_acquire);
+}
+
+bool PatterRingFormatChanged(PatterAudioRing *ring) {
+    return atomic_load_explicit(&ring->formatChanged, memory_order_acquire);
+}
+
+static void writeChannel(PatterAudioRing *ring, const float *samples, uint32_t stride,
+                         uint32_t frames, uint64_t start, uint64_t host) {
+    if (atomic_load_explicit(&ring->discard, memory_order_acquire)) return;
+    for (uint32_t offset = 0; offset < frames;) {
+        uint64_t write = atomic_load_explicit(&ring->writeIndex, memory_order_relaxed);
+        uint64_t read = atomic_load_explicit(&ring->readIndex, memory_order_acquire);
+        if (write - read >= ring->blocks) {
+            atomic_fetch_add_explicit(&ring->dropped, frames - offset, memory_order_relaxed);
+            break;
+        }
+        AudioBlock *block = &ring->slots[write % ring->blocks];
+        uint32_t count = frames - offset;
+        if (count > framesPerBlock) count = framesPerBlock;
+        if (stride == 1) {
+            memcpy(block->samples, samples + offset, sizeof(float) * count);
+        } else {
+            for (uint32_t i = 0; i < count; i++) block->samples[i] = samples[(offset + i) * stride];
+        }
+        block->frames = count;
+        block->sampleStart = start + offset;
+        block->hostTime = host + (uint64_t)(offset * ring->ticksPerFrame);
+        atomic_store_explicit(&ring->writeIndex, write + 1, memory_order_release);
+        offset += count;
+    }
+}
+
+OSStatus PatterCaptureIOProc(AudioObjectID device, const AudioTimeStamp *now,
+                             const AudioBufferList *input, const AudioTimeStamp *time,
+                             AudioBufferList *output, const AudioTimeStamp *outputTime, void *context) {
+    PatterAudioRing *ring = context;
+    if (!input || !input->mNumberBuffers) return noErr;
+    if (atomic_load_explicit(&ring->discard, memory_order_acquire) &&
+        (!ring->right || atomic_load_explicit(&ring->right->discard, memory_order_acquire))) return noErr;
+
+    const uint32_t channels = ring->right ? 2 : 1;
+    const AudioBuffer *first = &input->mBuffers[0];
+    const float *left = first->mData, *right = NULL;
+    uint32_t stride;
+    if (input->mNumberBuffers == 1 && first->mNumberChannels == channels) {
+        stride = channels;
+        if (!left || !first->mDataByteSize) return noErr;
+        if (first->mDataByteSize % (sizeof(float) * stride)) goto formatChanged;
+        if (ring->right) right = left + 1;
+    } else if (channels == 2 && input->mNumberBuffers == 2) {
+        const AudioBuffer *second = &input->mBuffers[1];
+        if (first->mNumberChannels != 1 || second->mNumberChannels != 1 ||
+            first->mDataByteSize != second->mDataByteSize || first->mDataByteSize % sizeof(float)) goto formatChanged;
+        if (!first->mDataByteSize) return noErr;
+        right = second->mData;
+        if (!left || !right) goto formatChanged;
+        stride = 1;
+    } else {
+        goto formatChanged;
+    }
+    uint32_t frames = first->mDataByteSize / (sizeof(float) * stride);
+    uint64_t start = ring->nextSample;
+    ring->nextSample += frames;
+    uint64_t host = time && (time->mFlags & kAudioTimeStampHostTimeValid)
+                         ? time->mHostTime : mach_absolute_time();
+    writeChannel(ring, left, stride, frames, start, host);
+    if (ring->right) writeChannel(ring->right, right, stride, frames, start, host);
+    return noErr;
+
+formatChanged:
+    atomic_store_explicit(&ring->formatChanged, true, memory_order_release);
+    return noErr;
+}
+
+uint32_t PatterRingRead(PatterAudioRing *ring, float *output, uint32_t capacity,
+                        uint64_t *sampleStart, uint64_t *hostTime, uint64_t *gap) {
+    if (!capacity || !output || atomic_load_explicit(&ring->discard, memory_order_acquire)) return 0;
+    uint64_t read = atomic_load_explicit(&ring->readIndex, memory_order_relaxed);
+    if (read == atomic_load_explicit(&ring->writeIndex, memory_order_acquire)) return 0;
+    AudioBlock *block = &ring->slots[read % ring->blocks];
+    uint32_t count = block->frames - ring->readOffset;
+    if (count > capacity) count = capacity;
+    *sampleStart = block->sampleStart + ring->readOffset;
+    *hostTime = block->hostTime + (uint64_t)(ring->readOffset * ring->ticksPerFrame);
+    *gap = *sampleStart - ring->nextReadSample;
+    ring->nextReadSample = *sampleStart + count;
+    memcpy(output, block->samples + ring->readOffset, count * sizeof(float));
+    ring->readOffset += count;
+    if (ring->readOffset == block->frames) {
+        ring->readOffset = 0;
+        atomic_store_explicit(&ring->readIndex, read + 1, memory_order_release);
+    }
+    return count;
+}
+
+uint64_t PatterProcessStart(int32_t pid) {
+    struct proc_bsdinfo info;
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) return 0;
+    return info.pbi_start_tvsec * 1000000 + info.pbi_start_tvusec;
+}
+
+OSStatus PatterInstallIOProc(AudioObjectID device, PatterAudioRing *ring, AudioDeviceIOProcID *outProc) {
+    return AudioDeviceCreateIOProcID(device, PatterCaptureIOProc, ring, outProc);
+}

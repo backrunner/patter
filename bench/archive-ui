@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Exercise the packaged archive UI and Save panel with a temporary archive and an already-authorized AX driver."""
+import json
+import os
+import plistlib
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+repo = Path(__file__).resolve().parent.parent
+source = Path(os.environ.get("PATTER_APP", repo / "dist/Patter.app")).resolve(strict=True)
+with tempfile.TemporaryDirectory(prefix="patter-archive-ui-", dir="/tmp") as temp:
+    qa = Path(temp).resolve()
+    app = qa / "ArchiveReview.app"
+    home = qa / "Home"
+    history = home / "Library/Application Support/Patter/History"
+    exports = home / ("Archive-QA-Export-" + qa.name.split("-")[-1])
+    exports.mkdir(parents=True)
+    subprocess.run([sys.executable, repo / "bench/transcript-ui/archive.py", history,
+                    repo / ".agents/evidence/2026-12-04/dense-30m/events.jsonl"], check=True)
+    subprocess.run(["ditto", source, app], check=True)
+    plist = app / "Contents/Info.plist"
+    info = plistlib.loads(plist.read_bytes())
+    info["CFBundleIdentifier"] = "app.patter.qa.archive"
+    info["CFBundleName"] = "Patter Archive QA"
+    plist.write_bytes(plistlib.dumps(info))
+    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", "--identifier", info["CFBundleIdentifier"], app], check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
+    driver = qa / "drive"
+    subprocess.run(["swiftc", repo / "bench/transcript-ui/Drive.swift", "-o", driver], check=True)
+    real_home = Path.home().resolve()
+    profile = "(version 1)(allow default)(deny file-read* file-write* (subpath %s))(deny file-write* (subpath %s))" % (
+        json.dumps(str(real_home / "Library/Application Support/Patter/History")), json.dumps(str(real_home)))
+    env = dict(os.environ, CFFIXED_USER_HOME=str(home))
+    with (qa / "application.log").open("w") as log:
+        proc = subprocess.Popen(["sandbox-exec", "-p", profile, app / "Contents/MacOS/Patter", "--show-controls",
+                                 "-AppleLanguages", "(en)", "-openedBefore", "YES", "-saveTranscripts", "NO",
+                                 "-screenShortcutsEnabled", "NO", "-NSNavLastRootDirectory", str(exports),
+                                 "-NSNavLastCurrentDirectory", str(exports)], env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            dest = exports / "Patter.txt"
+            subprocess.run([driver, str(proc.pid), dest], check=True, timeout=150)
+            output = dest.read_text()
+            markers = re.findall(r"Archive QA row (\d{4})", output)
+            assert markers == [f"{i:04d}" for i in range(1, 1373)], (len(markers), markers[:3], markers[-3:])
+            assert "The library opens on Friday morning." in output
+            with sqlite3.connect(f"file:{history}/transcripts.sqlite?mode=ro", uri=True) as db:
+                assert db.execute("SELECT COUNT(*),COUNT(DISTINCT source) FROM lines").fetchone() == (1372, 2)
+            print(f"PASS: TXT contains all 1,372 unique row markers, in chronological order, including the final page ({len(output.encode()):,} bytes).", flush=True)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()

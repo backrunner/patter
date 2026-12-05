@@ -1,0 +1,52 @@
+{
+  "speaker": { "message": "Speaker" },
+  "description": {
+    "message": "Translate this page or caption audio from a selected tab with Patter for macOS."
+  },
+  "language": {
+    "message": "Translate to"
+  },
+  "captions": {
+    "message": "Tab captions"
+  },
+  "start": {
+    "message": "Start captions"
+  },
+  "stop": {
+    "message": "Stop captions"
+  },
+  "page": {
+    "message": "Page translation"
+  },
+  "original": {
+    "message": "Original"
+  },
+  "bilingual": {
+    "message": "Bilingual"
+  },
+  "replace": {
+    "message": "Translation"
+  },
+  "unavailable": {
+    "message": "Open a regular webpage to use Patter."
+  },
+  "setup": {
+    "message": "Enable the Chrome connection in Patter settings on your Mac."
+  },
+  "overflow": {
+    "message": "An audio segment was skipped while inference was busy."
+  },
+  "waiting": {
+    "message": "Listening…"
+  },
+  "changed": {
+    "message": "This page changed. Start again on the new page."
+  },
+  "disconnected": {
+    "message": "Patter disconnected. Open its Chrome settings to reconnect."
+  },
+  "partial": {
+    "message": "Some page text could not be translated. Switch to Original to retry."
+  }
+}
+

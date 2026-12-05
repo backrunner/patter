@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Score user-visible speaker activity for one entire AMI recording without resetting across chunks."""
+import argparse
+import base64
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import time
+import wave
+import xml.etree.ElementTree as ET
+import zipfile
+
+from diarization_metrics import score
+from separation_metrics import distance, words
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("recording",type=Path)
+parser.add_argument("reference",type=Path,help="only_words RTTM for this meeting")
+parser.add_argument("--worker",type=Path,required=True)
+parser.add_argument("--asr",type=Path,default=Path.home()/"Library/Application Support/Patter/Models/asr")
+parser.add_argument("--diarization",type=Path,required=True)
+parser.add_argument("--chunk-seconds",type=int,default=8,choices=range(2,31))
+parser.add_argument("--manual",type=Path,help="optional AMI word ZIP for transcript WER on eligible single-speaker windows")
+parser.add_argument("--hypothesis",type=Path,help="optional new RTTM file for independent NIST scoring")
+args=parser.parse_args()
+if args.hypothesis and args.hypothesis.exists():parser.error("Choose a new hypothesis file.")
+meeting=args.recording.name.split(".")[0]
+refs=[]
+for line in args.reference.read_text().splitlines():
+    row=line.split()
+    if row and row[0]=="SPEAKER" and row[1]==meeting:
+        start,duration=map(float,row[3:5])
+        refs.append((start,start+duration,row[7]))
+if not refs:parser.error("Reference did not contain this recording.")
+
+
+lexical=[]
+if args.manual:
+    with zipfile.ZipFile(args.manual) as manual:
+        meetings=ET.fromstring(manual.read("corpusResources/meetings.xml"))
+        metadata=next(m for m in meetings.iter("meeting") if m.get("observation")==meeting)
+        ids={p.get("nxt_agent"):p.get("global_name") for p in metadata}
+        for letter,speaker in ids.items():
+            if not speaker or not letter:
+                continue
+            root=ET.fromstring(manual.read(f"words/{meeting}.{letter}.words.xml"))
+            for w in root.findall("w"):
+                if w.get("punc")!="true" and w.text and words(w.text):
+                    lexical.append((float(w.attrib["starttime"]),float(w.attrib["endtime"]),speaker,w.text))
+    lexical.sort()
+single_speaker_clips=[]
+
+
+cmd=[str(args.worker.resolve()),"--asr",str(args.asr),"--diarization",str(args.diarization)]
+turns=[]
+missing=0
+chunk_count=0
+started=time.monotonic()
+with wave.open(str(args.recording)) as audio,subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as worker:
+    if audio.getparams()[:3]!=(1,2,16000):parser.error("Provide a 16kHz mono PCM16 meeting track.")
+    duration=audio.getnframes()/16000
+    while audio.tell()<audio.getnframes():
+        start=audio.tell()/16000
+        pcm=audio.readframes(16000*args.chunk_seconds)
+        req={"id":str(chunk_count),"sourceID":meeting,"pcm16Base64":base64.b64encode(pcm).decode()}
+        worker.stdin.write(json.dumps(req)+"\n");worker.stdin.flush()
+        reply=json.loads(worker.stdout.readline())
+        if "error" in reply:raise ValueError(reply["error"])
+        if reply.get("text") and not reply.get("speakerTurns"):missing+=1
+        if lexical:
+            end=start+len(pcm)/32000
+            truth=[r for r in lexical if r[0]<end and r[1]>start]
+            speakers={r[2] for r in truth}
+            gold=words(" ".join(r[3] for r in truth if start <= (r[0]+r[1])/2 < end))
+            if len(speakers)==1 and len(gold)>=3:
+                single_speaker_clips.append((gold, next(iter(speakers)), reply))
+        for span in reply.get("speakerTurns",[]):
+            for speaker in span["speakers"]:
+                turns.append((start+span["start"],min(duration,start+span["end"]),str(speaker)))
+        chunk_count+=1
+    worker.stdin.close()
+    worker.wait(timeout=10)
+if not turns:raise ValueError("No attributed turns returned.")
+if args.hypothesis:
+    # Eliminating adjacent edges for the same speaker avoids apparent overlap when RTTM
+    # start and duration are rounded separately by another implementation.
+    speakers={}
+    for start,end,speaker in sorted(turns):
+        intervals=speakers.setdefault(speaker,[])
+        left,right=round(start*1000),round(end*1000)
+        if intervals and left<=intervals[-1][1]:
+            intervals[-1][1]=max(right,intervals[-1][1])
+        else:
+            intervals.append([left,right])
+    with args.hypothesis.open("x") as rttm:
+        rows=sorted((left,right,s) for s,intervals in speakers.items() for left,right in intervals)
+        for left,right,speaker in rows:
+            rttm.write(f"SPEAKER {meeting} 1 {left/1000:.3f} {(right-left)/1000:.3f} <NA> <NA> {speaker} <NA> <NA>\n")
+full=score(refs,turns,duration)
+words_score={}
+if args.manual:
+    mapped=full["assignedSpeakerMap"]
+    total=plain=attributed=0
+    for gold,speaker,reply in single_speaker_clips:
+        total+=len(gold)
+        plain+=distance(gold,words(reply.get("text","")))
+        matched=[]
+        wrong=0
+        labels=reply.get("speakerTurns",[])
+        if not labels:
+            wrong=len(words(reply.get("text","")))
+        for turn in labels:
+            output=words(turn["text"])
+            if list(turn["speakers"]) and {mapped[str(s)] for s in turn["speakers"]}=={speaker}:
+                matched.extend(output)
+            else:
+                wrong+=len(output)
+        attributed+=distance(gold,matched)+wrong
+    words_score={"eligibleWindows":len(single_speaker_clips),"referenceWords":total,
+                 "plainErrors":plain,"plainWERPercent":round(100*plain/total,2) if total else None,
+                 "attributedErrors":attributed,"attributedWERPercent":round(100*attributed/total,2) if total else None}
+print(json.dumps({"file":args.recording.name,"recordingSHA256":hashlib.sha256(args.recording.read_bytes()).hexdigest(),
+                  "rttmSHA256":hashlib.sha256(args.reference.read_bytes()).hexdigest(),"seconds":duration,
+                  "chunkSeconds":args.chunk_seconds,"chunks":chunk_count,"nonemptyTextWithoutSpeakerChunks":missing,
+                  "labeledSpeakerIntervals":len(turns),"workerWallSeconds":round(time.monotonic()-started,3),
+                  "singleSpeakerWords":words_score,"allTimeNoCollarOverlapScored":full,
+                  "excludeWithin250msOfEachReferenceBoundary":score(refs,turns,duration,0.25)},indent=2))

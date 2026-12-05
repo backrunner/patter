@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Create deterministic 16 kHz two-speaker R1 fixtures from OpenSLR's official LibriSpeech test-clean archive."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tarfile
+
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument("archive",type=Path)
+parser.add_argument("output",type=Path)
+args=parser.parse_args()
+digest=hashlib.md5()
+with args.archive.open("rb") as src:
+    for block in iter(lambda:src.read(1024*1024),b""):
+        digest.update(block)
+if digest.hexdigest() != "32fa31d27d2e1cad72775fee3f4849a9":
+    parser.error("Use the official SLR12 test-clean.tar.gz with its published checksum")
+references={}
+with tarfile.open(args.archive,"r|gz") as archive:
+    for item in archive:
+        if not item.name.endswith(".trans.txt"):
+            continue
+        for row in archive.extractfile(item).read().decode().splitlines():
+            identifier,text = row.split(" ",1)
+            if 8<=len(text.split())<=12:
+                references.setdefault(identifier.split("-")[0],[]).append((identifier,text))
+speakers=sorted(references,key=int)[:12]
+wanted=dict(sorted(references[s])[0] for s in speakers)
+args.output.mkdir(parents=True,exist_ok=True)
+with tarfile.open(args.archive,"r|gz") as archive:
+    for item in archive:
+        identifier=Path(item.name).stem
+        if item.name.endswith(".flac") and identifier in wanted:
+            audio=args.output/(identifier+".flac")
+            audio.write_bytes(archive.extractfile(item).read())
+            subprocess.run(["afconvert","-f","WAVE","-d","LEI16@16000","-c","1",str(audio),str(audio.with_suffix(".wav"))],check=True)
+            audio.unlink()
+attribution = "LibriSpeech ASR corpus, Vassil Panayotov, Guoguo Chen, Daniel Povey and Sanjeev Khudanpur, CC BY 4.0. https://www.openslr.org/12/ https://creativecommons.org/licenses/by/4.0/"
+inputs=[dict(id=k,wav=str((args.output/(k+".wav")).resolve()),text=v,attribution=attribution) for k,v in wanted.items()]
+pairs=[inputs[i:i+2] for i in range(0,len(inputs),2)]
+(args.output/"pairs.json").write_text(json.dumps(pairs,indent=2)+"\n")
+print(args.output/"pairs.json")

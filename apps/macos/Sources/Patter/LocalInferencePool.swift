@@ -1,0 +1,174 @@
+import Foundation
+
+/// Worker arguments identify a compatible warm process. Weights load on demand.
+struct LocalModelSetup: Equatable {
+    let asr: URL
+    let mt: URL?
+    let diarizer: URL?
+    let executable: URL
+    var vad: URL? = nil
+
+    static var selected: Self {
+        Self(asr: ModelLibrary.selectedURL(for: "asr"), mt: ModelLibrary.selectedURL(for: "mt"),
+             diarizer: ModelLibrary.selectedDiarizer(),
+             executable: Bundle.main.bundleURL.appending(path: "Contents/Helpers/patter-mlx-worker"), vad: ModelLibrary.selectedVAD())
+    }
+}
+
+/// The packaged clients delegate to one per-user service. Direct workers remain
+/// available for the service itself and isolated benchmark/test executables.
+/// Live captions lead queued document text, with periodic text service.
+/// Mutable scheduling state and tickets are confined to the serial queue.
+final class LocalInferencePool: @unchecked Sendable {
+    static let shared = LocalInferencePool(useService: SharedInferenceClient.isPackagedClient)
+    typealias Reply = Result<InferenceResult, Error>
+    typealias Operation = (InferenceWorker, @escaping (Reply) -> Void) -> Void
+
+    private final class Ticket: @unchecked Sendable { var cancelled = false }
+    private struct Job {
+        let ticket: Ticket
+        let owner: UUID?
+        let setup: LocalModelSetup
+        let operation: Operation
+        let continuation: CheckedContinuation<InferenceResult, Error>
+    }
+
+    private let queue = DispatchQueue(label: "app.patter.local-model-scheduler", qos: .userInitiated)
+    private var pending = [Job]()
+    private var active: Job?
+    private var worker: InferenceWorker?
+    private var configuration: LocalModelSetup?
+    private var owners = Set<UUID>()
+    private var captionBurst = 0
+    private var remainingUse = UUID()
+    private var unloadAfterRequest = false
+    private var unloadWhenDrained = false
+    private var pressure: DispatchSourceMemoryPressure?
+    private let service: SharedInferenceClient?
+
+    init(useService: Bool = false) {
+        service = useService ? SharedInferenceClient() : nil
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
+        source.setEventHandler { [weak self] in self?.releaseForPressure() }
+        source.resume()
+        pressure = source
+    }
+
+    func perform(_ input: LocalInferenceInput, owner: UUID?, setup: LocalModelSetup, requiresLiveOwner: Bool = false,
+                 original: ((InferenceResult) -> Void)? = nil) async throws -> InferenceResult {
+        if let service, setup.executable.standardizedFileURL == SharedInferenceClient.worker.standardizedFileURL {
+            return try await service.perform(input, owner: owner, setup: setup, original: original)
+        }
+        return try await run(owner: owner, setup: setup, requiresLiveOwner: requiresLiveOwner) { worker, done in
+            worker.submit(input, original: original, completion: done)
+        }
+    }
+
+    func run(owner: UUID?, setup: LocalModelSetup, requiresLiveOwner: Bool = false, operation: @escaping Operation) async throws -> InferenceResult {
+        let ticket = Ticket()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                queue.async { [self] in
+                    guard !ticket.cancelled else { continuation.resume(throwing: CancellationError()); return }
+                    if requiresLiveOwner, let owner, !owners.contains(owner) {
+                        continuation.resume(throwing: CancellationError()); return
+                    }
+                    guard pending.count < 32 else {
+                        continuation.resume(throwing: PatterError(l("Local inference queue is full.", "本地推理队列已满。")))
+                        return
+                    }
+                    if let owner { owners.insert(owner); unloadWhenDrained = false }
+                    pending.append(Job(ticket: ticket, owner: owner, setup: setup, operation: operation, continuation: continuation))
+                    pump()
+                }
+            }
+        } onCancel: {
+            self.queue.async { self.cancel(ticket) }
+        }
+    }
+
+    private func pump() {
+        guard active == nil else { return }
+        guard !pending.isEmpty else {
+            if unloadWhenDrained { unloadWhenDrained = false; unload(); return }
+            let token = UUID()
+            remainingUse = token
+            queue.asyncAfter(deadline: .now() + 30) { [weak self] in
+                guard let self, self.remainingUse == token, self.active == nil else { return }
+                self.unload()
+            }
+            return
+        }
+        remainingUse = UUID()
+        let caption = pending.firstIndex { $0.owner != nil }
+        let document = pending.firstIndex { $0.owner == nil }
+        let index = (captionBurst >= 4 ? document : caption) ?? caption ?? 0
+        let job = pending.remove(at: index)
+        captionBurst = job.owner == nil ? 0 : min(4, captionBurst + 1)
+        active = job
+        do {
+            if configuration != job.setup { unload() }
+            if worker == nil {
+                worker = try InferenceWorker(asr: job.setup.asr, mt: job.setup.mt, diarizer: job.setup.diarizer, vad: job.setup.vad, executable: job.setup.executable)
+                configuration = job.setup
+            }
+            job.operation(worker!) { reply in self.queue.async { self.finish(job, reply) } }
+        } catch { finish(job, .failure(error)) }
+    }
+
+    private func finish(_ job: Job, _ reply: Reply) {
+        guard active?.ticket === job.ticket else { return }
+        active = nil
+        let result: Reply = job.ticket.cancelled ? .failure(CancellationError()) : reply
+        if case .failure = result { unload() }
+        if unloadAfterRequest { unloadAfterRequest = false; unload() }
+        job.continuation.resume(with: result)
+        pump()
+    }
+
+    private func cancel(_ ticket: Ticket) {
+        ticket.cancelled = true
+        if active?.ticket === ticket { worker?.stop() }
+        else if let index = pending.firstIndex(where: { $0.ticket === ticket }) {
+            pending.remove(at: index).continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    func retain(owner: UUID) {
+        queue.sync { owners.insert(owner); unloadWhenDrained = false }
+    }
+    func release(owner: UUID) {
+        service?.cancel(owner: owner)
+        queue.sync {
+            // A service-side caption job may finish after its socket closes.
+            let present = owners.remove(owner) != nil
+            for job in pending.filter({ $0.owner == owner }) { cancel(job.ticket) }
+            if let job = active, job.owner == owner { cancel(job.ticket) }
+            if present && owners.isEmpty {
+                if active == nil && pending.isEmpty { unload() } else { unloadWhenDrained = true }
+            }
+        }
+    }
+
+    /// An active bounded request may finish before relinquishing its weights.
+    private func releaseForPressure() {
+        if active == nil { unload() } else { unloadAfterRequest = true }
+    }
+    func reclaimMemory() { queue.sync { releaseForPressure() } }
+
+    func shutdown() {
+        service?.cancel(owner: nil)
+        queue.sync {
+            owners.removeAll()
+            for job in pending { job.continuation.resume(throwing: CancellationError()) }
+            pending.removeAll()
+            if let job = active { cancel(job.ticket) } else { unload() }
+        }
+    }
+    private func unload() {
+        worker?.stop()
+        worker = nil
+        configuration = nil
+    }
+}

@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Measure an idle menu-bar instance without starting any capture or inference."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import platform
+import statistics
+import subprocess
+import time
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--app", type=Path, default=Path("dist/Patter.app"))
+parser.add_argument("--seconds", type=int, default=300)
+args = parser.parse_args()
+if args.seconds < 10:
+    parser.error("measure for at least 10 seconds")
+binary = args.app.resolve() / "Contents/MacOS/Patter"
+
+
+def sample(pid):
+    output = subprocess.check_output(["ps", "-p", str(pid), "-o", "time=", "-o", "rss="], text=True)
+    value, rss = output.split()
+    parts = [float(v) for v in value.split(":")]
+    cpu = sum(v * 60 ** i for i, v in enumerate(reversed(parts)))
+    children = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
+    if children.returncode != 1:
+        raise RuntimeError("unexpected child process or process enumeration failure")
+    return cpu, int(rss) / 1024
+
+
+with subprocess.Popen([str(binary), "-openedBefore", "YES", "-screenShortcutsEnabled", "NO"],
+                      stdout=subprocess.DEVNULL) as app:
+    try:
+        time.sleep(3)
+        start = time.monotonic()
+        cpu_start, rss = sample(app.pid)
+        memory = [rss]
+        while time.monotonic() < start + args.seconds:
+            time.sleep(max(0.01, min(5, start + args.seconds - time.monotonic())))
+            cpu_end, rss = sample(app.pid)
+            memory.append(rss)
+        elapsed = time.monotonic() - start
+        print(json.dumps(dict(wallSeconds=round(elapsed, 2), cpuSeconds=round(cpu_end-cpu_start, 3),
+                              percentOfOneCore=round(100 * (cpu_end-cpu_start) / elapsed, 3),
+                              residentMedianMiB=round(statistics.median(memory), 2),
+                              residentPeakMiB=round(max(memory), 2), samples=len(memory),
+                              observedChildren=0, system=platform.mac_ver()[0],
+                              binarySHA256=hashlib.sha256(binary.read_bytes()).hexdigest()), indent=2))
+    finally:
+        app.terminate()
+        app.wait(timeout=10)
+

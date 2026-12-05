@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Run the native Patter client and packaged TLS host with a deterministic localhost relay."""
+import argparse
+import base64
+import collections
+import contextlib
+import hashlib
+import http.client
+import http.server
+import json
+import math
+import os
+from pathlib import Path
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+JITTER_MS = [45, 80, 35, 70, 55, 95, 40, 60]
+
+
+class Lab:
+    def __init__(self, folder, host_port, pin):
+        self.folder = folder
+        self.host_port = host_port
+        self.pin = pin
+        self.lock = threading.Lock()
+        self.events = []
+        self.ids = {}
+        self.counts = collections.Counter()
+        self.started = time.monotonic()
+
+    def record(self, scenario, event, request_id, **details):
+        with self.lock:
+            alias = self.ids.setdefault(request_id, len(self.ids) + 1) if request_id else None
+            row = dict(scenario=scenario, event=event, request=alias,
+                       atMs=round((time.monotonic() - self.started)*1000), **details)
+            self.events.append(row)
+            if scenario in {'early', 'late', 'repeat', 'hostbusy'}:
+                mark = self.folder / (scenario + '-' + event)
+                pending = mark.with_suffix('.tmp')
+                pending.write_text(json.dumps(row))
+                pending.replace(mark)
+
+    def sequence(self, scenario):
+        with self.lock:
+            index = self.counts[scenario]
+            self.counts[scenario] += 1
+            return index
+
+
+class PinnedHost(http.client.HTTPSConnection):
+    def __init__(self, lab):
+        # The host uses a one-off self-signed certificate. Verify the exact DER
+        # fingerprint from its admin pipe before sending headers or an audio body.
+        super().__init__('127.0.0.1', lab.host_port, timeout=15, context=ssl._create_unverified_context())
+        self.pin = lab.pin
+
+    def connect(self):
+        super().connect()
+        if hashlib.sha256(self.sock.getpeercert(binary_form=True)).hexdigest() != self.pin:
+            self.close()
+            raise ssl.SSLError('Wrong upstream host certificate')
+
+
+class Relay(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    def setup(self):
+        super().setup()
+        self.upstream = PinnedHost(self.server.lab)
+
+    def finish(self):
+        self.upstream.close()
+        super().finish()
+
+    def log_message(self, *unused):
+        pass
+
+    def dispatch(self):
+        lab = self.server.lab
+        _, scenario, relative = self.path.split('/', 2)
+        body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        key = self.headers.get('X-Patter-Request-ID')
+        if self.command == 'DELETE':
+            key = relative.rsplit('/', 1)[-1]
+        headers = {k:v for k,v in self.headers.items() if k.lower() not in {'host', 'connection', 'transfer-encoding', 'content-length'}}
+
+        def forward():
+            self.upstream.request(self.command, '/' + relative, body=body, headers=headers)
+            upstream = self.upstream.getresponse()
+            return upstream.status, upstream.read()
+
+        def respond(status, data):
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ssl.SSLError):
+                self.close_connection = True
+
+        if self.command == 'DELETE':
+            status, data = forward()
+            lab.record(scenario, 'cancelled', key, status=status)
+            respond(status, data)
+            return
+        index = lab.sequence(scenario)
+        if scenario == 'busy' and index < 2:
+            lab.record(scenario, 'busy', key, status=429)
+            respond(429, b'{"error":"busy"}')
+            return
+        delay = JITTER_MS[index % len(JITTER_MS)] if scenario == 'jitter' else 0
+        if delay:
+            time.sleep(delay / 2000)
+        if scenario == 'early':
+            lab.record(scenario, 'held', key)
+            # Deliver the original request after a later cancellation overtakes it.
+            for _ in range(300):
+                if (lab.folder / 'early-cancelled').is_file():
+                    break
+                time.sleep(.01)
+        status, data = forward()
+        lab.record(scenario, 'arrived', key, status=status, addedRTTms=delay)
+        if scenario == 'late':
+            lab.record(scenario, 'held', key)
+            time.sleep(7)
+            lab.record(scenario, 'released', key)
+        if scenario == 'repeat':
+            repeated, _ = forward()
+            lab.record(scenario, 'duplicate', key, status=repeated)
+        if scenario == 'drop':
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+            return
+        if delay:
+            time.sleep(delay / 2000)
+        respond(status, data)
+
+    do_GET = do_POST = do_DELETE = dispatch
+
+
+class LocalServer(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client):
+        import sys
+        if not isinstance(sys.exception(), (ConnectionResetError, BrokenPipeError, ssl.SSLEOFError)):
+            super().handle_error(request, client)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--app', type=Path, default=ROOT / 'dist/Patter.app')
+    parser.add_argument('--host', type=Path, help='Override the packaged host for a before/after comparison')
+    parser.add_argument('--models', type=Path, default=Path.home() / 'Library/Application Support/Patter/Models')
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--swift-scratch', type=Path, help='Use a separate SwiftPM build directory')
+    args = parser.parse_args()
+    helper = args.app.resolve() / 'Contents/Helpers'
+    host_binary = args.host or helper / 'patter-host'
+    build_flags = ['-Xlinker', '-L' + str(ROOT / 'target/release')]
+    if args.swift_scratch:
+        build_flags += ['--scratch-path', str(args.swift_scratch)]
+    # Issue the five-minute invitation only once compilation is complete.
+    subprocess.run(['swift', 'build', '--build-tests', *build_flags], cwd=ROOT, check=True)
+    with tempfile.TemporaryDirectory(prefix='patter-lan-') as tmp, contextlib.ExitStack() as stack:
+        folder = Path(tmp)
+        host = subprocess.Popen([host_binary, '127.0.0.1:0', folder/'identity', helper/'patter-mlx-worker',
+                                 args.models/'asr', args.models/'mt'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        def stop():
+            host.stdin.close()
+            try:
+                host.wait(8)
+            except subprocess.TimeoutExpired:
+                host.kill()
+                host.wait()
+        stack.callback(stop)
+        ready = json.loads(host.stdout.readline())
+        host.stdin.write('{"action":"invite"}\n')
+        host.stdin.flush()
+        while True:
+            invitation = json.loads(host.stdout.readline())
+            if invitation['event'] == 'invite':
+                break
+        # The admin pipe also emits a bounded status transition for each job.
+        def observe_capacity():
+            for line in host.stdout:
+                event = json.loads(line)
+                if event.get('event') == 'devices':
+                    total = sum(d['audioRequests'] for d in event['devices'])
+                    if total >= 6:
+                        mark = folder / 'host-saturated'
+                        pending = mark.with_suffix('.tmp')
+                        pending.write_text(json.dumps({'audioRequests': total}))
+                        pending.replace(mark)
+        threading.Thread(target=observe_capacity, daemon=True).start()
+        lab = Lab(folder, ready['port'], ready['pin'])
+        server = LocalServer(('127.0.0.1', 0), Relay)
+        server.lab = lab
+        stack.callback(server.server_close)
+        # Use only this run's freshly generated test identity, discarded at exit.
+        identity = json.loads((folder/'identity/identity.json').read_text())
+        cert = folder / 'relay.pem'
+        key = folder / 'relay.key'
+        cert.write_text(ssl.DER_cert_to_PEM_cert(bytes(identity['cert'])))
+        key.write_text('-----BEGIN PRIVATE KEY-----\n' + base64.encodebytes(bytes(identity['key'])).decode() + '-----END PRIVATE KEY-----\n')
+        os.chmod(key,0o600)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        stack.callback(server.shutdown)
+        settings = dict(folder=str(folder), direct=ready['port'], relay=server.server_port, pin=ready['pin'], code=invitation['code'])
+        env = dict(os.environ, PATTER_LAN_LAB=json.dumps(settings))
+        swift = ['swift', 'test', '--skip-build', '--filter', 'RemoteInferenceTests/testLoopbackNetworkImpairment', *build_flags]
+        result = subprocess.run(swift, cwd=ROOT, env=env)
+        report = json.loads((folder/'measurements.json').read_text()) if (folder/'measurements.json').is_file() else {}
+        for scenario, values in report.get('asrMilliseconds', {}).items():
+            ordered = sorted(values)
+            report.setdefault('summaryMs', {})[scenario] = {
+                name: round(ordered[math.ceil(len(values) * q) - 1], 2)
+                for name, q in [('p50', .5), ('p95', .95)]
+            }
+        def statuses(scenario):
+            return [r for r in lab.events if r['scenario'] == scenario]
+        simulated, actual, lost = statuses('busy'), statuses('hostbusy'), statuses('drop')
+        checks = {
+            'simulatedBusyOnceAdmitted': [r['status'] for r in simulated] == [429, 429, 200] and len({r['request'] for r in simulated}) == 1,
+            'realBusyOnceAdmitted': [r['status'] for r in actual] in ([429, 200], [429, 429, 200]) and len({r['request'] for r in actual}) == 1,
+            'acceptedThenDisconnectedOnce': [r['status'] for r in lost] == [200],
+            'completed32Rounds': all(len(report.get('asrMilliseconds', {}).get(path, [])) == 32 for path in ('direct', 'clean', 'jitter')),
+        }
+        report.update(events=lab.events, jitterMs=JITTER_MS, hostSHA256=hashlib.sha256(host_binary.read_bytes()).hexdigest(),
+                      workerSHA256=hashlib.sha256((helper/'patter-mlx-worker').read_bytes()).hexdigest(), testExit=result.returncode,
+                      checks=checks)
+        args.output.write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+        return result.returncode or int(not all(checks.values()))
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

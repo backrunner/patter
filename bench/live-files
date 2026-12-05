@@ -1,0 +1,16 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+app=${1:-dist/Patter.app}
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/patter-live.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+
+# Both voices are synthesized to files. The app reads them at playback speed
+# without playing them or opening a system-audio tap.
+say -v Samantha -r 165 --data-format=BEI16@22050 -o "$scratch/Library.aiff" \
+    "The library opens each morning at nine. Students come here to read their books and write letters. The librarian is putting the books on the shelf."
+say -v Daniel -r 165 --data-format=BEI16@22050 -o "$scratch/Station.aiff" \
+    "The station is open this morning. I am waiting on the platform for the train. The next train will take us to the city. I can see the train from the station."
+
+sandbox-exec -p '(version 1)(allow default)(deny network-outbound)' \
+    "$app/Contents/MacOS/Patter" --benchmark-files "$scratch/Library.aiff" "$scratch/Station.aiff" --to Chinese

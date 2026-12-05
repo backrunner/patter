@@ -1,0 +1,52 @@
+{
+  "speaker": { "message": "说话人" },
+  "description": {
+    "message": "使用 macOS 上的 Patter 翻译当前网页或为此标签页的音频生成字幕。"
+  },
+  "language": {
+    "message": "翻译为"
+  },
+  "captions": {
+    "message": "标签页字幕"
+  },
+  "start": {
+    "message": "开始字幕"
+  },
+  "stop": {
+    "message": "停止字幕"
+  },
+  "page": {
+    "message": "网页翻译"
+  },
+  "original": {
+    "message": "原文"
+  },
+  "bilingual": {
+    "message": "双语"
+  },
+  "replace": {
+    "message": "译文"
+  },
+  "unavailable": {
+    "message": "请在普通网页中使用 Patter。"
+  },
+  "setup": {
+    "message": "请先在 Mac 的 Patter 设置中启用 Chrome 连接。"
+  },
+  "overflow": {
+    "message": "推理繁忙，已跳过一段音频。"
+  },
+  "waiting": {
+    "message": "正在听写…"
+  },
+  "changed": {
+    "message": "页面已改变，请在新页面重新开始。"
+  },
+  "disconnected": {
+    "message": "Patter 连接已断开，可在应用的 Chrome 设置中重新连接。"
+  },
+  "partial": {
+    "message": "部分网页文字未能翻译。切回原文后可以重试。"
+  }
+}
+

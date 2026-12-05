@@ -1,0 +1,10 @@
+.agents/
+.build/
+.swiftpm/
+.xcode-build/
+target/
+dist/
+.DS_Store
+DerivedData/
+__pycache__/
+*.pyc

@@ -1,0 +1,19 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+app=${PATTER_APP:-"$PWD/dist/Patter.app"}
+destination=${1:?Usage: bench/caption-frames OUTPUT_DIRECTORY}
+test_home=$(mktemp -d /tmp/patter-caption-frames-XXXXXX)
+trap 'rm -rf "$test_home"' EXIT
+mkdir -p "$test_home/Library/Application Support/Patter"
+ln -s "${PATTER_MODELS:-$HOME/Library/Application Support/Patter/Models}" "$test_home/Library/Application Support/Patter/Models"
+for name in Lecture Travel; do
+    if [[ "$name" == Lecture ]]; then
+        phrase="The library opens on Friday."
+    else
+        phrase="The train leaves at noon."
+    fi
+    say -v Samantha -r 155 --file-format=WAVE --data-format=LEI16@16000 -o "$test_home/voice.wav" "$phrase"
+    ffmpeg -nostdin -v error -y -i "$test_home/voice.wav" -af 'apad=pad_dur=15' -ar 16000 -ac 1 "$test_home/$name.wav"
+done
+CFFIXED_USER_HOME="$test_home" "$app/Contents/MacOS/Patter" --caption-frames "$test_home/Lecture.wav" "$test_home/Travel.wav" "$destination"

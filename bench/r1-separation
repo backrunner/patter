@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11,<3.14"
+# dependencies = ["torch==2.8.0", "torchaudio==2.8.0", "numpy>=1.26,<3", "safetensors==0.6.2"]
+# ///
+"""Offline two-speaker comparison on known isolated stems, including optional natural recordings. This model is not shipped in Patter."""
+import argparse
+from array import array
+from contextlib import ExitStack
+import base64
+import csv
+import hashlib
+import json
+from pathlib import Path
+import random
+import secrets
+import subprocess
+import tempfile
+import sys
+import time
+import wave
+
+import numpy as np
+import torch
+import torchaudio
+
+from separation_metrics import baseline_errors, pair_errors, words
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("worker", type=Path)
+parser.add_argument("--export-weights", type=Path, help="write verified weights for standalone Swift MLX use")
+parser.add_argument("--native", type=Path, help="optional Swift MLX SeparationProbe executable for numerical and transcript comparison")
+parser.add_argument("--pairs", type=Path, help="optional JSON array of pairs of {wav, text}, 16 kHz mono PCM WAV")
+parser.add_argument("--asr", type=Path, default=Path.home() / "Library/Application Support/Patter/Models/asr")
+parser.add_argument("--diarization", required=True, type=Path)
+parser.add_argument("--cache", type=Path, required=True, help="explicit directory for the research-only PyTorch weights")
+parser.add_argument("--listening-dir", type=Path, help="create a fresh randomized WAV pair packet and a separate answer key")
+args = parser.parse_args()
+packet = args.listening_dir
+if packet:
+    if not args.native:
+        parser.error("--listening-dir requires --native to audition the deployable separator")
+    packet.mkdir(parents=True, exist_ok=False)
+    (packet / "listener").mkdir()
+    (packet / "organizer").mkdir()
+    seed = secrets.randbits(64)
+    randomizer = random.Random(seed)
+    listening_trials = []
+
+torch.hub.set_dir(str(args.cache / "hub"))
+torch.set_num_threads(4)
+bundle = torchaudio.pipelines.CONVTASNET_BASE_LIBRI2MIX
+network = bundle.get_model().eval()
+sample_rate = 16_000
+voices = [
+    [("Samantha","We are meeting at the library to read our books together."),
+     ("Daniel","The train leaves the station at noon with all the passengers.")],
+    [("Karen","The weather is turning colder this evening so please bring your coat."),
+     ("Alex","I put the kitchen keys beside the orange bowl on the table.")],
+    [("Samantha","Every morning my sister rides her bicycle along the river."),
+     ("Karen","The blue envelope contains a letter from the museum director.")],
+]
+
+
+def voice(folder, speaker, text):
+    wav = folder/(speaker+".wav")
+    subprocess.run(["say","-v",speaker,"-r","160","-o",str(wav),"--file-format=WAVE","--data-format=LEI16@16000",text],check=True)
+    return read_audio(wav)
+
+
+def read_audio(wav):
+    with wave.open(str(wav)) as handle:
+        if (handle.getnchannels(),handle.getframerate(),handle.getsampwidth()) != (1,16000,2):
+            raise ValueError("Provide 16 kHz mono PCM16 WAV files")
+        if handle.getnframes()>16_000*12:
+            raise ValueError("Provide excerpts up to 12 seconds per source")
+        samples = array("h")
+        samples.frombytes(handle.readframes(handle.getnframes()))
+    audio = torch.tensor(samples, dtype=torch.float32)/32768
+    return audio * (0.07/audio.square().mean().sqrt().clamp_min(1e-6))
+
+
+def encoded(audio):
+    return base64.b64encode((audio.clamp(-1,0.9999)*32768).round().short().numpy().tobytes()).decode()
+
+
+def save_listening_wave(path, channels):
+    # Match combined RMS across methods, retain relative loudness within a stereo pair.
+    scale = min(float(0.07 / channels.square().mean().sqrt().clamp_min(1e-8)),
+                float(0.98 / channels.abs().max().clamp_min(1e-8)))
+    raw = (channels.T.contiguous() * scale * 32767).round().short().numpy().tobytes()
+    with wave.open(str(path), "wb") as audio:
+        audio.setparams((2, 2, sample_rate, 0, "NONE", ""))
+        audio.writeframes(raw)
+
+
+def si_sdr(reference, estimate):
+    r = reference-reference.mean()
+    y = estimate-estimate.mean()
+    projected = (y @ r) / r.square().sum().clamp_min(1e-8) * r
+    return float(10*torch.log10(projected.square().sum().clamp_min(1e-8)/(y-projected).square().sum().clamp_min(1e-8)))
+
+
+with ExitStack() as cleanup:
+    folder = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="patter-r1-")))
+    native = None
+    if args.native or args.export_weights:
+        checkpoint = args.cache/"hub/torchaudio/models/conv_tasnet_base_libri2mix.pt"
+        weights = args.export_weights or folder/"model.safetensors"
+        converter = Path(__file__).with_name("convert-r1-weights")
+        subprocess.run([sys.executable, str(converter), str(checkpoint), str(weights)], check=True, stdout=subprocess.DEVNULL)
+    if args.native:
+        native = cleanup.enter_context(subprocess.Popen([str(args.native.resolve()), str(weights)],
+                                                        stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True))
+        cleanup.callback(native.stdin.close)
+    def infer_native(signal):
+        src, dst = folder/"mix.npy",folder/"separated.npy"
+        dst.unlink(missing_ok=True)
+        np.save(src,signal.contiguous().numpy())
+        native.stdin.write(json.dumps({"input":str(src),"output":str(dst),"rawScale":True})+"\n")
+        native.stdin.flush()
+        response = json.loads(native.stdout.readline())
+        if response.get("error"):
+            raise RuntimeError(response["error"])
+        return torch.from_numpy(np.load(dst)),response
+    jobs, results = [], []
+    with torch.inference_mode():
+        if args.pairs:
+            pairs = json.loads(args.pairs.read_text())
+            examples = [([row["text"] for row in pair], [read_audio(Path(row["wav"])) for row in pair]) for pair in pairs]
+        else:
+            examples = [([text for _,text in pair],[voice(folder,v,t) for v,t in pair]) for pair in voices]
+        for i,(scripts,(left,right)) in enumerate(examples):
+            for overlap in (0,0.5,1):
+                offset = len(left) + 6400 if overlap==0 else int((1-overlap)*len(left))
+                length = max(len(left),offset+len(right))
+                stems = torch.zeros(2,length)
+                stems[0,:len(left)] = left
+                stems[1,offset:offset+len(right)] = right
+                mono = stems.sum(dim=0)
+                start = time.perf_counter()
+                resampled = torchaudio.functional.resample(mono,sample_rate,bundle.sample_rate)
+                estimate = network(resampled[None,None,:])[0]
+                native_stats = {}
+                if native:
+                    native_estimate, native_stats = infer_native(resampled)
+                    native_stats["relativeRMSE"] = float((estimate-native_estimate).square().mean().sqrt()/estimate.square().mean().sqrt())
+                    if native_stats["relativeRMSE"] > 0.02:
+                        raise RuntimeError(f"Native/reference waveform divergence: {native_stats}")
+                    estimate = native_estimate
+                estimate = torchaudio.functional.resample(estimate,bundle.sample_rate,sample_rate)[:,:length]
+                # Conv-TasNet optimizes a scale-invariant objective. Its outputs may have
+                # very large or inverted gain. Fit gains to the observed mix before PCM16 conversion.
+                gains = torch.linalg.lstsq(estimate.T, mono[:, None]).solution[:, 0]
+                estimate = estimate * gains[:, None]
+                if packet:
+                    identifier = f"{randomizer.getrandbits(48):012x}"
+                    order = ["mixture", "separated"]
+                    randomizer.shuffle(order)
+                    for side, method in zip(("A", "B"), order):
+                        sample = estimate if method == "separated" else torch.stack((mono, mono))
+                        save_listening_wave(packet / "listener" / f"{identifier}-{side}.wav", sample)
+                    listening_trials.append({"trial":identifier, "order":order, "pair":i,
+                                             "nominalOverlap":overlap, "reference":scripts})
+                cost = time.perf_counter()-start
+                # An 8 kHz separator removes high frequencies that the 16 kHz recognizer expects.
+                # Distribute the original, unseparated high band by short-time stem energy.
+                # Only the mono mix and predicted streams are used for this experiment.
+                low_mix = torchaudio.functional.resample(resampled,bundle.sample_rate,sample_rate)[:length]
+                power = torch.nn.functional.avg_pool1d(estimate.square()[None,:],321,stride=1,padding=160)[0]
+                masks = (power+1e-8)/(power.sum(dim=0)+2e-8)
+                restored = estimate + masks * (mono-low_mix)
+                bandlimited = torchaudio.functional.resample(
+                    torchaudio.functional.resample(stems,sample_rate,bundle.sample_rate),bundle.sample_rate,sample_rate)[:,:length]
+                data = dict(pair=i, nominalOverlap=overlap, durationSeconds=length/sample_rate, references=scripts,
+                            referenceWords=sum(len(words(x)) for x in scripts), fittedGains=[float(g) for g in gains], separationMs=round(cost*1000),
+                            siSDRi=round(max(sum(si_sdr(stems[j],estimate[k])-si_sdr(stems[j],mono)
+                                              for j,k in enumerate(order)) for order in ((0,1),(1,0)))/2,2))
+                if native_stats:
+                    data["mlx"] = native_stats
+                identifier = str(len(results))
+                def add(suffix,clip,speaker=False):
+                    req = dict(id=identifier+suffix,pcm16Base64=encoded(clip))
+                    if speaker:
+                        req["sourceID"]=identifier
+                    jobs.append(req)
+                add("mix",mono,True)
+                for n in (0,1):
+                    add("stem"+str(n),stems[n])
+                    add("separated"+str(n),estimate[n])
+                    add("restored"+str(n),restored[n])
+                    add("bandlimited"+str(n),bandlimited[n])
+                results.append(data)
+    if packet:
+        credits = sorted({r["attribution"] for pair in pairs for r in pair if r.get("attribution")}) if args.pairs else ["Voices synthesized by macOS. The scripts were written for Patter's test."]
+        guide = ("Follow the order in ratings.csv. For each anonymous version, listen in stereo and solo either channel "
+                 "when useful. Transcribe the two voices separately. Rate intrusive other voices and audible distortion "
+                 "from 0 (none) to 4 (severe). Leave an empty transcript for genuinely inaudible speech. "
+                 "Listen to each file the same number of times. Return only your completed score sheet.\n\n"
+                 "The two recordings have been resampled and level-matched. One method may also have attempted source separation.\n")
+        if credits:
+            guide += "\nAudio credits\n" + "\n".join(credits) + "\n"
+        (packet / "listener" / "README.txt").write_text(guide)
+        randomizer.shuffle(listening_trials)
+        with (packet / "listener" / "ratings.csv").open("x", newline="") as output:
+            writer = csv.writer(output)
+            writer.writerow(["trial", "version", "speaker_one_words", "speaker_two_words",
+                             "intrusive_other_voice_0_to_4", "distortion_0_to_4", "comments"])
+            for trial in listening_trials:
+                for version in ("A", "B"):
+                    writer.writerow([trial["trial"], version, "", "", "", "", ""])
+        (packet / "organizer" / "key.json").write_text(json.dumps({"seed":seed,"trials":listening_trials}, indent=2)+"\n")
+    run = subprocess.run([str(args.worker.resolve()),"--asr",str(args.asr),"--diarization",str(args.diarization)],
+                         input="".join(json.dumps(j)+"\n" for j in jobs),text=True,capture_output=True,timeout=600,check=True)
+    replies = {r["id"]:r for r in map(json.loads,run.stdout.splitlines())}
+    for i,result in enumerate(results):
+        ref, key = result["references"],str(i)
+        baseline = replies[key+"mix"]
+        result["monoText"] = baseline["text"]
+        result["detectedOverlapSeconds"] = sum(t["end"]-t["start"] for t in baseline.get("speakerTurns",[]) if len(t["speakers"])>1)
+        result["monoAttributedErrors"] = baseline_errors(ref,baseline)
+        for mode in ("stem","separated","restored","bandlimited"):
+            text = [replies[key+mode+str(k)]["text"] for k in (0,1)]
+            result[mode+"Text"] = text
+            result[mode+"Errors"] = pair_errors(ref,text)
+        # A deployable overlap gate consumes model output, never true overlap or isolated stems.
+        result["gatedErrors"] = result["separatedErrors"] if result["detectedOverlapSeconds"] >= 0.32 else result["monoAttributedErrors"]
+    aggregate = {}
+    for overlap in (0,0.5,1):
+        rows = [r for r in results if r["nominalOverlap"]==overlap]
+        total = sum(r["referenceWords"] for r in rows)
+        aggregate[str(overlap)] = {metric:round(100*sum(r[metric] for r in rows)/total,2)
+                                  for metric in ("monoAttributedErrors","stemErrors","separatedErrors","restoredErrors","bandlimitedErrors","gatedErrors")}
+    checkpoint = args.cache/"hub/torchaudio/models/conv_tasnet_base_libri2mix.pt"
+    print(json.dumps({"torch":torch.__version__,"torchaudio":torchaudio.__version__,"separator":"CONVTASNET_BASE_LIBRI2MIX",
+                      "checkpointSHA256":hashlib.sha256(checkpoint.read_bytes()).hexdigest() if checkpoint.exists() else None,
+                      "normalizedAttributedWERPercent":aggregate,"cases":results},indent=2))

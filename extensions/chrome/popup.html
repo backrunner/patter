@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Patter</title><link rel="stylesheet" href="popup.css"></head>
+<body>
+<main>
+  <h1>Patter</h1>
+  <label for="language" data-i18n="language"></label>
+  <select id="language" disabled></select>
+  <fieldset><legend data-i18n="captions"></legend><button id="capture" type="button" disabled></button></fieldset>
+  <fieldset><legend data-i18n="page"></legend><div class="modes">
+    <button data-mode="original" data-i18n="original" aria-pressed="true" disabled></button>
+    <button data-mode="bilingual" data-i18n="bilingual" aria-pressed="false" disabled></button>
+    <button data-mode="replace" data-i18n="replace" aria-pressed="false" disabled></button>
+  </div></fieldset>
+  <p id="status" role="status"></p>
+</main><script src="popup.js" type="module"></script>
+</body></html>

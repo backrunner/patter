@@ -1,0 +1,97 @@
+import CryptoKit
+import Foundation
+import XCTest
+@testable import Patter
+
+final class HubModelTests: XCTestCase {
+    private let repo = "example/translation"
+    private let base = URL(string: "https://huggingface.co/example/translation/resolve/fixture/")!
+
+    func testRepositoryInputAndUnsupportedLayouts() throws {
+        XCTAssertEqual(try HubModels.repositoryID("https://huggingface.co/example/translation/"), repo)
+        for invalid in ["../weights", "https://elsewhere.test/example/translation", "example/../escape", "user/name?token=secret"] {
+            XCTAssertThrowsError(try HubModels.repositoryID(invalid))
+        }
+        let required = ["model.safetensors", "config.json", "tokenizer.json", "tokenizer_config.json"]
+        func inspect(_ architecture: String, _ paths: [String]) throws -> ModelPreset {
+            let files = paths.map { HubModels.Metadata.File(rfilename: $0, size: 100, blobId: String(repeating: "f", count: 40), lfs: nil) }
+            return try HubModels.manifest(repo: repo, metadata: .init(sha: String(repeating: "a", count: 40), siblings: files),
+                                          config: JSONSerialization.data(withJSONObject: ["model_type": architecture]), base: base)
+        }
+        let model = try inspect("qwen2", required + ["modeling_custom.py", "other/pytorch_model.bin"])
+        XCTAssertEqual(model.kind, "mt")
+        XCTAssertEqual(model.repository, repo)
+        XCTAssertEqual(Set(model.files.map(\.path)), Set(required))
+        XCTAssertThrowsError(try inspect("unsupported", required))
+        XCTAssertThrowsError(try inspect("qwen3", required.filter { $0 != "tokenizer.json" }))
+        XCTAssertThrowsError(try inspect("llama", Array(required.dropFirst()) + ["model-00001-of-00002.safetensors", "model.safetensors.index.json"]))
+    }
+
+    func testHYMTProvenanceDoesNotClassifyOtherHunyuanModelsAsSpecialists() throws {
+        let files = ["model.safetensors", "tokenizer.json", "tokenizer_config.json", "config.json"].map {
+            HubModels.Metadata.File(rfilename: $0, size: 100, blobId: String(repeating: "0", count: 40), lfs: nil)
+        }
+        let config = try JSONSerialization.data(withJSONObject: ["model_type": "hunyuan_v1_dense"])
+        func preset(_ repo: String, _ sha: String) throws -> ModelPreset {
+            try HubModels.manifest(repo: repo, metadata: .init(sha: sha, siblings: files), config: config, base: base)
+        }
+        let tested = try preset(HubModels.hyMTRepository, HubModels.hyMTRevision)
+        XCTAssertTrue(HubModels.isHYMT(tested))
+        XCTAssertEqual(tested.license, "Tencent HY Community License Agreement")
+        for other in [try preset("example/Hunyuan-Dense", HubModels.hyMTRevision),
+                      try preset(HubModels.hyMTRepository, String(repeating: "a", count: 40))] {
+            XCTAssertEqual(other.kind, "mt")
+            XCTAssertFalse(HubModels.isHYMT(other))
+        }
+    }
+
+    @MainActor func testImportPinnedHYMTWithProductLibraryAndWorker() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let rootPath = env["PATTER_TEST_HYMT_DIRECTORY"], let worker = env["PATTER_TEST_HYMT_WORKER"] else {
+            throw XCTSkip("Set PATTER_TEST_HYMT_DIRECTORY and PATTER_TEST_HYMT_WORKER for the optional 1.02 GB download")
+        }
+        let root = URL(fileURLWithPath: rootPath, isDirectory: true)
+        let library = ModelLibrary(directory: root, catalog: [], validationWorker: URL(fileURLWithPath: worker))
+        let model = try await library.addRepository(HubModels.hyMTRepository + "@" + HubModels.hyMTRevision)
+        XCTAssertTrue(HubModels.isHYMT(model))
+        await library.download(model).value
+        XCTAssertNil(library.error)
+        XCTAssertTrue(library.installed.contains(model.id))
+        XCTAssertFalse(library.isSelected(model))
+        let directory = root.appending(path: model.id)
+        let marker = try String(contentsOf: directory.appending(path: "patter-translation-adapter"), encoding: .utf8)
+        XCTAssertEqual(marker, "hy-mt1.5-1.8b")
+        print("HY-MT verified product import: \(directory.path), \(model.size) bytes, \(model.files.count) assets")
+    }
+
+    @MainActor func testSelectionSurvivesReloadAndDeletionPreservesPreviousWeights() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let bytes = Data("safe test asset".utf8)
+        let digest = Insecure.SHA1.hash(data: Data("blob \(bytes.count)\0".utf8) + bytes).map { String(format: "%02x", $0) }.joined()
+        let asset = ModelPreset.Asset(url: base, path: "config.json", size: Int64(bytes.count), sha256: "", gitBlobSHA1: digest)
+        let first = ModelPreset(kind: "mt", name: "first", revision: "1", files: [asset])
+        let second = ModelPreset(kind: "mt", name: "other", revision: "2", files: [asset], storage: "other")
+        let diar = ModelPreset(kind: "diarization", name: "speakers", revision: "3", files: [asset], storage: "speakers")
+        let library = ModelLibrary(directory: root, catalog: [first, second, diar]) { url in
+            let temp = root.appending(path: UUID().uuidString)
+            try bytes.write(to: temp)
+            return (temp, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        for model in [first, second, diar] { await library.download(model).value }
+        XCTAssertNil(library.error)
+        XCTAssertEqual(library.installed, ["mt", "other", "speakers"])
+        XCTAssertNil(ModelLibrary.selectedDiarizer(in: root))
+        library.select(second)
+        library.select(diar)
+        let restored = ModelLibrary(directory: root, catalog: [first, second, diar])
+        XCTAssertEqual(ModelLibrary.selectedURL(for: "mt", in: root).lastPathComponent, "other")
+        XCTAssertEqual(ModelLibrary.selectedDiarizer(in: root)?.lastPathComponent, "speakers")
+        XCTAssertEqual(restored.ready, ["mt", "diarization"])
+        library.disableOptionalModel("diarization")
+        library.remove(second.id)
+        XCTAssertEqual(library.installed, ["mt", "speakers"])
+        XCTAssertTrue(library.isSelected(first))
+        XCTAssertEqual(try Data(contentsOf: ModelLibrary.selectedURL(for: "mt", in: root).appending(path: asset.path)), bytes)
+    }
+}

@@ -1,0 +1,3 @@
+"NSAudioCaptureUsageDescription" = "Patter captures the audio sources you select to generate local captions.";
+"NSScreenCaptureUsageDescription" = "Patter reads text in the screen region you select for translation.";
+"NSLocalNetworkUsageDescription" = "Patter connects to the inference device you choose for transcription or translation.";

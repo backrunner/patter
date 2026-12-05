@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/patter-core", "crates/patter-host"]
+resolver = "2"

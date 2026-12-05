@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Exercise the bundled app at real media time, including an idle unload, relaunch and cancellation."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import wave
+
+parser = argparse.ArgumentParser(description=__doc__)
+modes = parser.add_mutually_exclusive_group()
+modes.add_argument("--hours", type=float, default=2, help="natural session duration, default 2")
+modes.add_argument("--smoke", action="store_true", help="55 s natural session plus 15 s cancellation")
+modes.add_argument("--verify", type=Path, help="recheck completed NDJSON files in this directory without replaying audio")
+parser.add_argument("--app", type=Path, default=Path("dist/Patter.app"))
+parser.add_argument("--output", type=Path, help="fresh directory for NDJSON events and summary.json")
+parser.add_argument("--profile", action="store_true", help="also retain RSS, footprint trends and per-source callback latency")
+parser.add_argument("--max-footprint-gib", type=float, help="optional ceiling for the sampled app + workers")
+args = parser.parse_args()
+if args.profile and args.output is None:
+    parser.error("--profile requires --output")
+outputs = ("natural.jsonl", "cancel.jsonl", "summary.json")
+if args.profile:
+    outputs += ("rss.jsonl", "memory-trend.json", "latency-trend.json")
+if args.output and any((args.output / name).exists() for name in outputs):
+    parser.error("choose a fresh --output directory to preserve previous benchmark results")
+seconds = 55 if args.smoke else round(args.hours * 3600)
+if not 55 <= seconds <= 24 * 3600:
+    parser.error("choose between 55 seconds and 24 hours")
+app = args.app.resolve()
+binary = app / "Contents/MacOS/Patter"
+rate = 16_000
+voices = [
+    ("Samantha", "We are meeting at the library to read our books together.", ("library", "book")),
+    ("Daniel", "The train leaves the station at noon with all the passengers.", ("train", "station")),
+]
+
+
+def require(test, message):
+    if not test:
+        raise RuntimeError(message)
+
+
+def recordings(folder):
+    phrases = []
+    for index, (voice, line, _) in enumerate(voices):
+        path = folder / f"source-{index}.wav"
+        subprocess.run(["say", "-v", voice, "-r", "165", "-o", str(path), "--file-format=WAVE",
+                        "--data-format=LEI16@16000", line], check=True)
+        with wave.open(str(path)) as audio:
+            require(audio.getparams()[:3] == (1, 2, rate), str(audio.getparams()))
+            phrases.append(audio.readframes(audio.getnframes()))
+    return phrases
+
+
+def speech_starts(duration, natural):
+    starts = [1, 8]
+    if natural:
+        # Both sources remain open and silent long enough to release their shared worker.
+        starts += list(range(47, duration - 5, 9))
+    return starts
+
+
+def tracks(folder, duration, phrases, natural):
+    starts = speech_starts(duration, natural)
+    outputs = []
+    for index, phrase in enumerate(phrases):
+        output = folder / f"{'natural' if natural else 'cancel'}-{index}.wav"
+        with wave.open(str(output), "wb") as audio:
+            audio.setparams((1, 2, rate, 0, "NONE", ""))
+            cursor = 0
+            for ts in starts:
+                first = ts * rate + index * (rate // 4)
+                audio.writeframesraw(bytes(2 * (first - cursor)))
+                audio.writeframesraw(phrase)
+                cursor = first + len(phrase) // 2
+            audio.writeframesraw(bytes(2 * (duration * rate - cursor)))
+        outputs.append(output)
+    return outputs, starts
+
+
+def check_session(events, starts, natural, duration):
+    require(events and events[-1]["event"] == "passed" and events[-1]["workersRemaining"] == 0, "worker cleanup failed")
+    require(events[-1]["wallMs"] >= (duration - 1) * 1000, "media was not played at 1×")
+    clock = events[0]["clockNS"]
+    rows = [e for e in events if e["event"] == "original"]
+    translated = {(e["source"], e["segment"]) for e in events if e["event"] == "translation"}
+    require(len(rows) == len({(e["source"], e["segment"]) for e in rows}), "duplicate finals")
+    finals = {}
+    exact = {}
+    for source in (1, 2):
+        own = [e for e in rows if e["source"] == source]
+        require(own and all(a["startNS"] <= b["startNS"] for a, b in zip(own, own[1:])), f"nonmonotonic source {source}")
+        finals[source] = len(own)
+        expected_words = re.findall(r"[a-z]+", voices[source - 1][1].casefold())
+        exact[source] = sum(re.findall(r"[a-z]+", row["text"].casefold()) == expected_words for row in own)
+        own_words = voices[source-1][2]
+        foreign_words = voices[2-source][2]
+        for ts in starts if natural or source == 2 else starts[:1]:
+            window = [e for e in own if ts - 0.6 < (e["startNS"] - clock) / 1e9 < ts + 5.5]
+            require(any(any(word in e["text"].lower() for word in own_words) for e in window), f"missing source {source} marker around {ts}s")
+        require(all(not any(word in e["text"].lower() for word in foreign_words) for e in own), f"crossed speakers on source {source}")
+        if natural:
+            require(all((source, e["segment"]) in translated for e in own), f"untranslated source {source} final")
+    launched = [e["wallMs"] for e in events if e["event"] == "worker_observed"]
+    exited = [e["wallMs"] for e in events if e["event"] == "worker_exited"]
+    if natural:
+        require(len(launched) >= 2 and 30_000 < exited[0] < launched[1], "worker did not unload during silence and relaunch")
+        require(not any(18_000 <= e["wallMs"] <= 43_000 for e in rows), "unexpected final during sustained silence")
+    else:
+        require(any(e["event"] == "remaining_source_final" for e in events), "the second source did not continue after cancellation")
+    memory = [sum(e["processFootprintsBytes"].values()) for e in events if e["event"] == "memory"]
+    require(bool(memory), "missing physical footprint samples")
+    peak = max(memory)
+    if args.max_footprint_gib:
+        require(peak <= args.max_footprint_gib * 2**30, "footprint exceeded requested ceiling")
+    return dict(wallSeconds=events[-1]["wallMs"]/1000, finals=finals, exactOriginals=exact, translations=len(translated),
+                workerStartMs=launched, workerExitMs=exited, footprintSamples=len(memory),
+                peakSummedFootprintMiB=round(peak/2**20, 1), medianSummedFootprintMiB=round(statistics.median(memory)/2**20, 1))
+
+
+def run_replay(command, log, duration, profile):
+    helpers = Path(__file__).resolve().parent
+    with log.open("x") as output:
+        if not profile:
+            subprocess.run(command, stdout=output, check=True, timeout=duration + 120)
+            return
+        with (log.parent / "memory-trend.json").open("x") as summary:
+            monitor = subprocess.Popen([helpers / "session-memory", log.parent, "--watch"], stdout=summary)
+            try:
+                subprocess.run(command, stdout=output, check=True, timeout=duration + 120)
+                if monitor.wait(timeout=15):
+                    raise RuntimeError("Memory sampling failed; check stderr and the raw events.")
+            finally:
+                if monitor.poll() is None:
+                    monitor.kill()
+                    monitor.wait()
+    with (log.parent / "latency-trend.json").open("x") as latency:
+        subprocess.run([helpers / "session-latency", log], stdout=latency, check=True)
+
+
+if args.verify:
+    previous = json.loads((args.verify / "summary.json").read_text())
+    results = {}
+    for mode, duration in [("natural", previous["naturalMediaSeconds"]), ("cancel", 15)]:
+        events = [json.loads(line) for line in (args.verify / f"{mode}.jsonl").read_text().splitlines()]
+        natural = mode == "natural"
+        results[mode] = check_session(events, speech_starts(duration, natural), natural, duration)
+    print(json.dumps(results, indent=2))
+    sys.exit(0)
+
+
+with tempfile.TemporaryDirectory(prefix="patter-long-session-") as name:
+    folder = Path(name)
+    report = args.output or folder
+    report.mkdir(parents=True, exist_ok=True)
+    summary = dict(naturalMediaSeconds=seconds, hardware=subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip(),
+                   macOS=platform.mac_ver()[0], appSHA256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+                   workerSHA256=hashlib.sha256((app/"Contents/Helpers/patter-mlx-worker").read_bytes()).hexdigest())
+    root = Path.home() / "Library/Application Support/Patter/Models"
+    choices = json.loads((root/"selection.json").read_text()) if (root/"selection.json").exists() else {}
+    models = json.loads((app/"Contents/Resources/models.json").read_text())
+    if (root/"imports.json").exists():
+        models += json.loads((root/"imports.json").read_text())
+    summary["models"] = {m["kind"]: {"name":m["name"], "revision":m["revision"]} for m in models
+                         if choices.get(m["kind"], m["kind"]) == m.get("storage", m["kind"])}
+    phrases = recordings(folder)
+    for mode, duration in [("natural", seconds), ("cancel", 15)]:
+        inputs, starts = tracks(folder, duration, phrases, mode == "natural")
+        cmd = ["sandbox-exec", "-p", "(version 1)(allow default)(deny network-outbound)", str(binary),
+               "--benchmark-files", *map(str, inputs), "--to", "Chinese", "--once", mode, "--details"]
+        log = report / f"{mode}.jsonl"
+        print(f"{mode}: {duration}s at playback speed", file=sys.stderr, flush=True)
+        run_replay(cmd, log, duration, args.profile and mode == "natural")
+        summary[mode] = check_session([json.loads(line) for line in log.read_text().splitlines()], starts, mode == "natural", duration)
+    value = json.dumps(summary, indent=2)
+    if args.output:
+        (report/"summary.json").write_text(value+"\n")
+    print(value)

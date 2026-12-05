@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11,<3.14"
+# dependencies = ["torch==2.8.0", "numpy>=1.26,<3", "safetensors==0.6.2"]
+# ///
+"""Convert the fixed official TorchAudio Libri2Mix checkpoint into MLX-readable safetensors."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import tempfile
+
+import torch
+from safetensors.numpy import save_file
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("checkpoint", type=Path)
+parser.add_argument("output", type=Path)
+args = parser.parse_args()
+if args.output.exists() or args.output.suffix != ".safetensors":
+    parser.error("Choose a new .safetensors output.")
+if hashlib.sha256(args.checkpoint.read_bytes()).hexdigest() != "ddf97d8341f616c6d8d1a4b20dd51042760392c6543e9eaac276c9f96eba0f0e":
+    parser.error("Unexpected input digest. Use TorchAudio's official conv_tasnet_base_libri2mix.pt.")
+arrays = torch.load(args.checkpoint, weights_only=True, map_location="cpu")
+if len(arrays) != 343:
+    parser.error("Incomplete two-speaker checkpoint.")
+with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+    intermediate = Path(tmp) / "converted.safetensors"
+    save_file({name: value.numpy() for name, value in arrays.items()}, str(intermediate))
+    # Same filesystem. Publish atomically and fail if a concurrent run already produced it.
+    os.link(intermediate, args.output)
+print(args.output)

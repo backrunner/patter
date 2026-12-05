@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Summarize source-specific file replay delays at caption callbacks on the same monotonic clock."""
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("input", type=Path, help="natural.jsonl written by bench/long-session")
+args = parser.parse_args()
+rows = [json.loads(line) for line in args.input.read_text().splitlines()]
+clock = rows[0]["clockNS"]
+finals = {}
+delays = {}
+
+
+def add(source, metric, wall_ms, delay_ms):
+    stages = delays.setdefault(source, {})
+    stages.setdefault(metric, []).append((wall_ms, delay_ms))
+
+
+def summary(values):
+    values = sorted(values)
+
+    def nearest(fraction):
+        return round(values[max(0, math.ceil(fraction * len(values)) - 1)], 1)
+
+    return {
+        "n": len(values),
+        "p50Ms": nearest(0.5),
+        "p95Ms": nearest(0.95),
+        "p99Ms": nearest(0.99),
+        "maxMs": nearest(1),
+    }
+
+
+for row in rows:
+    event = row["event"]
+    if event not in ("draft", "original", "translation"):
+        continue
+    source, key, wall = row["source"], (row["source"], row["segment"]), row["wallMs"]
+    if event == "draft":
+        add(source, "firstDraftSinceSegmentStart", wall, wall - (row["startNS"] - clock) / 1e6)
+    elif event == "original":
+        end = (row["endNS"] - clock) / 1e6
+        finals[key] = end
+        add(source, "originalSinceSegmentEnd", wall, wall - end)
+    elif key in finals:
+        add(source, "translationSinceSegmentEnd", wall, wall - finals[key])
+
+result = {}
+for source, stages in delays.items():
+    result[source] = {}
+    for stage, values in stages.items():
+        windows = {}
+        for wall, delay in values:
+            windows.setdefault(int(wall // (30 * 60 * 1000)), []).append(delay)
+        result[source][stage] = {
+            "all": summary([v for _, v in values]),
+            "windowsFromStart30min": {k: summary(v) for k, v in windows.items()},
+        }
+print(json.dumps({"sessionEnded": rows[-1]["event"] == "passed", "source": result}, indent=2))

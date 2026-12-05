@@ -1,0 +1,4 @@
+module PatterCore {
+    header "patter_core.h"
+    export *
+}

@@ -1,0 +1,60 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$PWD"
+export CARGO_TARGET_DIR="$root/target" MACOSX_DEPLOYMENT_TARGET=14.2
+mode=${1:-release}
+case "$mode" in debug|release) ;; *) echo "Usage: scripts/build-app [debug|release]" >&2; exit 2;; esac
+mkdir -p "$root/dist"
+staging=$(mktemp -d "$root/dist/.stage-XXXXXX")
+trap 'rm -rf "$staging"' EXIT
+app="$staging/Patter.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
+args=(build -p patter-core -p patter-host --locked)
+if [[ "$mode" == release ]]; then args+=(--release); fi
+if command -v rustup >/dev/null 2>&1; then
+    export RUSTC
+    RUSTC=$(rustup which rustc)
+    "$(rustup which cargo)" "${args[@]}"
+else
+    cargo "${args[@]}"
+fi
+# SwiftPM doesn't track changes to an external Cargo archive. Include its
+# content hash in the search path so a Rust-only change also relinks Patter.
+archive="$CARGO_TARGET_DIR/$mode/libpatter_core.a"
+digest=$(shasum -a 256 "$archive" | cut -d' ' -f1)
+link_dir="$CARGO_TARGET_DIR/$mode/patter-swift/$digest"
+mkdir -p "$link_dir"
+ln -sf "$archive" "$link_dir/libpatter_core.a"
+# SwiftPM can stamp its minimum deployment version as the linked SDK, which
+# makes AppKit render current systems in backwards-compatibility mode.
+sdk_version=$(xcrun --sdk macosx --show-sdk-version)
+swift build --product Patter -c "$mode" -Xlinker -L"$link_dir" \
+    -Xlinker -platform_version -Xlinker macos -Xlinker "$MACOSX_DEPLOYMENT_TARGET" -Xlinker "$sdk_version"
+bin=$(swift build -c "$mode" --show-bin-path)
+cp "$bin/Patter" "$app/Contents/MacOS/"
+# SwiftPM records the deployment target as the linked SDK version. AppKit and
+# SwiftUI read that value to choose their design, so without the real SDK
+# version the app keeps the pre-macOS 26 look instead of Liquid Glass.
+vtool -set-build-version macos "$MACOSX_DEPLOYMENT_TARGET" "$(xcrun --show-sdk-version)" -replace \
+    -output "$app/Contents/MacOS/Patter" "$app/Contents/MacOS/Patter"
+cp "$CARGO_TARGET_DIR/$mode/patter-host" "$app/Contents/Helpers/"
+cp apps/macos/Resources/Info.plist "$app/Contents/"
+cp apps/macos/Resources/Coast.jpg "$app/Contents/Resources/"
+cp -R apps/macos/Resources/*.lproj "$app/Contents/Resources/"
+# Regenerate every size directly from the same vectors used by the menu bar.
+# This also refreshes the Chrome assets before they are copied into the bundle.
+iconset="$staging/Patter.iconset"
+scripts/render-icon --iconset "$iconset"
+ditto extensions/chrome "$app/Contents/Resources/ChromeExtension"
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/Patter.icns"
+cp packages/MLXRuntime/models.json "$app/Contents/Resources/"
+packages/MLXRuntime/build-worker.sh "$app/Contents/Helpers"
+codesign --force --deep --sign "${PATTER_SIGN_ID:--}" --identifier app.patter.mac "$app"
+codesign --verify --deep --strict "$app"
+if [[ -d "$root/dist/Patter.app" ]]; then mv "$root/dist/Patter.app" "$staging/previous.app"; fi
+if ! mv "$app" "$root/dist/Patter.app"; then
+    if [[ -d "$staging/previous.app" ]]; then mv "$staging/previous.app" "$root/dist/Patter.app"; fi
+    exit 1
+fi
+echo "$root/dist/Patter.app"

@@ -1,0 +1,469 @@
+import AppKit
+import Combine
+import SwiftUI
+
+// Track the initial screen point so resizing the content or updating the text
+// during a drag cannot change where the user is holding the floating panel.
+final class SubtitlePanel: NSPanel {
+    static let resetPosition = Notification.Name("app.patter.reset-caption-position")
+    private var dragAnchor: (pointer: NSPoint, origin: NSPoint)?
+
+    @MainActor static func make(frame: NSRect, state: AppState) -> SubtitlePanel {
+        let panel = SubtitlePanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable],
+                                  backing: .buffered, defer: false)
+        panel.title = l("Patter Captions", "Patter 字幕")
+        panel.contentMinSize = NSSize(width: 260, height: 65)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.hidesOnDeactivate = false
+        panel.contentView = NSHostingView(rootView: CaptionView(state: state))
+        return panel
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            if !UserDefaults.standard.bool(forKey: "captionPositionLocked"),
+               !event.modifierFlags.contains(.control), let view = contentView,
+               view.bounds.insetBy(dx: 5, dy: 5).contains(view.convert(event.locationInWindow, from: nil)) {
+                dragAnchor = (convertPoint(toScreen: event.locationInWindow), frame.origin)
+                return
+            }
+        case .leftMouseDragged:
+            if let anchor = dragAnchor {
+                let point = convertPoint(toScreen: event.locationInWindow)
+                setFrameOrigin(NSPoint(x: anchor.origin.x + point.x - anchor.pointer.x,
+                                       y: anchor.origin.y + point.y - anchor.pointer.y))
+                return
+            }
+        case .leftMouseUp:
+            if dragAnchor != nil { dragAnchor = nil; return }
+        default: break
+        }
+        super.sendEvent(event)
+    }
+}
+
+@main
+struct PatterMain {
+    @MainActor static func main() {
+        signal(SIGPIPE, SIG_IGN)
+        if CommandLine.arguments.dropFirst().first == "--local-inference-service" { LocalInferenceService.run(); return }
+        if BrowserNativeHost.runIfRequested(Array(CommandLine.arguments.dropFirst())) { return }
+        let command = CommandLine.arguments.dropFirst().first
+        if command == "--render-settings" || command == "--translate-image" {
+            do {
+                let args = Array(CommandLine.arguments.dropFirst(2))
+                guard let path = args.first else { throw PatterError("Expected an output directory or image path") }
+                if command == "--render-settings" { try InterfacePreview.render(in: URL(fileURLWithPath: path)) }
+                else {
+                    guard [3, 4, 5].contains(args.count), args[1] == "--to",
+                          args.count == 3 || args[3] == "--test-window" else { throw PatterError("--translate-image IMAGE --to LANGUAGE [--test-window [SECONDS]]") }
+                    let seconds = args.count == 5 ? Double(args[4]) : 0
+                    guard let seconds, (0...300).contains(seconds) else { throw PatterError("Expected 0–300 seconds") }
+                    try InterfacePreview.translateImage(path, target: args[2], windowFixture: args.count >= 4, watchSeconds: seconds)
+                }
+            } catch { FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8)); exit(1) }
+            return
+        }
+        if command == "--caption-frames" {
+            do {
+                guard #available(macOS 14.4, *) else { throw PatterError("Capturing Patter's own window requires macOS 14.4.") }
+                try CaptionFrameBenchmark.run(Array(CommandLine.arguments.dropFirst(2)))
+            } catch { FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8)); exit(1) }
+            return
+        }
+        if command == "--replay" || command == "--benchmark-files" {
+            do {
+                let arguments = Array(CommandLine.arguments.dropFirst(2))
+                if command == "--replay" { try Replay.run(arguments) }
+                else { try LiveFileBenchmark.run(arguments) }
+            }
+            catch {
+                FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8))
+                exit(1)
+            }
+            return
+        }
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.setActivationPolicy(.accessory)
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
+    private let state = AppState()
+    private(set) var statusItem: NSStatusItem!
+    private let quickPanel = QuickPanelModel()
+    private lazy var popover: NSPopover = {
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.delegate = self
+        let host = NSHostingController(rootView: QuickPanelView(state: state, reader: state.screenTranslation, model: quickPanel))
+        host.sizingOptions = .preferredContentSize
+        popover.contentViewController = host
+        return popover
+    }()
+    /// A transient popover closes on the mouse-down that lands on the menu bar icon;
+    /// the mouse-up that follows must not open it again.
+    private var popoverClosedAt = Date.distantPast
+    private var window: NSWindow?
+    private var overlay: NSPanel?
+    private lazy var screenShortcuts = ScreenShortcuts { [weak self] action in
+        if action == .selection { self?.quickSelection() }
+        else { self?.quickTranslate(region: action == .region) }
+    }
+    private var observers: [NSObjectProtocol] = []
+    private var activityObservers = Set<AnyCancellable>()
+    private var browserActive = false
+    private var silenceTimer: Timer?
+    private var catalogTimer: Timer?
+    private var idleSeconds: Int { UserDefaults.standard.object(forKey: "captionIdleSeconds") as? Int ?? 12 }
+    private var lastIdleSeconds = 12
+    private var transcriptOnly: Bool {
+        get { quickPanel.floatingHidden }
+        set { quickPanel.floatingHidden = newValue }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let mainMenu = NSMenu()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: l("Settings…", "设置…"), action: #selector(showSettings), keyEquivalent: ",").target = self
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: l("Quit Patter", "退出 Patter"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let appEntry = NSMenuItem()
+        mainMenu.addItem(appEntry)
+        appEntry.submenu = appMenu
+        let edit = NSMenu(title: l("Edit", "编辑"))
+        for (title, action, key) in [(l("Copy", "复制"), "copy:", "c"), (l("Paste", "粘贴"), "paste:", "v"),
+                                     (l("Select All", "全选"), "selectAll:", "a")] {
+            edit.addItem(withTitle: title, action: Selector(action), keyEquivalent: key)
+        }
+        let editEntry = NSMenuItem()
+        mainMenu.addItem(editEntry)
+        editEntry.submenu = edit
+        let translate = NSMenu(title: l("Translate", "翻译"))
+        translate.addItem(withTitle: l("Translate selected region…", "框选翻译…"), action: #selector(quickRegion), keyEquivalent: "").target = self
+        translate.addItem(withTitle: l("Translate full display", "全屏快译"), action: #selector(quickDisplay), keyEquivalent: "").target = self
+        let translateEntry = NSMenuItem()
+        mainMenu.addItem(translateEntry)
+        translateEntry.submenu = translate
+        NSApp.mainMenu = mainMenu
+        configureStatusItem()
+        browserActive = BrowserCaptureLease.hasOpenSessions
+        quickPanel.browserActive = browserActive
+        state.screenTranslation.$busy.sink { [weak self] busy in
+            self?.updateStatusGlyph(screenActive: busy)
+        }.store(in: &activityObservers)
+        DistributedNotificationCenter.default().publisher(for: BrowserIntegration.activityNotification)
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                self?.browserActive = BrowserCaptureLease.hasOpenSessions
+                self?.quickPanel.browserActive = self?.browserActive ?? false
+                self?.updateStatusGlyph()
+            }.store(in: &activityObservers)
+        applyScreenShortcuts()
+        observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyCaptionInteraction() }
+        })
+        observers.append(NotificationCenter.default.addObserver(forName: SubtitlePanel.resetPosition, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.resetCaptionPosition() }
+        })
+        observers.append(NotificationCenter.default.addObserver(forName: ScreenShortcuts.didChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyScreenShortcuts() }
+        })
+        state.onActivity = { [weak self] active in self?.activity(active) }
+        state.onCaption = { [weak self] in self?.captionChanged() }
+        state.$page.sink { [weak self] page in self?.refreshVisibleCatalog(page) }.store(in: &activityObservers)
+        let work = NSWorkspace.shared.notificationCenter
+        for notice in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            observers.append(work.addObserver(forName: notice, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.state.stopAll(); self?.state.screenTranslation.stop() }
+            })
+        }
+        observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.state.stopAll(); self?.state.screenTranslation.stop() }
+        })
+        if !UserDefaults.standard.bool(forKey: "openedBefore") || CommandLine.arguments.contains("--show-controls") {
+            showControls()
+            UserDefaults.standard.set(true, forKey: "openedBefore")
+        }
+    }
+
+    func configureStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.autosaveName = "PatterStatusItem"
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(statusClick)
+        statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        statusItem.button?.setAccessibilityLabel("Patter")
+        quickPanel.perform = { [weak self] action in self?.perform(action) }
+        activity(false)
+    }
+
+    /// A click shows the quick panel; a secondary click shows the menu.
+    @objc private func statusClick() {
+        let event = NSApp.currentEvent
+        let secondary = event?.type == .rightMouseUp || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true)
+        guard secondary, let button = statusItem.button else { toggleQuickPanel(); return }
+        closeQuickPanel()
+        let menu = NSMenu()
+        if state.running || state.screenTranslation.busy || BrowserCaptureLease.hasOpenSessions {
+            menu.addItem(withTitle: l("Stop all capture", "停止全部采集"), action: #selector(stop), keyEquivalent: "").target = self
+        }
+        if !state.active.isEmpty {
+            let title = transcriptOnly || overlay?.isVisible == false ? l("Show floating captions", "显示字幕浮窗") : l("Show transcript only", "仅在转写记录中显示")
+            menu.addItem(withTitle: title, action: #selector(toggleFloatingCaptions), keyEquivalent: "").target = self
+        }
+        if UserDefaults.standard.bool(forKey: "captionClickThrough") {
+            menu.addItem(withTitle: l("Make captions clickable", "恢复浮窗鼠标操作"), action: #selector(restoreCaptionClicks), keyEquivalent: "").target = self
+        }
+        menu.addItem(withTitle: l("Audio sources", "音频来源"), action: #selector(showSources), keyEquivalent: "").target = self
+        menu.addItem(withTitle: l("Transcript", "转写记录"), action: #selector(showTranscript), keyEquivalent: "").target = self
+        menu.addItem(withTitle: l("Screen translation…", "屏幕翻译…"), action: #selector(showScreen), keyEquivalent: "").target = self
+        menu.addItem(withTitle: l("Translate selected text", "翻译选中文字"), action: #selector(quickSelection), keyEquivalent: "").target = self
+        if state.screenTranslation.busy || !state.screenTranslation.lines.isEmpty {
+            menu.addItem(withTitle: l("Dismiss screen translation", "关闭屏幕翻译"), action: #selector(stopScreen), keyEquivalent: "").target = self
+        }
+        menu.addItem(withTitle: l("Settings…", "设置…"), action: #selector(showSettings), keyEquivalent: ",").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: l("Quit Patter", "退出 Patter"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.popUp(positioning: nil, at: NSPoint(x: button.bounds.minX, y: button.bounds.minY), in: button)
+    }
+
+    var isQuickPanelShown: Bool { popover.isShown }
+
+    private func toggleQuickPanel() {
+        if popover.isShown { popover.performClose(nil); return }
+        guard Date().timeIntervalSince(popoverClosedAt) > 0.3, let button = statusItem.button else { return }
+        state.refresh()
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+        button.highlight(true)
+    }
+
+    private func closeQuickPanel(animated: Bool = true) {
+        guard popover.isShown else { return }
+        if animated { popover.performClose(nil) }
+        else {
+            popover.animates = false
+            popover.close()
+            popover.animates = true
+        }
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        popoverClosedAt = Date()
+        statusItem?.button?.highlight(false)
+    }
+
+    func perform(_ action: QuickPanelAction) {
+        switch action {
+        case .openSettings:
+            closeQuickPanel()
+            showSettings()
+        case .open(let page):
+            closeQuickPanel()
+            state.page = page
+            showControls()
+        case .startCaptions:
+            let page = state.page
+            state.start()
+            // Missing models switch to the Models pane; show it there.
+            if state.page != page {
+                closeQuickPanel()
+                showControls()
+            }
+        case .floatingCaptions(let visible):
+            setFloatingCaptions(visible)
+        case .translate(let request):
+            // Close first so the panel is not part of the capture.
+            closeQuickPanel(animated: false)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                switch request {
+                case .region: quickTranslate(region: true)
+                case .display: quickTranslate(region: false)
+                case .selection: quickSelection()
+                }
+            }
+        case .dismissScreenTranslation:
+            stopScreen()
+        case .quit:
+            closeQuickPanel(animated: false)
+            NSApp.terminate(nil)
+        }
+    }
+
+    @objc private func stop() { state.stopAll(); state.screenTranslation.stop() }
+    @objc private func showTranscript() { state.page = .transcript; showControls() }
+    @objc private func restoreCaptionClicks() {
+        UserDefaults.standard.set(false, forKey: "captionClickThrough")
+        applyCaptionInteraction()
+    }
+    private func applyCaptionInteraction() {
+        overlay?.ignoresMouseEvents = UserDefaults.standard.bool(forKey: "captionClickThrough")
+        if idleSeconds != lastIdleSeconds {
+            lastIdleSeconds = idleSeconds
+            if !state.active.isEmpty { captionChanged() }
+        }
+    }
+    @objc private func toggleFloatingCaptions() { setFloatingCaptions(overlay?.isVisible != true) }
+    private func setFloatingCaptions(_ visible: Bool) {
+        transcriptOnly = !visible
+        if transcriptOnly { silenceTimer?.invalidate(); overlay?.orderOut(nil) }
+        else { captionChanged() }
+    }
+    private func captionChanged() {
+        guard !transcriptOnly, let overlay else { return }
+        if !overlay.isVisible { overlay.orderFrontRegardless() }
+        silenceTimer?.invalidate()
+        guard idleSeconds > 0 else { return }
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(idleSeconds), repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.overlay?.orderOut(nil) }
+        }
+    }
+    private func resetCaptionPosition() {
+        guard let panel = overlay else {
+            NSWindow.removeFrame(usingName: "PatterCaptions")
+            return
+        }
+        guard let frame = (window?.screen ?? panel.screen ?? NSScreen.main)?.visibleFrame else { return }
+        panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.minY + 58))
+        panel.saveFrame(usingName: "PatterCaptions")
+    }
+    @objc private func stopScreen() { state.screenTranslation.stop() }
+    @objc private func showScreen() { state.page = .screen; showControls() }
+    @objc private func quickRegion() { quickTranslate(region: true) }
+    @objc private func quickDisplay() { quickTranslate(region: false) }
+    @objc private func quickSelection() {
+        let target = UserDefaults.standard.string(forKey: "screenTargetLanguage") ?? PatterLanguages.localTarget
+        state.screenTranslation.readSelectedText(target: target, state: state) { [weak self] in self?.showScreen() }
+    }
+    private func quickTranslate(region: Bool) {
+        let target = UserDefaults.standard.string(forKey: "screenTargetLanguage") ?? PatterLanguages.localTarget
+        state.screenTranslation.capture(area: region, continuous: false, displayID: nil, target: target, state: state,
+                                        onProblem: { [weak self] in self?.showScreen() })
+    }
+    private func applyScreenShortcuts() {
+        do { try screenShortcuts.configure(enabled: UserDefaults.standard.bool(forKey: "screenShortcutsEnabled")) }
+        catch {
+            UserDefaults.standard.set(false, forKey: "screenShortcutsEnabled")
+            state.issue = error.localizedDescription
+        }
+    }
+    @objc func showSettings() {
+        state.page = AppState.Page.lastSettings
+        showControls()
+    }
+
+    @objc private func showSources() {
+        state.page = .sources
+        showControls()
+    }
+
+    private func showControls() {
+        if window == nil {
+            let control = ControlWindow.make(size: NSSize(width: 880, height: 625), state: state)
+            control.delegate = self
+            control.collectionBehavior.insert(.moveToActiveSpace)
+            control.center()
+            control.setFrameAutosaveName("PatterControl")
+            window = control
+        }
+        if state.page == .sources { state.refresh() }
+        if state.page == .models { state.library.refresh() }
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showControls()
+        return true
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        showSources()
+        state.addFiles(urls.filter(\.isFileURL))
+    }
+
+    private func updateStatusGlyph(screenActive: Bool? = nil) {
+        let screen = screenActive ?? state.screenTranslation.busy
+        let active = state.running || screen || browserActive
+        if let button = statusItem?.button {
+            button.image = StatusGlyph.image(active: active)
+            var activities: [String] = []
+            if state.monitoringSystem && state.active.isEmpty {
+                activities.append(l("Waiting for audio", "正在等待音频"))
+            } else if state.running { activities.append(l("Captions", "实时字幕")) }
+            if screen { activities.append(l("Screen translation", "屏幕翻译")) }
+            if browserActive { activities.append(l("Chrome", "Chrome")) }
+            button.toolTip = (["Patter"] + activities).joined(separator: " · ")
+        }
+    }
+    private func activity(_ active: Bool) {
+        updateStatusGlyph()
+        guard active else {
+            silenceTimer?.invalidate()
+            transcriptOnly = false
+            overlay?.orderOut(nil)
+            return
+        }
+        if overlay == nil {
+            let frame = (window?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1000, height: 700)
+            let width = min(620, frame.width - 32)
+            let panel = SubtitlePanel.make(frame: NSRect(x: frame.midX - width/2, y: frame.minY + 58,
+                                                         width: width, height: 104), state: state)
+            panel.setFrameAutosaveName("PatterCaptions")
+            panel.delegate = self
+            if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(panel.frame) }) {
+                panel.setFrameOrigin(NSPoint(x: frame.midX - width/2, y: frame.minY + 58))
+            }
+            overlay = panel
+        }
+        applyCaptionInteraction()
+        captionChanged()
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        (notification.object as? SubtitlePanel)?.saveFrame(usingName: "PatterCaptions")
+    }
+
+    private func refreshVisibleCatalog(_ page: AppState.Page?) {
+        catalogTimer?.invalidate()
+        catalogTimer = nil
+        guard page == .sources, window?.isKeyWindow == true else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.state.monitoringSystem else { return }
+                self.state.refresh()
+            }
+        }
+        timer.tolerance = 0.4
+        catalogTimer = timer
+    }
+    func windowDidBecomeKey(_ notification: Notification) {
+        if notification.object as? NSWindow === window { refreshVisibleCatalog(state.page) }
+    }
+    func windowDidResignKey(_ notification: Notification) {
+        if notification.object as? NSWindow === window { refreshVisibleCatalog(nil) }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        BrowserIntegration.stopSessions()
+        catalogTimer?.invalidate()
+        screenShortcuts.invalidate()
+        state.screenTranslation.stop()
+        state.pipeline.shutdown()
+        LocalInferencePool.shared.shutdown()
+        state.archive.drain()
+    }
+}

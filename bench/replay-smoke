@@ -1,0 +1,58 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+app=${1:-dist/Patter.app}
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/patter-replay.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+synth() {
+    say -v "$1" -r 165 --data-format=BEI16@22050 -o "$scratch/$2.aiff" "$3"
+}
+synth Samantha library "The library opens on Friday. We will meet in the library."
+synth Daniel train "The train leaves at noon. I am waiting at the station."
+sandbox-exec -p '(version 1)(allow default)(deny network-outbound)' \
+    "$app/Contents/MacOS/Patter" --replay "$scratch/library.aiff" "$scratch/train.aiff" --to Chinese > "$scratch/results.jsonl"
+# A fresh worker cannot reuse the translator from the first run. Denying
+# reads from its installed MT directory verifies the same-language fast path.
+mt_root=$(cd "$HOME/Library/Application Support/Patter/Models/mt" && pwd -P)
+sandbox-exec -D "MT_ROOT=$mt_root" -p '(version 1)(allow default)(deny network-outbound)(deny file-read* (subpath (param "MT_ROOT")))' \
+    "$app/Contents/MacOS/Patter" --replay "$scratch/library.aiff" --to English > "$scratch/english.jsonl"
+python3 - "$scratch" <<'PY'
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+scratch = Path(sys.argv[1])
+def read_rows(name):
+    return [json.loads(line) for line in (scratch / name).read_text().splitlines()]
+
+durations = {}
+for source, name in [(1, "library"), (2, "train")]:
+    metadata = subprocess.check_output(["afinfo", str(scratch / f"{name}.aiff")], text=True)
+    assert re.search(r"Data format:.*\b22050 Hz, lpcm", metadata), metadata
+    frames = int(re.search(r"audio packets:\s*(\d+)", metadata)[1])
+    # 20 ms replay ticks at 22050 Hz correspond to 441 input frames.
+    durations[source] = frames
+assert durations[1] != durations[2], durations
+assert any(frames % 441 for frames in durations.values()), durations
+
+rows = read_rows("results.jsonl")
+assert {r["source"] for r in rows} == {1, 2}, rows
+for source, own, other, chinese in [(1, "library", "train", ("图书馆", "圖書館")),
+                                    (2, "train", "library", ("火车", "列车", "车站", "火車", "列車", "車站"))]:
+    segments = [r for r in rows if r["source"] == source]
+    text = " ".join(r["text"] for r in segments).lower()
+    translation = " ".join(r["translation"] for r in segments)
+    assert own in text and other not in text, (source, text)
+    assert any(word in translation for word in chinese), (source, translation)
+    assert all(0 <= r["startNs"] < r["endNs"] <= durations[source] * 1e9 / 22050 + 62_500 for r in segments), segments
+assert any(min(a["endNs"], b["endNs"]) > max(a["startNs"], b["startNs"])
+           for a in rows if a["source"] == 1 for b in rows if b["source"] == 2), rows
+english = read_rows("english.jsonl")
+assert "library" in " ".join(r["text"] for r in english).lower(), english
+assert all(r["source"] == 1 and "translation" not in r for r in english), english
+for row in rows:
+    print(json.dumps(row, ensure_ascii=False))
+print("PASS: simultaneous bilingual sources and English skip with translation weights inaccessible.")
+PY

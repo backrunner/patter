@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Sample resident bytes of only benchmark-reported PIDs and summarize steady-state memory over time."""
+
+import argparse
+import json
+import statistics
+import subprocess
+import time
+from pathlib import Path
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("directory", type=Path, help="output directory of bench/long-session")
+parser.add_argument(
+    "--watch",
+    action="store_true",
+    help="follow natural.jsonl until the passed event, sampling every five seconds",
+)
+args = parser.parse_args()
+directory = args.directory
+natural = directory / "natural.jsonl"
+rss = directory / "rss.jsonl"
+
+
+def trend(samples):
+    # The initial planned cache unload is part of the functional test. Analyze the sustained warm session separately.
+    steady = [(t, value) for t, value in samples if t >= 120]
+    result = {"samples": len(samples), "steadySamples": len(steady), "steadyFromSeconds": 120}
+    if samples:
+        result["peakMiB"] = round(max(value for _, value in samples) / 2**20, 2)
+    if not steady:
+        return result
+    buckets = {}
+    for seconds, value in steady:
+        buckets.setdefault(int((seconds - 120) // 300), []).append((seconds, value))
+    # Exclude sparse edge buckets from the fit; retain their samples in the all-time peak.
+    windows = [
+        (statistics.median(t for t, _ in rows) / 3600, statistics.median(v for _, v in rows) / 2**20)
+        for rows in buckets.values()
+        if max(t for t, _ in rows) - min(t for t, _ in rows) >= 240
+    ]
+    result["steadyMedianMiB"] = round(statistics.median(value for _, value in steady) / 2**20, 2)
+    if len(windows) >= 2:
+        x, y = zip(*windows)
+        mx, my = statistics.mean(x), statistics.mean(y)
+        xx, yy = sum((v - mx) ** 2 for v in x), sum((v - my) ** 2 for v in y)
+        xy = sum((a - mx) * (b - my) for a, b in windows)
+        result.update(
+            windowMinutes=5,
+            completeWindowCount=len(windows),
+            firstWindowMedianMiB=round(y[0], 2),
+            lastWindowMedianMiB=round(y[-1], 2),
+            leastSquaresMiBPerHour=round(xy / xx, 2),
+            fitRSquared=round(xy**2 / (xx * yy), 4) if yy else 0,
+            windowMedianMiB=[round(v, 2) for v in y],
+        )
+        if len(windows) >= 6:
+            # Report whether growth persists after allocator warm-up rather than relying only on a whole-run slope.
+            late = windows[len(windows) // 2 :]
+            tx = statistics.mean(t for t, _ in late)
+            vy = statistics.mean(v for _, v in late)
+            sx = sum((t - tx) ** 2 for t, _ in late)
+            sy = sum((v - vy) ** 2 for _, v in late)
+            cov = sum((t - tx) * (v - vy) for t, v in late)
+            result["latterHalfOfWindows"] = {
+                "windowCount": len(late),
+                "firstMedianMiB": round(late[0][1], 2),
+                "lastMedianMiB": round(late[-1][1], 2),
+                "leastSquaresMiBPerHour": round(cov / sx, 2),
+                "fitRSquared": round(cov**2 / (sx * sy), 4) if sy else 0,
+            }
+    # Allocator occupancy can alternate between two stable levels with the speech cadence.
+    # Quantile trends distinguish changes at the floor or peak from changes in duty cycle.
+    complete = [rows for rows in buckets.values() if max(t for t, _ in rows) - min(t for t, _ in rows) >= 240]
+    if len(complete) >= 2:
+        times = [statistics.median(t for t, _ in rows) / 3600 for rows in complete]
+
+        def quantile_trend(q):
+            values = []
+            for rows in complete:
+                sizes = sorted(v for _, v in rows)
+                values.append(sizes[round((len(sizes) - 1) * q)] / 2**20)
+            xbar, ybar = statistics.mean(times), statistics.mean(values)
+            slope = sum((x - xbar) * (y - ybar) for x, y in zip(times, values)) / sum(
+                (x - xbar) ** 2 for x in times
+            )
+            return {
+                "firstMiB": round(values[0], 2),
+                "lastMiB": round(values[-1], 2),
+                "slopeMiBPerHour": round(slope, 2),
+            }
+
+        result["windowP10"] = quantile_trend(0.1)
+        result["windowP90"] = quantile_trend(0.9)
+    return result
+
+
+def watch():
+    while not natural.exists():
+        time.sleep(1)
+    if rss.exists():
+        raise SystemExit("RSS samples already exist; use a fresh output directory.")
+    last_sync = time.monotonic()
+    event_ms = 0
+    current = set()
+    parent = None
+    with natural.open() as events, rss.open("x") as samples:
+        while True:
+            for line in events:
+                row = json.loads(line)
+                event_ms = row["wallMs"]
+                last_sync = time.monotonic()
+                kind = row["event"]
+                if kind == "passed":
+                    return
+                if kind == "error":
+                    raise SystemExit("The app reported an error.")
+                if kind == "memory":
+                    parent = row["appPID"]
+                    current = set(row["processFootprintsBytes"])
+                if kind == "worker_observed":
+                    current.add(str(row["pid"]))
+                if kind == "worker_exited":
+                    current.discard(str(row["pid"]))
+            if parent is not None:
+                result = subprocess.run(
+                    ["ps", "-p", ",".join(sorted(current | {str(parent)})), "-o", "pid=,rss="],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                sizes = {
+                    int(pid): int(kib) * 1024
+                    for pid, kib in (line.split() for line in result.stdout.splitlines())
+                }
+                if parent not in sizes:
+                    raise SystemExit("Benchmark process disappeared without a passed event.")
+                elapsed = event_ms + round((time.monotonic() - last_sync) * 1000)
+                samples.write(json.dumps({"wallMs": elapsed, "rssBytes": sizes}) + "\n")
+                samples.flush()
+            time.sleep(5)
+
+
+if args.watch:
+    watch()
+rows = [json.loads(line) for line in natural.read_text().splitlines()]
+memory_events = [r for r in rows if r["event"] == "memory"]
+physical = [(r["wallMs"] / 1000, sum(r["processFootprintsBytes"].values())) for r in memory_events]
+result = {"physicalFootprint": trend(physical)}
+if memory_events:
+    parent = str(memory_events[0]["appPID"])
+    result["appFootprint"] = trend(
+        [
+            (r["wallMs"] / 1000, r["processFootprintsBytes"][parent])
+            for r in memory_events
+            if parent in r["processFootprintsBytes"]
+        ]
+    )
+    result["workerFootprint"] = trend(
+        [
+            (
+                row["wallMs"] / 1000,
+                sum(size for pid, size in row["processFootprintsBytes"].items() if pid != parent),
+            )
+            for row in memory_events
+            if any(pid != parent for pid in row["processFootprintsBytes"])
+        ]
+    )
+if rss.exists():
+    samples = [json.loads(line) for line in rss.read_text().splitlines()]
+    result["residentSet"] = trend([(r["wallMs"] / 1000, sum(r["rssBytes"].values())) for r in samples])
+    if memory_events:
+        result["appResidentSet"] = trend(
+            [(r["wallMs"] / 1000, r["rssBytes"][parent]) for r in samples if parent in r["rssBytes"]]
+        )
+        result["workerResidentSet"] = trend(
+            [
+                (r["wallMs"] / 1000, sum(v for k, v in r["rssBytes"].items() if k != parent))
+                for r in samples
+                if any(k != parent for k in r["rssBytes"])
+            ]
+        )
+print(json.dumps(result, indent=2))

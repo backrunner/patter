@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Two simultaneously speaking, isolated channels traverse the app file pipeline on one clock."""
+from array import array
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import wave
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--app", type=Path, default=Path("dist/Patter.app"))
+args = parser.parse_args()
+binary = args.app.resolve()/"Contents/MacOS/Patter"
+
+
+def voice(folder, speaker, text):
+    path=folder/(speaker+".wav")
+    subprocess.run(["say","-v",speaker,"-r","160","-o",str(path),"--file-format=WAVE","--data-format=LEI16@16000",text],check=True)
+    with wave.open(str(path)) as audio:
+        samples = array("h")
+        samples.frombytes(audio.readframes(audio.getnframes()))
+        return samples
+
+
+def app(arguments):
+    value = subprocess.run(["sandbox-exec","-p","(version 1)(allow default)(deny network-outbound)",str(binary),*arguments],
+                           capture_output=True,text=True,check=True,timeout=85)
+    return [json.loads(line) for line in value.stdout.splitlines()]
+
+
+with tempfile.TemporaryDirectory(prefix="patter-isolated-channels-") as name:
+    folder=Path(name)
+    left=voice(folder,"Samantha","We are meeting at the library to read our books together.")
+    right=voice(folder,"Daniel","The train leaves the station at noon with all the passengers.")
+    frames=max(len(left),len(right))
+    stereo=array("h",[0])*(2*frames)
+    stereo[:2*len(left):2]=left
+    stereo[1:2*len(right):2]=right
+    recording=str(folder/"two-speakers.wav")
+    with wave.open(recording,"wb") as audio:
+        audio.setparams((2,2,16000,0,"NONE",""))
+        audio.writeframes(stereo.tobytes())
+    mixed=app(["--replay",recording])
+    rows=app(["--benchmark-files",recording,recording,"--channels","1,2","--to","Chinese","--once","natural","--details"])
+    originals={n:[r for r in rows if r["event"]=="original" and r["source"]==n] for n in (1,2)}
+    all_text=[" ".join(r["text"] for r in originals[n]).lower() for n in (1,2)]
+    assert "library" in all_text[0] and "train" not in all_text[0], originals
+    assert "train" in all_text[1] and "library" not in all_text[1], originals
+    for n in (1,2):
+        assert all(r["speakers"]==[n] for r in originals[n]), originals
+        assert any(r["event"]=="translation" and r["source"]==n for r in rows), rows
+    a,b=originals[1][0],originals[2][0]
+    overlap=(min(a["endNS"],b["endNS"])-max(a["startNS"],b["startNS"]))/1e9
+    assert overlap>=2 and rows[-1]["workersRemaining"]==0, (overlap,rows[-1])
+    print(json.dumps({"monoMixdown":[r["text"] for r in mixed],"sourceWords":all_text,
+                      "labeledOriginals":originals,"overlappingSeconds":overlap},ensure_ascii=False, indent=2))

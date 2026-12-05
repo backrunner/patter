@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Offline inference on duration-stratified official FLEURS test recordings.
+
+Requires macOS, the packaged Patter worker, its default ASR/MT models, Python 3
+and ffmpeg. Only public test archives are downloaded; audio stays in temp.
+"""
+import argparse
+import base64
+import collections
+import contextlib
+import csv
+import difflib
+import hashlib
+import json
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unicodedata
+from array import array
+from pathlib import Path
+
+REV = "70bb2e84b976b7e960aa89f1c648e09c59f894dd"
+ROOT = Path(__file__).resolve().parents[1]
+SUITES = {
+    "en_us": ("English", 100, "word", "d9c2e37b41aacd41bc283554a0a82b5476b36887049774ecb2819dcaaa55a356"),
+    "cmn_hans_cn": ("Chinese", 100, "char", "09d19ad18f5d7e91076880807e866cd16abd924c7052b55f71cdae91714fc166"),
+    "ja_jp": ("Japanese", 20, "char", "5de465fa7aaafc4e2c13aba44771550b8cd2dd29bb9b265daeb6d92ca8e0c136"),
+    "es_419": ("Spanish", 20, "word", "981802f6c828fd214fcf8bfc1036d80c9184b6eeb5650b3f7882f8affec046c9"),
+}
+TSV_SHA256 = {
+    "en_us": "74c046239374deeb60fa63f258f907388093a32bcaa3140965f70ef05c79f7ca",
+    "cmn_hans_cn": "5734461648f816181d7dab5fc79204b18c4b9bc2cd5138225b25c72d18385d21",
+    "ja_jp": "5dd9643511437414681ad3f23508596c621cdf78978724a09f1f06fefe9d300b",
+    "es_419": "d107a93a4f54a18ac25cd470bb4cdadce14fb075b0c1d1542258e274d209ec09",
+}
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for block in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def fetch(locale, relative, destination):
+    url = f"https://huggingface.co/datasets/google/fleurs/resolve/{REV}/data/{locale}/{relative}"
+    subprocess.run(["curl", "-fsSL", "--retry", "3", "--max-time", "600", url, "-o", str(destination)], check=True)
+
+
+def samples(locale, count, rows):
+    population = sorted(rows, key=lambda row: (int(row[5]), row[1]))
+    selected = []
+    for band in range(10):
+        bucket = population[len(rows) * band // 10:len(rows) * (band + 1) // 10]
+        fixed = [bucket[0]] if band == 0 else [bucket[-1]] if band == 9 else []
+        available = (row for row in bucket if row not in fixed)
+        ranked = sorted(available, key=lambda row: hashlib.sha256(f"patter-fleurs-v1/{locale}/{row[1]}".encode()).digest())
+        selected.extend((band + 1, row) for row in fixed + ranked[:count // 10 - len(fixed)])
+    assert len(selected) == count and len({row[1] for _, row in selected}) == count
+    return selected
+
+
+def prepare(locale, folder, archives):
+    _, count, _, expected = SUITES[locale]
+    inputs = archives / locale if archives else folder
+    metadata, archive = inputs / "test.tsv", inputs / "test.tar.gz"
+    if not archives:
+        fetch(locale, "test.tsv", metadata)
+        fetch(locale, "audio/test.tar.gz", archive)
+    if sha256(archive) != expected:
+        raise ValueError(f"{locale}: test archive SHA-256 mismatch")
+    if sha256(metadata) != TSV_SHA256[locale]:
+        raise ValueError(f"{locale}: test reference SHA-256 mismatch")
+    with metadata.open(encoding="utf-8", newline="") as file:
+        rows = list(csv.reader(file, delimiter="\t", quoting=csv.QUOTE_NONE))
+    chosen = samples(locale, count, rows)
+    wanted = {f"test/{row[1]}" for _, row in chosen}
+    with tarfile.open(archive, "r|gz") as stream:
+        for entry in stream:
+            if entry.name in wanted and entry.isfile():
+                name = Path(entry.name).name
+                with (folder / name).open("wb") as output:
+                    shutil.copyfileobj(stream.extractfile(entry), output)
+                wanted.remove(entry.name)
+    if wanted:
+        raise ValueError("Missing selected recordings")
+    return rows, chosen, sha256(metadata)
+
+
+def tokens(text, unit):
+    text = unicodedata.normalize("NFKC", text).casefold()
+    output = []
+    for c in text:
+        if unicodedata.category(c)[0] in "LNM":
+            output.append(c)
+        elif c not in "'’":
+            output.append(" ")
+    words = "".join(output).split()
+    return words if unit == "word" else list("".join(words))
+
+
+def distance(reference, hypothesis):
+    previous = list(range(len(hypothesis) + 1))
+    for index, token in enumerate(reference, 1):
+        current = [index]
+        for position, other in enumerate(hypothesis, 1):
+            current.append(min(previous[position] + 1, current[-1] + 1, previous[position - 1] + (token != other)))
+        previous = current
+    return previous[-1]
+
+
+def pcm_chunks(path, expected):
+    raw = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path),
+                                   "-f", "s16le", "-ac", "1", "-ar", "16000", "pipe:1"])
+    pcm = array("h")
+    pcm.frombytes(raw)
+    if sys.byteorder != "little":
+        raise RuntimeError("This benchmark requires little-endian PCM")
+    if len(pcm) != expected:
+        raise ValueError(f"{path.name}: decoded {len(pcm)} samples, expected {expected}")
+    while len(pcm) > 480_000:
+        # Choose a 20 ms minimum-energy interval between 25 s and 29.98 s.
+        cut = min(range(400_000, 479_681, 320), key=lambda at: sum(x*x for x in pcm[at:at+320])) + 160
+        yield pcm[:cut].tobytes()
+        pcm = pcm[cut:]
+    yield pcm.tobytes()
+
+
+def infer(child, identifier, language, pcm):
+    request = {"id": identifier, "targetLanguage": language, "emitOriginal": True, "metrics": True,
+               "pcm16Base64": base64.b64encode(pcm).decode("ascii")}
+    child.stdin.write(json.dumps(request) + "\n")
+    child.stdin.flush()
+    entered_mt = False
+    while True:
+        line = child.stdout.readline()
+        if not line:
+            raise RuntimeError("MLX worker closed its output")
+        response = json.loads(line)
+        if response.get("id") != identifier or response.get("error") or response.get("translationError"):
+            raise RuntimeError(f"{identifier}: {response}")
+        if response.get("stage") == "original":
+            entered_mt = True
+        else:
+            return response, entered_mt
+
+
+def evaluate(locale, folder, archives, child):
+    language, count, primary, _ = SUITES[locale]
+    all_rows, chosen, tsv_hash = prepare(locale, folder, archives)
+    rows, examples = [], []
+    for index, (band, source) in enumerate(chosen, 1):
+        prompt, name, _, reference, _, frames, gender = source
+        texts, languages, observed, mt_calls, empty = [], [], [], 0, 0
+        start = time.monotonic()
+        for chunk_id, pcm in enumerate(pcm_chunks(folder / name, int(frames))):
+            reply, invoked = infer(child, f"{locale}/{name}/{chunk_id}", language, pcm)
+            texts.append(reply.get("text", ""))
+            empty += not texts[-1].strip()
+            languages.append(reply.get("language"))
+            observed.append(reply.get("languages", []))
+            mt_calls += invoked
+        hypothesis = (" " if primary == "word" else "").join(texts)
+        row = {"file": name, "prompt": int(prompt), "durationDecile": band, "samples": int(frames), "gender": gender,
+               "segments": len(texts), "languages": languages, "observedLanguages": observed,
+               "enteredMT": mt_calls, "emptySegments": empty}
+        for unit in (["word", "char"] if primary == "word" else ["char"]):
+            ref, hyp = tokens(reference, unit), tokens(hypothesis, unit)
+            row[unit] = {"errors": distance(ref, hyp), "reference": len(ref)}
+        row["elapsedMs"] = round((time.monotonic() - start) * 1000)
+        rows.append(row)
+        if row[primary]["errors"]:
+            ref, hyp = tokens(reference, primary), tokens(hypothesis, primary)
+            sep = " " if primary == "word" else ""
+            differences = [(sep.join(ref[i:j]), sep.join(hyp[k:m])) for op, i, j, k, m
+                           in difflib.SequenceMatcher(None, ref, hyp, autojunk=False).get_opcodes() if op != "equal"]
+            examples.append((row[primary]["errors"]/max(1,len(ref)), {"file":name, "differences":differences[:4]}))
+        if index % 20 == 0:
+            print(f"{locale}: {index}/{count}", file=sys.stderr, flush=True)
+    def aggregate(unit):
+        errors = sum(row[unit]["errors"] for row in rows)
+        total = sum(row[unit]["reference"] for row in rows)
+        return {"errors": errors, "reference": total, "rate": errors / total}
+    result = {"testPopulation": len(all_rows), "tsvSHA256": tsv_hash, "archiveSHA256": SUITES[locale][3],
+              "evaluated": count, "correctLanguage": sum(all(x == language for x in r["languages"]) for r in rows),
+              "languageCounts": dict(collections.Counter(x if x is not None else "(missing)"
+                                                        for r in rows for x in r["languages"])),
+              "skippedSameLanguage": sum(not r["enteredMT"] and not r["emptySegments"] for r in rows),
+              "enteredMT": sum(r["enteredMT"] for r in rows), "emptySegments": sum(r["emptySegments"] for r in rows),
+              "segments": sum(r["segments"] for r in rows), "over30s": sum(r["samples"] > 480000 for r in rows),
+              "audioSeconds": sum(r["samples"] for r in rows) / 16000, "CER": aggregate("char"),
+              "durationSeconds": [min(r["samples"] for r in rows)/16000, statistics.median(r["samples"] for r in rows)/16000, max(r["samples"] for r in rows)/16000],
+              "examples": [v for _, v in sorted(examples, key=lambda pair: -pair[0])[:3]], "rows": rows}
+    if primary == "word":
+        result["WER"] = aggregate("word")
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--app", type=Path, default=ROOT / "dist/Patter.app")
+    parser.add_argument("--models", type=Path, default=Path.home() / "Library/Application Support/Patter/Models")
+    parser.add_argument("--local-archives", type=Path, help="Use already downloaded temporary LOCALE/test.tar.gz and test.tsv")
+    parser.add_argument("--locales", nargs="+", choices=SUITES, default=list(SUITES))
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    presets = json.loads((ROOT / "packages/MLXRuntime/models.json").read_text())
+    model_info = {}
+    for kind in ["asr", "mt"]:
+        preset = next(p for p in presets if p["kind"] == kind)
+        for asset in preset["files"]:
+            if sha256(args.models / kind / asset["path"]) != asset["sha256"]:
+                raise ValueError(f"Expected bundled default {kind} revision. Mismatch in {asset['path']}")
+        model_info[kind] = {"name": preset["name"], "revision": preset["revision"]}
+    helpers = args.app.resolve() / "Contents/Helpers"
+    with tempfile.TemporaryDirectory(prefix="patter-fleurs-") as tmp, contextlib.ExitStack() as stack:
+        folder = Path(tmp)
+        worker = folder / "patter-mlx-worker"
+        shutil.copy2(helpers / worker.name, worker)
+        for bundle in helpers.glob("*.bundle"):
+            shutil.copytree(bundle, folder / bundle.name)
+        result = {"dataset":"google/fleurs", "revision": REV, "split": "test", "license": "CC-BY-4.0",
+                  "attribution": "FLEURS, Alexis Conneau et al. (2022), based on FLORES-101",
+                  "models":model_info, "workerSHA256":sha256(worker), "macOS":platform.mac_ver()[0],
+                  "processor":command("sysctl","-n","machdep.cpu.brand_string"), "memoryBytes":int(command("sysctl","-n","hw.memsize")),
+                  "locales": {}}
+        # The child reads only the pinned local files. Networking is used by curl outside this sandbox.
+        child = stack.enter_context(subprocess.Popen(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network-outbound)",
+            str(worker), "--asr", str(args.models / "asr"), "--mt", str(args.models / "mt")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+        stack.callback(child.kill)
+        for locale in args.locales:
+            data = folder / locale
+            data.mkdir()
+            result["locales"][locale] = evaluate(locale, data, args.local_archives, child)
+            args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        child.stdin.close()
+        if child.wait(timeout=20):
+            raise RuntimeError("Worker returned an error on shutdown")
+
+
+if __name__ == "__main__":
+    main()
