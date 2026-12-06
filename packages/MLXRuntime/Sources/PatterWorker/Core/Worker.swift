@@ -30,6 +30,7 @@ private struct Request: Decodable {
     let allowNativeCaptions: Bool?
     let emitOriginal: Bool?
     let text: String?
+    let texts: [String]?
     let sourceLanguage: String?
     let requiresTranslation: Bool?
     let sourceID: String?
@@ -80,6 +81,7 @@ private struct Response: Encodable, Sendable {
     var text: String?
     var language: String?
     var translation: String?
+    var translations: [String]?
     var speakerTurns: [SpeakerTurn]?
     var languages: [String]?
     var translationError: String?
@@ -241,6 +243,7 @@ private final class Runtime {
             "mtCacheHits": translationEngine.resultCacheHits,
             "mtPrefixHits": translationEngine.prefixHits,
             "mtPrefixMisses": translationEngine.prefixMisses,
+            "mtBatchedItems": translationEngine.batchedItems,
             "asrDecodes": speech.decoderCalls,
             "asrCacheHits": speech.cacheHits,
             "separatorLoads": separatorLoads,
@@ -442,7 +445,7 @@ private final class Runtime {
             throw WorkerError.invalid("Unsupported control command.")
         }
         let now = DispatchTime.now().uptimeNanoseconds
-        let isAudioRequest = request.text == nil
+        let isAudioRequest = request.text == nil && request.texts == nil
         var usedMT = false
         var usedDraftMT = false
         var usedDiar = false
@@ -453,6 +456,91 @@ private final class Runtime {
             handleMemoryMaintenance(now: DispatchTime.now().uptimeNanoseconds,
                                     activeAudio: isAudioRequest, activeMT: usedMT, activeDraftMT: usedDraftMT,
                                     activeDiar: usedDiar, activeSep: usedSep, activeSep3: usedSep3, activeVP: usedVP)
+        }
+
+        if let batchInputs = request.texts {
+            guard request.text == nil, request.audioPath == nil, request.pcm16Base64 == nil,
+                  let requested = request.targetLanguage?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !requested.isEmpty, requested.count <= 64, !requested.contains(where: { $0.isNewline }),
+                  !batchInputs.isEmpty, batchInputs.count <= 64,
+                  batchInputs.reduce(0, { $0 + $1.utf8.count }) <= 65_536 else {
+                throw WorkerError.invalid("Batch text translation requires a target language and 1-64 strings up to 64 KiB total.")
+            }
+            let destination = TranslationTarget(requested)
+            let target = destination.modelLanguage
+            var understood = (request.skipLanguages ?? []).prefix(32).map { TranslationTarget($0).modelLanguage } + [target]
+            if let nativeSetting = request.nativeLanguage?.trimmingCharacters(in: .whitespacesAndNewlines), !nativeSetting.isEmpty {
+                understood.append(TranslationTarget(nativeSetting).modelLanguage)
+            }
+            let required = request.requiresTranslation == true
+            var outputs = [String](repeating: "", count: batchInputs.count)
+            var pendingIndices = [Int]()
+            var pendingItems = [(text: String, source: String?)]()
+
+            for (index, raw) in batchInputs.enumerated() {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let source = request.sourceLanguage ?? LanguageDetection.dominantName(trimmed)
+                let observed = LanguageDetection.names(in: trimmed, reported: source)
+                if !required && (destination.chineseOriginal(trimmed, language: source, observed: observed) != nil
+                    || LanguageDetection.canSkip(understood: understood, detected: source, text: trimmed, names: observed)) {
+                    outputs[index] = destination.displayUnderstood(trimmed, language: source, observed: observed)
+                } else {
+                    pendingIndices.append(index)
+                    pendingItems.append((text: trimmed, source: source))
+                }
+            }
+
+            var batchResponse = Response(id: request.id)
+            if pendingItems.isEmpty {
+                batchResponse.translations = outputs
+                return batchResponse
+            }
+            guard let mt = options.mt else {
+                batchResponse.translationError = "Translation model is unavailable."
+                return batchResponse
+            }
+            do {
+                let newlyLeased = translator == nil
+                if newlyLeased {
+                    try leases.hold(mt)
+                    hymtVariant = HYMTAdapter.variant(in: mt)
+                }
+                if let variant = hymtVariant, HYMTAdapter.language(target, variant: variant) == nil {
+                    if newlyLeased { leases.release(mt) }
+                    throw HYMTAdapter.AdapterError.unsupportedLanguage(target, variant)
+                }
+                if translator == nil {
+                    do {
+                        translator = try await LLMModelFactory.shared.loadContainer(
+                            from: mt, using: #huggingFaceTokenizerLoader())
+                    } catch {
+                        if newlyLeased { leases.release(mt) }
+                        throw error
+                    }
+                    mtLoads += 1
+                    Memory.clearCache()
+                }
+                usedMT = true
+                lastMTUse = DispatchTime.now().uptimeNanoseconds
+                guard let loaded = translator else { throw WorkerError.invalid("Unable to load translation model.") }
+                let translated = try await translateBatchItems(
+                    pendingItems,
+                    target: target,
+                    using: loaded,
+                    engine: translationEngine,
+                    hymtVariant: hymtVariant,
+                    modelKey: mt.path,
+                    written: true
+                )
+                for (slot, result) in zip(pendingIndices, translated) {
+                    outputs[slot] = destination.display(result)
+                }
+                batchResponse.translations = outputs
+            } catch {
+                batchResponse.translationError = error.localizedDescription
+            }
+            return batchResponse
         }
 
         let scope = request.cacheScope.flatMap { !$0.isEmpty && $0.utf8.count <= 256 ? $0 : nil }
@@ -913,46 +1001,72 @@ private final class Runtime {
                 activeVariant = hymtVariant
                 activeEngine = translationEngine
             }
-            var lines: [String] = []
+            var lines = [String](repeating: "", count: parts.count)
             let streamPartials = request.emitOriginal == true
-            for (index, part) in parts.enumerated() {
-                let line: String
-                if let original = part.understoodText {
-                    line = original
-                } else {
-                    let existingLines = lines
-                    let existingTurns = turns
-                    let baseResponse = response
-                    let requestedTarget = requested
-                    let partialHandler: (@Sendable (String) -> Void)?
-                    if streamPartials {
-                        partialHandler = { @Sendable partialText in
-                            let formatted = TranslationTarget(requestedTarget).display(partialText)
-                            var update = baseResponse
-                            update.stage = "partial"
-                            var partialTurns = existingTurns
-                            if partialTurns != nil { partialTurns?[index].translation = formatted }
-                            update.speakerTurns = partialTurns
-                            update.translation = (existingLines + [formatted]).joined(separator: existingTurns == nil ? " " : "\n")
-                            try? emit(update)
-                        }
-                    } else {
-                        partialHandler = nil
-                    }
-                    let translated = try await translate(part.text, target: target, source: part.language,
-                                                         using: activeTranslator, engine: activeEngine,
-                                                         hymtVariant: activeVariant, modelKey: activeMTFolder.path,
-                                                         written: request.text != nil, onPartial: partialHandler)
-                    line = destination.display(translated)
+            let pendingPartIndices = parts.indices.filter { parts[$0].understoodText == nil }
+            if !streamPartials && pendingPartIndices.count >= 2 {
+                for index in parts.indices where parts[index].understoodText != nil {
+                    let original = parts[index].understoodText!
+                    if original != parts[index].text { turns?[index].translation = original }
+                    lines[index] = original
                 }
-                if part.understoodText == nil || line != part.text { turns?[index].translation = line }
-                lines.append(line)
-                if streamPartials && index + 1 < parts.count {
-                    var stepUpdate = response
-                    stepUpdate.stage = "partial"
-                    stepUpdate.translation = lines.joined(separator: turns == nil ? " " : "\n")
-                    stepUpdate.speakerTurns = turns
-                    try? emit(stepUpdate)
+                let pendingItems = pendingPartIndices.map { (text: parts[$0].text, source: parts[$0].language) }
+                let translatedBatch = try await translateBatchItems(
+                    pendingItems,
+                    target: target,
+                    using: activeTranslator,
+                    engine: activeEngine,
+                    hymtVariant: activeVariant,
+                    modelKey: activeMTFolder.path,
+                    written: request.text != nil
+                )
+                for (index, translated) in zip(pendingPartIndices, translatedBatch) {
+                    let line = destination.display(translated)
+                    turns?[index].translation = line
+                    lines[index] = line
+                }
+            } else {
+                var streamedLines = [String]()
+                for (index, part) in parts.enumerated() {
+                    let line: String
+                    if let original = part.understoodText {
+                        line = original
+                    } else {
+                        let existingLines = streamedLines
+                        let existingTurns = turns
+                        let baseResponse = response
+                        let requestedTarget = requested
+                        let partialHandler: (@Sendable (String) -> Void)?
+                        if streamPartials {
+                            partialHandler = { @Sendable partialText in
+                                let formatted = TranslationTarget(requestedTarget).display(partialText)
+                                var update = baseResponse
+                                update.stage = "partial"
+                                var partialTurns = existingTurns
+                                if partialTurns != nil { partialTurns?[index].translation = formatted }
+                                update.speakerTurns = partialTurns
+                                update.translation = (existingLines + [formatted]).joined(separator: existingTurns == nil ? " " : "\n")
+                                try? emit(update)
+                            }
+                        } else {
+                            partialHandler = nil
+                        }
+                        let translated = try await translate(part.text, target: target, source: part.language,
+                                                             using: activeTranslator, engine: activeEngine,
+                                                             hymtVariant: activeVariant, modelKey: activeMTFolder.path,
+                                                             written: request.text != nil, onPartial: partialHandler)
+                        line = destination.display(translated)
+                    }
+                    if part.understoodText == nil || line != part.text { turns?[index].translation = line }
+                    lines[index] = line
+                    streamedLines.append(line)
+                    if streamPartials && index + 1 < parts.count {
+                        var stepUpdate = response
+                        stepUpdate.stage = "partial"
+                        stepUpdate.translation = streamedLines.joined(separator: turns == nil ? " " : "\n")
+                        stepUpdate.speakerTurns = turns
+                        try? emit(stepUpdate)
+                    }
                 }
             }
             response.translation = lines.joined(separator: turns == nil ? " " : "\n")
@@ -961,12 +1075,9 @@ private final class Runtime {
         return response
     }
 
-    private func translate(_ text: String, target: String, source: String?, using translator: ModelContainer,
-                           engine: TranslationEngine, hymtVariant: HYMTAdapter.Variant?,
-                           modelKey: String, written: Bool = false,
-                           onPartial: (@Sendable (String) -> Void)? = nil) async throws -> String {
+    private static func splitChunks(_ text: String) -> [String] {
         var remainder = text[...]
-        var output = [String]()
+        var chunks = [String]()
         while !remainder.isEmpty {
             let prefix = remainder.prefix(400)
             let boundary = prefix.count < remainder.count
@@ -976,7 +1087,86 @@ private final class Runtime {
             let end = boundary == remainder.startIndex ? prefix.endIndex : boundary
             let chunk = String(remainder[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
             remainder = remainder[end...]
-            guard !chunk.isEmpty else { continue }
+            if !chunk.isEmpty { chunks.append(chunk) }
+        }
+        return chunks
+    }
+
+    private func translateBatchItems(
+        _ items: [(text: String, source: String?)],
+        target: String,
+        using translator: ModelContainer,
+        engine: TranslationEngine,
+        hymtVariant: HYMTAdapter.Variant?,
+        modelKey: String,
+        written: Bool
+    ) async throws -> [String] {
+        var flatChunks = [(text: String, source: String?)]()
+        var chunkCounts = [Int]()
+        chunkCounts.reserveCapacity(items.count)
+        for item in items {
+            let chunks = Self.splitChunks(item.text)
+            chunkCounts.append(chunks.count)
+            for chunk in chunks {
+                flatChunks.append((text: chunk, source: item.source))
+            }
+        }
+        guard !flatChunks.isEmpty else { return [String](repeating: "", count: items.count) }
+        let rawResults = try await engine.translateBatch(
+            flatChunks,
+            target: target,
+            model: translator,
+            modelKey: modelKey,
+            hymtVariant: hymtVariant,
+            written: written
+        )
+        var outputs = [String]()
+        outputs.reserveCapacity(items.count)
+        var cursor = 0
+        for count in chunkCounts {
+            if count == 0 {
+                outputs.append("")
+                continue
+            }
+            var joined = [String]()
+            joined.reserveCapacity(count)
+            for j in 0..<count {
+                let line = rawResults[cursor + j].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty else { throw WorkerError.invalid("Translation model produced an empty response.") }
+                joined.append(line)
+            }
+            cursor += count
+            outputs.append(joined.joined(separator: " "))
+        }
+        return outputs
+    }
+
+    private func translate(_ text: String, target: String, source: String?, using translator: ModelContainer,
+                           engine: TranslationEngine, hymtVariant: HYMTAdapter.Variant?,
+                           modelKey: String, written: Bool = false,
+                           onPartial: (@Sendable (String) -> Void)? = nil) async throws -> String {
+        let chunks = Self.splitChunks(text)
+        guard !chunks.isEmpty else { return "" }
+        if chunks.count >= 2 && onPartial == nil {
+            let rawResults = try await engine.translateBatch(
+                chunks.map { (text: $0, source: source) },
+                target: target,
+                model: translator,
+                modelKey: modelKey,
+                hymtVariant: hymtVariant,
+                written: written
+            )
+            var output = [String]()
+            output.reserveCapacity(rawResults.count)
+            for result in rawResults {
+                let line = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty else { throw WorkerError.invalid("Translation model produced an empty response.") }
+                output.append(line)
+            }
+            return output.joined(separator: " ")
+        }
+        var output = [String]()
+        for chunk in chunks {
             let prefixOut = output
             let chunkPartial: (@Sendable (String) -> Void)?
             if let onPartial {
@@ -1044,7 +1234,12 @@ enum Worker {
                     if let variant = HYMTAdapter.variant(in: directory) {
                         _ = try await HYMTAdapter.translate("Bonjour.", target: "English", source: "French", model: model, variant: variant, maxTokens: 2)
                     } else {
-                        let chat = ChatSession(model, instructions: "Translate into English.", generateParameters: GenerateParameters(maxTokens: 2, temperature: 0))
+                        let chat = ChatSession(
+                            model,
+                            instructions: "Translate into English.",
+                            generateParameters: GenerateParameters(maxTokens: 2, temperature: 0),
+                            additionalContext: ["enable_thinking": false]
+                        )
                         _ = try await chat.respond(to: "Bonjour.")
                     }
                 default: throw WorkerError.invalid("Unsupported model role.")

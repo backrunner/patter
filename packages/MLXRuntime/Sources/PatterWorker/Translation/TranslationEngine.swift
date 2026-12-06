@@ -5,8 +5,10 @@ import NaturalLanguage
 
 /// High-throughput, low-memory local translation engine with:
 /// 1. Token-exact KV prompt prefix caching (in-place `trimPromptCache` rewind, zero per-utterance KV reallocation)
-/// 2. Bounded LRU translation result cache (instant 0 ms repeat hits)
-/// 3. Dynamic max-token capping proportional to source length
+/// 2. Zero-Jinja fast suffix tokenization once chat-template boundaries are verified
+/// 3. Compiled static-shape single-token decode segments (Hy-MT3 & Qwen3) + true batched multi-item decode
+/// 4. Complete dual-EOS detection, zero-cost n-gram repetition loop guard, and Qwen3 non-thinking mode
+/// 5. Bounded LRU translation result cache (instant 0 ms repeat hits)
 final class TranslationEngine {
     private struct ResultKey: Hashable {
         let modelKey: String
@@ -34,8 +36,21 @@ final class TranslationEngine {
         }
     }
 
+    private struct BatchItem {
+        let originalIndex: Int
+        let text: String
+        let cacheKey: ResultKey
+        let modeKey: String
+        let messages: [[String: String]]
+        let probeMessagesA: [[String: String]]
+        let probeMessagesB: [[String: String]]
+        let additionalContext: [String: any Sendable]?
+    }
+
     private static let maxPrefixSlots = 4
+    private static let kvCacheStep = 256
     private static let compactCacheThreshold = 512
+    private static let maxBatchSize = 8
     private static let maxResultEntries = 512
     private static let maxResultBytes = 512 * 1024
 
@@ -45,8 +60,9 @@ final class TranslationEngine {
     private var prefixSlots: [String: PrefixSlot] = [:]
     private var prefixLRU: [String] = []
     private var prefixModelID: ObjectIdentifier?
-    private var fastRunner: FastHunyuanRunner?
+    private var fastRunner: (any FastTextTranslationRunner)?
     private var fastRunnerInitialized = false
+    private var declaredEOSByModelPath: [String: Set<Int>] = [:]
 
     private var results: [ResultKey: String] = [:]
     private var resultOrder: [ResultKey] = []
@@ -56,6 +72,7 @@ final class TranslationEngine {
     private(set) var prefixHits = 0
     private(set) var prefixMisses = 0
     private(set) var decodeCalls = 0
+    private(set) var batchedItems = 0
 
     func clearAll() {
         prefixSlots.removeAll()
@@ -63,6 +80,7 @@ final class TranslationEngine {
         prefixModelID = nil
         fastRunner = nil
         fastRunnerInitialized = false
+        declaredEOSByModelPath.removeAll()
         clearResultCache()
     }
 
@@ -98,6 +116,150 @@ final class TranslationEngine {
         maxTokens: Int = 512,
         onPartial: (@Sendable (String) -> Void)? = nil
     ) async throws -> String {
+        let prepared = try makeItem(
+            index: 0,
+            chunk: chunk,
+            target: target,
+            source: source,
+            modelKey: modelKey,
+            hymtVariant: hymtVariant,
+            written: written
+        )
+        if let cached = results[prepared.cacheKey] {
+            resultCacheHits += 1
+            touchResultKey(prepared.cacheKey)
+            return cached
+        }
+
+        syncModelState(for: model)
+        let extraEOS = declaredEOS(for: modelKey)
+        decodeCalls += 1
+        let rawOutput = try await runWithPrefixCache(
+            chunk: chunk,
+            model: model,
+            modeKey: prepared.modeKey,
+            messages: prepared.messages,
+            probeMessagesA: prepared.probeMessagesA,
+            probeMessagesB: prepared.probeMessagesB,
+            additionalContext: prepared.additionalContext,
+            extraEOS: extraEOS,
+            isHYMT: hymtVariant != nil,
+            maxTokens: maxTokens,
+            onPartial: onPartial
+        )
+        let output = Self.cleanOutput(rawOutput, isHYMT: hymtVariant != nil)
+        storeResult(output, for: prepared.cacheKey)
+        return output
+    }
+
+    /// Translates multiple chunks in parallel batches sharing the same prompt prefix KV cache.
+    /// Ideal for multi-block Screen OCR, long multi-chunk text, and multi-speaker turns.
+    func translateBatch(
+        _ items: [(text: String, source: String?)],
+        target: String,
+        model: ModelContainer,
+        modelKey: String,
+        hymtVariant: HYMTAdapter.Variant?,
+        written: Bool,
+        maxTokens: Int = 512
+    ) async throws -> [String] {
+        guard !items.isEmpty else { return [] }
+        if items.count == 1 {
+            let single = try await translate(
+                items[0].text,
+                target: target,
+                source: items[0].source,
+                model: model,
+                modelKey: modelKey,
+                hymtVariant: hymtVariant,
+                written: written,
+                maxTokens: maxTokens
+            )
+            return [single]
+        }
+
+        var outputs = [String](repeating: "", count: items.count)
+        var uncachedByMode = [String: [BatchItem]]()
+        var modeOrder = [String]()
+
+        for (index, item) in items.enumerated() {
+            let prepared = try makeItem(
+                index: index,
+                chunk: item.text,
+                target: target,
+                source: item.source,
+                modelKey: modelKey,
+                hymtVariant: hymtVariant,
+                written: written
+            )
+            if let cached = results[prepared.cacheKey] {
+                resultCacheHits += 1
+                touchResultKey(prepared.cacheKey)
+                outputs[index] = cached
+            } else {
+                if uncachedByMode[prepared.modeKey] == nil {
+                    modeOrder.append(prepared.modeKey)
+                }
+                uncachedByMode[prepared.modeKey, default: []].append(prepared)
+            }
+        }
+
+        guard !modeOrder.isEmpty else { return outputs }
+        syncModelState(for: model)
+        let extraEOS = declaredEOS(for: modelKey)
+        let isHYMT = hymtVariant != nil
+
+        for modeKey in modeOrder {
+            guard let group = uncachedByMode[modeKey], !group.isEmpty else { continue }
+            if group.count == 1 {
+                let single = group[0]
+                decodeCalls += 1
+                let raw = try await runWithPrefixCache(
+                    chunk: single.text,
+                    model: model,
+                    modeKey: single.modeKey,
+                    messages: single.messages,
+                    probeMessagesA: single.probeMessagesA,
+                    probeMessagesB: single.probeMessagesB,
+                    additionalContext: single.additionalContext,
+                    extraEOS: extraEOS,
+                    isHYMT: isHYMT,
+                    maxTokens: maxTokens,
+                    onPartial: nil
+                )
+                let cleaned = Self.cleanOutput(raw, isHYMT: isHYMT)
+                outputs[single.originalIndex] = cleaned
+                storeResult(cleaned, for: single.cacheKey)
+                continue
+            }
+
+            let groupOutputs = try await runBatchForMode(
+                group,
+                modeKey: modeKey,
+                model: model,
+                extraEOS: extraEOS,
+                isHYMT: isHYMT,
+                maxTokens: maxTokens
+            )
+            for (item, raw) in zip(group, groupOutputs) {
+                let cleaned = Self.cleanOutput(raw, isHYMT: isHYMT)
+                outputs[item.originalIndex] = cleaned
+                storeResult(cleaned, for: item.cacheKey)
+            }
+        }
+
+        return outputs
+    }
+
+    private func makeItem(
+        index: Int,
+        chunk: String,
+        target: String,
+        source: String?,
+        modelKey: String,
+        hymtVariant: HYMTAdapter.Variant?,
+        written: Bool
+    ) throws -> BatchItem {
         let effectiveSource = source ?? LanguageDetection.dominantName(chunk)
         let cacheKey = ResultKey(
             modelKey: modelKey,
@@ -106,12 +268,45 @@ final class TranslationEngine {
             written: written,
             text: chunk
         )
-        if let cached = results[cacheKey] {
-            resultCacheHits += 1
-            touchResultKey(cacheKey)
-            return cached
-        }
 
+        if let variant = hymtVariant {
+            let prefix = try HYMTAdapter.promptPrefix(target: target, source: effectiveSource, variant: variant)
+            return BatchItem(
+                originalIndex: index,
+                text: chunk,
+                cacheKey: cacheKey,
+                modeKey: "hymt:\(variant.rawValue):\(prefix)",
+                messages: [["role": "user", "content": prefix + chunk]],
+                probeMessagesA: [["role": "user", "content": prefix + "Hello."]],
+                probeMessagesB: [["role": "user", "content": prefix + "你好。"]],
+                additionalContext: ["add_generation_prompt": variant.addGenerationPrompt]
+            )
+        } else {
+            let instructions = Self.genericInstructions(for: chunk, target: target, written: written)
+            return BatchItem(
+                originalIndex: index,
+                text: chunk,
+                cacheKey: cacheKey,
+                modeKey: "generic:\(instructions)",
+                messages: [
+                    ["role": "system", "content": instructions],
+                    ["role": "user", "content": chunk],
+                ],
+                probeMessagesA: [
+                    ["role": "system", "content": instructions],
+                    ["role": "user", "content": "Hello."],
+                ],
+                probeMessagesB: [
+                    ["role": "system", "content": instructions],
+                    ["role": "user", "content": "你好。"],
+                ],
+                // Suppress reasoning tokens on Qwen3 and other thinking-capable models.
+                additionalContext: ["enable_thinking": false]
+            )
+        }
+    }
+
+    private func syncModelState(for model: ModelContainer) {
         let currentModelID = ObjectIdentifier(model)
         if prefixModelID != currentModelID {
             prefixSlots.removeAll()
@@ -120,53 +315,13 @@ final class TranslationEngine {
             fastRunner = nil
             fastRunnerInitialized = false
         }
+    }
 
-        let modeKey: String
-        let messages: [[String: String]]
-        let probeMessagesA: [[String: String]]
-        let probeMessagesB: [[String: String]]
-        let additionalContext: [String: any Sendable]?
-
-        if let variant = hymtVariant {
-            let prefix = try HYMTAdapter.promptPrefix(target: target, source: effectiveSource, variant: variant)
-            modeKey = "hymt:\(variant.rawValue):\(prefix)"
-            messages = [["role": "user", "content": prefix + chunk]]
-            probeMessagesA = [["role": "user", "content": prefix + "Hello."]]
-            probeMessagesB = [["role": "user", "content": prefix + "你好。"]]
-            additionalContext = ["add_generation_prompt": variant.addGenerationPrompt]
-        } else {
-            let instructions = Self.genericInstructions(for: chunk, target: target, written: written)
-            modeKey = "generic:\(instructions)"
-            messages = [
-                ["role": "system", "content": instructions],
-                ["role": "user", "content": chunk],
-            ]
-            probeMessagesA = [
-                ["role": "system", "content": instructions],
-                ["role": "user", "content": "Hello."],
-            ]
-            probeMessagesB = [
-                ["role": "system", "content": instructions],
-                ["role": "user", "content": "你好。"],
-            ]
-            additionalContext = nil
-        }
-
-        decodeCalls += 1
-        let output = try await runWithPrefixCache(
-            chunk: chunk,
-            model: model,
-            modeKey: modeKey,
-            messages: messages,
-            probeMessagesA: probeMessagesA,
-            probeMessagesB: probeMessagesB,
-            additionalContext: additionalContext,
-            maxTokens: maxTokens,
-            onPartial: onPartial
-        )
-
-        storeResult(output, for: cacheKey)
-        return output
+    private func declaredEOS(for modelKey: String) -> Set<Int> {
+        if let cached = declaredEOSByModelPath[modelKey] { return cached }
+        let ids = HYMTAdapter.declaredEOSTokenIDs(in: URL(fileURLWithPath: modelKey, isDirectory: true))
+        declaredEOSByModelPath[modelKey] = ids
+        return ids
     }
 
     private func runWithPrefixCache(
@@ -177,6 +332,8 @@ final class TranslationEngine {
         probeMessagesA: [[String: String]],
         probeMessagesB: [[String: String]],
         additionalContext: [String: any Sendable]?,
+        extraEOS: Set<Int>,
+        isHYMT: Bool,
         maxTokens: Int,
         onPartial: (@Sendable (String) -> Void)?
     ) async throws -> String {
@@ -188,8 +345,8 @@ final class TranslationEngine {
         let box = SendableSlotBox(existingSlot)
         let existingFast = fastRunner
         let shouldInitFast = !fastRunnerInitialized
-        let (decoded, returnedSlot, hit, resolvedFast): (String, PrefixSlot?, Bool, FastHunyuanRunner?) = try await model.perform { context in
-            let fast = existingFast ?? (shouldInitFast ? FastHunyuanRunner(wrapping: context.model) : nil)
+        let (decoded, returnedSlot, hit, resolvedFast): (String, PrefixSlot?, Bool, (any FastTextTranslationRunner)?) = try await model.perform { context in
+            let fast = existingFast ?? (shouldInitFast ? FastTextRunnerFactory.make(wrapping: context.model) : nil)
             var slot = box.consume()
             var prefixHit = false
             var suffixTokens = [Int]()
@@ -217,68 +374,16 @@ final class TranslationEngine {
                     prefixHit = true
                     suffixTokens = Array(promptTokens[candidate.prefixTokens.count...])
                 } else {
-                    slot = nil
-                    let probeA = try Self.tokenizeMessages(probeMessagesA, using: context.tokenizer, additionalContext: additionalContext)
-                    let probeB = try Self.tokenizeMessages(probeMessagesB, using: context.tokenizer, additionalContext: additionalContext)
-                    let common = min(
-                        Self.commonPrefixLength(promptTokens, probeA),
-                        Self.commonPrefixLength(probeA, probeB)
+                    slot = try Self.buildPrefixSlot(
+                        modeKey: modeKey,
+                        chunk: chunk,
+                        promptTokens: promptTokens,
+                        probeMessagesA: probeMessagesA,
+                        probeMessagesB: probeMessagesB,
+                        additionalContext: additionalContext,
+                        context: context,
+                        fast: fast
                     )
-                    // Verify whether the chat template cleanly isolates chunk tokens between fixed prefix & suffix.
-                    let suffixLen = Self.commonSuffixLength(probeA, probeB, minIndex: common)
-                    var verifiedTail: [Int]?
-                    if common >= 6 && suffixLen >= 0 && common + suffixLen <= probeA.count && common + suffixLen <= probeB.count {
-                        let tail = Array(probeA[(probeA.count - suffixLen)...])
-                        let encA = context.tokenizer.encode(text: "Hello.", addSpecialTokens: false)
-                        let encB = context.tokenizer.encode(text: "你好。", addSpecialTokens: false)
-                        let midA = Array(probeA[common..<(probeA.count - suffixLen)])
-                        let midB = Array(probeB[common..<(probeB.count - suffixLen)])
-                        let encChunk = context.tokenizer.encode(text: chunk, addSpecialTokens: false)
-                        if midA == encA && midB == encB
-                            && promptTokens.count >= common + suffixLen
-                            && Array(promptTokens[common..<(promptTokens.count - suffixLen)]) == encChunk
-                            && Array(promptTokens[(promptTokens.count - suffixLen)...]) == tail {
-                            verifiedTail = tail
-                        }
-                    }
-
-                    // Only cache when there is a meaningful static prefix (>= 6 tokens) and remaining suffix.
-                    if common >= 6 && common < promptTokens.count {
-                        let candidateCache = try context.model.newCache(parameters: nil)
-                        if !candidateCache.isEmpty && candidateCache.allSatisfy(\.isTrimmable) {
-                            for entry in candidateCache {
-                                if let simple = entry as? KVCacheSimple { simple.step = 128 }
-                            }
-                            let prefixSlice = Array(promptTokens[..<common])
-                            let prefixArray = MLXArray(prefixSlice.map { Int32($0) })
-                            let prefixState: LMOutput.State?
-                            if let fast {
-                                // Skip 128k-vocab lm_head completely during static prefix cache warmup.
-                                fast.prefillOnly(prefixArray, cache: candidateCache)
-                                prefixState = nil
-                            } else {
-                                let prefixInput = LMInput(tokens: prefixArray)
-                                let prefillResult = try context.model.prepare(prefixInput, cache: candidateCache, state: nil, prefill: .init())
-                                switch prefillResult {
-                                case .tokens(let remaining):
-                                    let out = context.model.nextTokenLogits(remaining[text: .newAxis], cache: candidateCache, state: nil)
-                                    prefixState = out.state
-                                case .logits(let out):
-                                    prefixState = out.state
-                                }
-                            }
-                            eval(candidateCache)
-                            if candidateCache.allSatisfy({ $0.offset == common }) {
-                                slot = PrefixSlot(
-                                    key: modeKey,
-                                    prefixTokens: prefixSlice,
-                                    suffixTokens: verifiedTail,
-                                    cache: candidateCache,
-                                    state: prefixState
-                                )
-                            }
-                        }
-                    }
                     suffixTokens = slot.map { Array(promptTokens[$0.prefixTokens.count...]) } ?? promptTokens
                 }
             }
@@ -291,18 +396,20 @@ final class TranslationEngine {
             } else {
                 activeCache = try context.model.newCache(parameters: nil)
                 for entry in activeCache {
-                    if let simple = entry as? KVCacheSimple { simple.step = 128 }
+                    if let simple = entry as? KVCacheSimple { simple.step = Self.kvCacheStep }
                 }
                 activeState = nil
             }
 
             // Cap output tokens tightly relative to the source chunk length to prevent runaway stalls.
-            let dynamicMax = min(maxTokens, max(48, suffixTokens.count * 3 + 28))
-            let eosTokens = Self.eosTokenIDs(for: context)
+            let minHeadroom = isHYMT ? 32 : 48
+            let extraHeadroom = isHYMT ? 24 : 28
+            let dynamicMax = min(maxTokens, max(minHeadroom, suffixTokens.count * 3 + extraHeadroom))
+            let eosTokens = Self.eosTokenIDs(for: context, extra: extraEOS)
 
             // Direct zero-bubble GPU-pipelined greedy decode loop:
-            // Uses fused FastHunyuanRunner when available (last-token-only prefill lm_head,
-            // fused QKV + GateUp + SwiGLU + AddRMSNorm) and submits step t+1 BEFORE reading step t on CPU.
+            // Uses compiled static-shape FastHunyuanRunner / FastQwen3TextRunner when available
+            // and submits step t+1 BEFORE reading step t on CPU.
             var currentState = activeState
             let suffixArray = MLXArray(suffixTokens.map { Int32($0) })
             var currentTokenArr: MLXArray
@@ -348,13 +455,20 @@ final class TranslationEngine {
                 if eosTokens.contains(token) { break }
                 generated.append(token)
 
+                // Zero-cost CPU n-gram repetition loop guard (catches 1..16 token phrase loops immediately).
+                if let trimTo = Self.detectRepetitionTrimLength(generated) {
+                    generated.removeSubrange(trimTo...)
+                    break
+                }
+
                 // True Token-1/2 streaming TTFT: emit the very first complete valid UTF-8 token
                 // immediately instead of waiting for token 4, then refresh every 4 tokens.
                 if let onPartial, (!emittedFirstPartial || generated.count - lastPartialCount >= 4) {
                     let rawPartial = context.tokenizer.decode(tokenIds: generated, skipSpecialTokens: true)
-                    let cleaned = rawPartial
-                        .replacingOccurrences(of: "\u{FFFD}", with: "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleaned = Self.cleanOutput(
+                        rawPartial.replacingOccurrences(of: "\u{FFFD}", with: ""),
+                        isHYMT: isHYMT
+                    )
                     if !cleaned.isEmpty && (emittedFirstPartial || !rawPartial.contains("\u{FFFD}")) {
                         emittedFirstPartial = true
                         lastPartialCount = generated.count
@@ -362,8 +476,6 @@ final class TranslationEngine {
                     }
                 }
 
-                // O(1) trailing repetition loop guard (replaces expensive 128k-vocab repetition penalty).
-                if generated.count >= 24 && Set(generated.suffix(24)).count <= 4 { break }
                 if let nextTokenArr { currentTokenArr = nextTokenArr }
             }
 
@@ -395,14 +507,454 @@ final class TranslationEngine {
         }
         if hit { prefixHits += 1 } else { prefixMisses += 1 }
         if let slot = returnedSlot {
-            prefixSlots[modeKey] = slot
-            prefixLRU.append(modeKey)
-            while prefixLRU.count > Self.maxPrefixSlots {
-                let evicted = prefixLRU.removeFirst()
-                prefixSlots.removeValue(forKey: evicted)
-            }
+            storePrefixSlot(slot, for: modeKey)
         }
         return decoded
+    }
+
+    private func runBatchForMode(
+        _ group: [BatchItem],
+        modeKey: String,
+        model: ModelContainer,
+        extraEOS: Set<Int>,
+        isHYMT: Bool,
+        maxTokens: Int
+    ) async throws -> [String] {
+        let existingSlot = prefixSlots.removeValue(forKey: modeKey)
+        if existingSlot != nil {
+            prefixLRU.removeAll { $0 == modeKey }
+        }
+        let box = SendableSlotBox(existingSlot)
+        let existingFast = fastRunner
+        let shouldInitFast = !fastRunnerInitialized
+        let itemChunks = group.map(\.text)
+        let itemMessages = group.map(\.messages)
+        let probeA = group[0].probeMessagesA
+        let probeB = group[0].probeMessagesB
+        let additionalContext = group[0].additionalContext
+
+        let (batchResults, returnedSlot, resolvedFast, hits, misses, batchCount): ([String]?, PrefixSlot?, (any FastTextTranslationRunner)?, Int, Int, Int) = try await model.perform { context in
+            let fast = existingFast ?? (shouldInitFast ? FastTextRunnerFactory.make(wrapping: context.model) : nil)
+            var slot = box.consume()
+            guard let fast else {
+                return (nil, slot, fast, 0, 0, 0)
+            }
+
+            var localHits = 0
+            var localMisses = 0
+
+            // Warm the shared prefix KV cache once if absent.
+            if slot == nil || !slot!.cache.allSatisfy({ $0 is KVCacheSimple && $0.offset == slot!.prefixTokens.count }) {
+                let firstPrompt = try Self.tokenizeMessages(itemMessages[0], using: context.tokenizer, additionalContext: additionalContext)
+                slot = try Self.buildPrefixSlot(
+                    modeKey: modeKey,
+                    chunk: itemChunks[0],
+                    promptTokens: firstPrompt,
+                    probeMessagesA: probeA,
+                    probeMessagesB: probeB,
+                    additionalContext: additionalContext,
+                    context: context,
+                    fast: fast
+                )
+                localMisses += 1
+            }
+
+            guard let activeSlot = slot,
+                  activeSlot.prefixTokens.count >= 6,
+                  activeSlot.cache.count == fast.layerCount,
+                  activeSlot.cache.allSatisfy({ $0 is KVCacheSimple && $0.offset == activeSlot.prefixTokens.count }) else {
+                return (nil, slot, fast, localHits, localMisses, 0)
+            }
+
+            // Extract suffix token arrays for every item in the group (reusing fast verified-tail tokenization).
+            let prefixLen = activeSlot.prefixTokens.count
+            var suffixes = [[Int]]()
+            suffixes.reserveCapacity(itemChunks.count)
+            for i in itemChunks.indices {
+                if let tail = activeSlot.suffixTokens {
+                    let encoded = context.tokenizer.encode(text: itemChunks[i], addSpecialTokens: false)
+                    if !encoded.isEmpty {
+                        suffixes.append(encoded + tail)
+                        localHits += 1
+                        continue
+                    }
+                }
+                let prompt = try Self.tokenizeMessages(itemMessages[i], using: context.tokenizer, additionalContext: additionalContext)
+                guard prompt.count > prefixLen, prompt.starts(with: activeSlot.prefixTokens) else {
+                    return (nil, activeSlot, fast, localHits, localMisses, 0)
+                }
+                suffixes.append(Array(prompt[prefixLen...]))
+                localHits += 1
+            }
+
+            // Extract read-only prefix K/V snapshots once for tiling across micro-batches.
+            var prefixKVs = [(MLXArray, MLXArray)]()
+            prefixKVs.reserveCapacity(activeSlot.cache.count)
+            for layerCache in activeSlot.cache {
+                guard let pair = layerCache.currentKeyValues() else {
+                    return (nil, activeSlot, fast, localHits, localMisses, 0)
+                }
+                prefixKVs.append(pair)
+            }
+
+            // Sort indices by suffix length and form length-compatible micro-batches so that:
+            // (a) left-padding waste is minimal, and (b) prefillOffset = prefixLen - pad >= 0 ALWAYS.
+            let sortedIndices = suffixes.indices.sorted { suffixes[$0].count < suffixes[$1].count }
+            var microBatches = [[Int]]()
+            var currentBatch = [Int]()
+            for idx in sortedIndices {
+                if currentBatch.isEmpty {
+                    currentBatch.append(idx)
+                } else {
+                    let minLen = suffixes[currentBatch[0]].count
+                    let newSpread = suffixes[idx].count - minLen
+                    if currentBatch.count < Self.maxBatchSize && newSpread <= prefixLen {
+                        currentBatch.append(idx)
+                    } else {
+                        microBatches.append(currentBatch)
+                        currentBatch = [idx]
+                    }
+                }
+            }
+            if !currentBatch.isEmpty { microBatches.append(currentBatch) }
+            // Run multi-item batches first (consuming read-only `prefixKVs`) before any single-item
+            // fallback that mutates `activeSlot.cache` in place.
+            microBatches.sort { ($0.count > 1 ? 0 : 1) < ($1.count > 1 ? 0 : 1) }
+
+            let eosTokens = Self.eosTokenIDs(for: context, extra: extraEOS)
+            let minHeadroom = isHYMT ? 32 : 48
+            let extraHeadroom = isHYMT ? 24 : 28
+            var decodedOut = [String](repeating: "", count: itemChunks.count)
+            var totalBatched = 0
+
+            for batchIndices in microBatches {
+                let batchSize = batchIndices.count
+                if batchSize == 1 {
+                    // Single leftover item: run compiled single-token decode path directly on activeSlot.
+                    let idx = batchIndices[0]
+                    let suffix = suffixes[idx]
+                    let dynamicMax = min(maxTokens, max(minHeadroom, suffix.count * 3 + extraHeadroom))
+                    let suffixArray = MLXArray(suffix.map { Int32($0) })
+                    var curTok = fast.prefillAndFirstToken(suffixArray, cache: activeSlot.cache)
+                    asyncEval(curTok)
+                    var gen = [Int]()
+                    gen.reserveCapacity(min(dynamicMax, 96))
+                    for step in 0..<dynamicMax {
+                        let nextTok: MLXArray? = step + 1 < dynamicMax ? fast.decodeNextToken(curTok, cache: activeSlot.cache) : nil
+                        if let nextTok { asyncEval(nextTok) }
+                        let token = curTok.item(Int.self)
+                        if eosTokens.contains(token) { break }
+                        gen.append(token)
+                        if let trimTo = Self.detectRepetitionTrimLength(gen) {
+                            gen.removeSubrange(trimTo...)
+                            break
+                        }
+                        if let nextTok { curTok = nextTok }
+                    }
+                    decodedOut[idx] = context.tokenizer.decode(tokenIds: gen, skipSpecialTokens: true)
+                    let curOffset = activeSlot.cache.first?.offset ?? prefixLen
+                    activeSlot.peakOffset = max(activeSlot.peakOffset, curOffset)
+                    let extra = curOffset - prefixLen
+                    if extra > 0 { _ = trimPromptCache(activeSlot.cache, numTokens: extra) }
+                    continue
+                }
+
+                totalBatched += batchSize
+                let batchSuffixes = batchIndices.map { suffixes[$0] }
+                let maxSuffix = batchSuffixes.map(\.count).max() ?? 1
+                let pads = batchSuffixes.map { maxSuffix - $0.count }
+                let dynamicLimits = batchSuffixes.map { min(maxTokens, max(minHeadroom, $0.count * 3 + extraHeadroom)) }
+                let maxSteps = dynamicLimits.max() ?? 32
+
+                // Build left-padded [B, maxSuffix] token matrix.
+                var flatTokens = [Int32](repeating: 0, count: batchSize * maxSuffix)
+                for b in 0..<batchSize {
+                    let pad = pads[b]
+                    let toks = batchSuffixes[b]
+                    for j in 0..<toks.count {
+                        flatTokens[b * maxSuffix + pad + j] = Int32(toks[j])
+                    }
+                }
+                let paddedTokens = MLXArray(flatTokens).reshaped(batchSize, maxSuffix)
+
+                // Build prefill boolean mask [B, 1, maxSuffix, prefixLen + maxSuffix]:
+                // real tokens attend to [0..<prefixLen] and causally to [prefixLen+pad ..<= prefixLen+q];
+                // left-pad queries attend to [0..<prefixLen] so softmax never sees all-false rows.
+                let prefillCols = prefixLen + maxSuffix
+                var prefillMaskData = [Bool](repeating: false, count: batchSize * maxSuffix * prefillCols)
+                for b in 0..<batchSize {
+                    let pad = pads[b]
+                    let baseB = b * maxSuffix * prefillCols
+                    for q in 0..<maxSuffix {
+                        let rowBase = baseB + q * prefillCols
+                        for k in 0..<prefixLen { prefillMaskData[rowBase + k] = true }
+                        if q >= pad {
+                            for k in (prefixLen + pad)...(prefixLen + q) {
+                                prefillMaskData[rowBase + k] = true
+                            }
+                        }
+                    }
+                }
+                let prefillMask = MLXArray(prefillMaskData).reshaped(batchSize, 1, maxSuffix, prefillCols)
+                let prefillRoPE = MLXArray(pads.map { Int32(prefixLen - $0) })
+
+                // Tile prefix K/V snapshots into isolated batched KVCacheSimple instances.
+                let batchStep = max(Self.kvCacheStep, maxSuffix + maxSteps)
+                var batchCache = [any KVCache]()
+                batchCache.reserveCapacity(prefixKVs.count)
+                for (pk, pv) in prefixKVs {
+                    let cache = KVCacheSimple()
+                    cache.step = batchStep
+                    cache.state = [MLX.repeated(pk, count: batchSize, axis: 0), MLX.repeated(pv, count: batchSize, axis: 0)]
+                    batchCache.append(cache)
+                }
+
+                // Pre-build a reusable decode mask buffer [B, 1, 1, prefixLen + maxSuffix + maxSteps]
+                // and slice [:totalLen] on each step (zero per-step Swift array allocation!).
+                let maxDecodeCols = prefillCols + maxSteps
+                var decodeMaskData = [Bool](repeating: true, count: batchSize * maxDecodeCols)
+                for b in 0..<batchSize {
+                    let pad = pads[b]
+                    if pad > 0 {
+                        let baseB = b * maxDecodeCols
+                        for k in prefixLen..<(prefixLen + pad) {
+                            decodeMaskData[baseB + k] = false
+                        }
+                    }
+                }
+                let fullDecodeMask = MLXArray(decodeMaskData).reshaped(batchSize, 1, 1, maxDecodeCols)
+                var stepRoPE = MLXArray(batchSuffixes.map { Int32(prefixLen + $0.count) })
+                let oneInt32 = MLXArray(Int32(1))
+
+                var curTokensArr = fast.prefillAndFirstTokensBatch(
+                    paddedTokens,
+                    cache: batchCache,
+                    ropeOffset: prefillRoPE,
+                    mask: prefillMask
+                )
+                asyncEval(curTokensArr)
+
+                var generated = [[Int]](repeating: [], count: batchSize)
+                var finished = [Bool](repeating: false, count: batchSize)
+                var remaining = batchSize
+
+                for step in 0..<maxSteps {
+                    let nextTokensArr: MLXArray?
+                    if step + 1 < maxSteps {
+                        let totalCols = prefillCols + step + 1
+                        let stepMask = fullDecodeMask[0..., 0..., 0..., 0..<totalCols]
+                        let next = fast.decodeNextTokensBatch(
+                            curTokensArr,
+                            cache: batchCache,
+                            ropeOffset: stepRoPE,
+                            mask: stepMask
+                        )
+                        stepRoPE = stepRoPE + oneInt32
+                        asyncEval(next)
+                        nextTokensArr = next
+                    } else {
+                        nextTokensArr = nil
+                    }
+
+                    let stepTokens = curTokensArr.asArray(Int32.self)
+                    for b in 0..<batchSize where !finished[b] {
+                        let tok = Int(stepTokens[b])
+                        if eosTokens.contains(tok) {
+                            finished[b] = true
+                            remaining -= 1
+                            continue
+                        }
+                        generated[b].append(tok)
+                        if let trimTo = Self.detectRepetitionTrimLength(generated[b]) {
+                            generated[b].removeSubrange(trimTo...)
+                            finished[b] = true
+                            remaining -= 1
+                            continue
+                        }
+                        if generated[b].count >= dynamicLimits[b] {
+                            finished[b] = true
+                            remaining -= 1
+                        }
+                    }
+                    if remaining == 0 { break }
+                    if let nextTokensArr { curTokensArr = nextTokensArr }
+                }
+
+                for b in 0..<batchSize {
+                    decodedOut[batchIndices[b]] = context.tokenizer.decode(tokenIds: generated[b], skipSpecialTokens: true)
+                }
+            }
+
+            let preservedSlot: PrefixSlot? = (
+                activeSlot.peakOffset <= Self.compactCacheThreshold
+                && activeSlot.cache.allSatisfy({ $0.offset == prefixLen })
+            ) ? activeSlot : nil
+            return (decodedOut, preservedSlot, fast, localHits, localMisses, totalBatched)
+        }
+
+        if shouldInitFast {
+            fastRunner = resolvedFast
+            fastRunnerInitialized = true
+        }
+        prefixHits += hits
+        prefixMisses += misses
+        batchedItems += batchCount
+        if let slot = returnedSlot {
+            storePrefixSlot(slot, for: modeKey)
+        }
+
+        if let batchResults {
+            decodeCalls += 1
+            return batchResults
+        }
+
+        // Graceful fallback for non-fused model architectures: translate sequentially.
+        var fallback = [String]()
+        fallback.reserveCapacity(group.count)
+        for item in group {
+            decodeCalls += 1
+            let out = try await runWithPrefixCache(
+                chunk: item.text,
+                model: model,
+                modeKey: item.modeKey,
+                messages: item.messages,
+                probeMessagesA: item.probeMessagesA,
+                probeMessagesB: item.probeMessagesB,
+                additionalContext: item.additionalContext,
+                extraEOS: extraEOS,
+                isHYMT: isHYMT,
+                maxTokens: maxTokens,
+                onPartial: nil
+            )
+            fallback.append(out)
+        }
+        return fallback
+    }
+
+    private func storePrefixSlot(_ slot: PrefixSlot, for modeKey: String) {
+        prefixSlots[modeKey] = slot
+        prefixLRU.append(modeKey)
+        while prefixLRU.count > Self.maxPrefixSlots {
+            let evicted = prefixLRU.removeFirst()
+            prefixSlots.removeValue(forKey: evicted)
+        }
+    }
+
+    private static func buildPrefixSlot(
+        modeKey: String,
+        chunk: String,
+        promptTokens: [Int],
+        probeMessagesA: [[String: String]],
+        probeMessagesB: [[String: String]],
+        additionalContext: [String: any Sendable]?,
+        context: ModelContext,
+        fast: (any FastTextTranslationRunner)?
+    ) throws -> PrefixSlot? {
+        let probeA = try tokenizeMessages(probeMessagesA, using: context.tokenizer, additionalContext: additionalContext)
+        let probeB = try tokenizeMessages(probeMessagesB, using: context.tokenizer, additionalContext: additionalContext)
+        let common = min(
+            commonPrefixLength(promptTokens, probeA),
+            commonPrefixLength(probeA, probeB)
+        )
+        // Verify whether the chat template cleanly isolates chunk tokens between fixed prefix & suffix.
+        let suffixLen = commonSuffixLength(probeA, probeB, minIndex: common)
+        var verifiedTail: [Int]?
+        if common >= 6 && suffixLen >= 0 && common + suffixLen <= probeA.count && common + suffixLen <= probeB.count {
+            let tail = Array(probeA[(probeA.count - suffixLen)...])
+            let encA = context.tokenizer.encode(text: "Hello.", addSpecialTokens: false)
+            let encB = context.tokenizer.encode(text: "你好。", addSpecialTokens: false)
+            let midA = Array(probeA[common..<(probeA.count - suffixLen)])
+            let midB = Array(probeB[common..<(probeB.count - suffixLen)])
+            let encChunk = context.tokenizer.encode(text: chunk, addSpecialTokens: false)
+            if midA == encA && midB == encB
+                && promptTokens.count >= common + suffixLen
+                && Array(promptTokens[common..<(promptTokens.count - suffixLen)]) == encChunk
+                && Array(promptTokens[(promptTokens.count - suffixLen)...]) == tail {
+                verifiedTail = tail
+            }
+        }
+
+        // Only cache when there is a meaningful static prefix (>= 6 tokens) and remaining suffix.
+        guard common >= 6 && common < promptTokens.count else { return nil }
+        let candidateCache = try context.model.newCache(parameters: nil)
+        guard !candidateCache.isEmpty && candidateCache.allSatisfy(\.isTrimmable) else { return nil }
+        for entry in candidateCache {
+            if let simple = entry as? KVCacheSimple { simple.step = kvCacheStep }
+        }
+        let prefixSlice = Array(promptTokens[..<common])
+        let prefixArray = MLXArray(prefixSlice.map { Int32($0) })
+        let prefixState: LMOutput.State?
+        if let fast {
+            // Skip 128k-vocab lm_head completely during static prefix cache warmup.
+            fast.prefillOnly(prefixArray, cache: candidateCache)
+            prefixState = nil
+        } else {
+            let prefixInput = LMInput(tokens: prefixArray)
+            let prefillResult = try context.model.prepare(prefixInput, cache: candidateCache, state: nil, prefill: .init())
+            switch prefillResult {
+            case .tokens(let remaining):
+                let out = context.model.nextTokenLogits(remaining[text: .newAxis], cache: candidateCache, state: nil)
+                prefixState = out.state
+            case .logits(let out):
+                prefixState = out.state
+            }
+        }
+        eval(candidateCache)
+        guard candidateCache.allSatisfy({ $0.offset == common }) else { return nil }
+        return PrefixSlot(
+            key: modeKey,
+            prefixTokens: prefixSlice,
+            suffixTokens: verifiedTail,
+            cache: candidateCache,
+            state: prefixState
+        )
+    }
+
+    /// Detects consecutive n-gram repetition loops (`period = 1...16`) in generated token IDs.
+    /// Returns the trimmed prefix length (keeping one copy of the phrase) when a loop is confirmed.
+    static func detectRepetitionTrimLength(_ tokens: [Int]) -> Int? {
+        let n = tokens.count
+        guard n >= 6 else { return nil }
+        // Fast check for single-token spam (6 identical tokens in a row).
+        let last = tokens[n - 1]
+        if tokens[n - 2] == last && tokens[n - 3] == last
+            && tokens[n - 4] == last && tokens[n - 5] == last && tokens[n - 6] == last {
+            return n - 5
+        }
+        // Check phrase cycles of length 2...16 repeating >= 3 times consecutively (or 4x for len 2).
+        let maxPeriod = min(16, n / 3)
+        if maxPeriod >= 2 {
+            for period in 2...maxPeriod {
+                let requiredRepeats = period <= 2 ? 4 : 3
+                let span = period * requiredRepeats
+                guard n >= span else { continue }
+                let start = n - span
+                var matched = true
+                for offset in 0..<(span - period) {
+                    if tokens[start + offset] != tokens[start + offset + period] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    return start + period
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Strips accidental `<think>...</think>` blocks emitted by non-HY-MT reasoning models.
+    static func cleanOutput(_ raw: String, isHYMT: Bool) -> String {
+        var text = raw
+        if !isHYMT, text.contains("<think>") {
+            if let endRange = text.range(of: "</think>") {
+                text = String(text[endRange.upperBound...])
+            } else if let startRange = text.range(of: "<think>") {
+                text = String(text[..<startRange.lowerBound])
+            }
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func tokenizeMessages(
@@ -416,11 +968,11 @@ final class TranslationEngine {
         return try tokenizer.applyChatTemplate(messages: messages)
     }
 
-    private static func eosTokenIDs(for context: ModelContext) -> Set<Int> {
-        var ids = context.configuration.eosTokenIds
+    private static func eosTokenIDs(for context: ModelContext, extra: Set<Int>) -> Set<Int> {
+        var ids = context.configuration.eosTokenIds.union(extra)
         if let eos = context.tokenizer.eosTokenId { ids.insert(eos) }
-        for extra in context.configuration.extraEOSTokens {
-            if let id = context.tokenizer.convertTokenToId(extra) { ids.insert(id) }
+        for token in context.configuration.extraEOSTokens {
+            if let id = context.tokenizer.convertTokenToId(token) { ids.insert(id) }
         }
         return ids
     }

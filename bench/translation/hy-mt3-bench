@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Benchmark Hy-MT3 single-utterance TTFT/latency, batched throughput, equivalence, and memory."""
+import argparse
+import json
+import subprocess
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_MODELS = Path.home() / "Library/Application Support/Patter/Models"
+
+WARMUP_TEXT = "The library opens on Friday. We will meet in the library."
+SINGLE_TEXTS = [
+    "Apple Silicon unified memory lets local translation models run with minimal latency and zero cloud dependency.",
+    "Please bring two notebooks and the quarterly architecture review slides to the meeting on Friday afternoon at 2:30 PM.",
+    "The rapid advancement of specialized multilingual translation models enables real-time bilingual captioning across more than one hundred languages.",
+    "When multiple people speak simultaneously in a conference room, audio separation and speaker diarization work together to keep each voice clear.",
+]
+BATCH_TEXTS = [
+    "Settings",
+    "Network connection restored.",
+    "Download complete: 1.04 GB verified with SHA-256.",
+    "Press Control+Option+R to select a screen region for instant translation.",
+    "Live bilingual captions run locally on Apple Silicon without sending audio to the cloud.",
+    "Please review the pull request before the release branch freezes at 6:00 PM.",
+    "Dedicated multilingual translation models avoid reasoning overhead and reduce omission errors.",
+    "Speaker separation activates automatically only when overlapping voices are detected.",
+]
+
+
+def send_and_collect(proc, req):
+    t0 = time.perf_counter()
+    proc.stdin.write(json.dumps(req) + "\n")
+    proc.stdin.flush()
+    ttft = None
+    final = None
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        msg = json.loads(line)
+        if msg.get("stage") == "partial" and ttft is None:
+            ttft = (time.perf_counter() - t0) * 1000
+        if msg.get("stage") is None:
+            final = msg
+            total = (time.perf_counter() - t0) * 1000
+            return total, ttft, final
+    raise RuntimeError(f"Worker exited unexpectedly on request {req.get('id')}")
+
+
+def benchmark_model(worker: Path, model_dir: Path, target: str):
+    print(f"\n=== {model_dir.name} (-> {target}) ===")
+    proc = subprocess.Popen(
+        [str(worker), "--mt", str(model_dir)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        # 0. Cold load + prefix warmup + first compile
+        cold_ms, cold_ttft, cold_res = send_and_collect(
+            proc,
+            {"id": "warmup", "text": WARMUP_TEXT, "targetLanguage": target, "emitOriginal": True, "metrics": True},
+        )
+        print(f"  [warmup] total={cold_ms:.1f}ms ttft={cold_ttft or 0:.1f}ms | {cold_res.get('translation', '')}")
+
+        # 1. Warm single-sentence streaming benchmark
+        single_totals = []
+        single_ttfts = []
+        for idx, text in enumerate(SINGLE_TEXTS):
+            ms, ttft, res = send_and_collect(
+                proc,
+                {"id": f"single-{idx}", "text": text, "targetLanguage": target, "emitOriginal": True, "metrics": True},
+            )
+            if res.get("error") or res.get("translationError"):
+                raise RuntimeError(f"Single translation error: {res}")
+            single_totals.append(ms)
+            single_ttfts.append(ttft or ms)
+            m = res.get("metrics", {})
+            print(
+                f"  [single {idx}] total={ms:.1f}ms ttft={ttft or 0:.1f}ms "
+                f"prefixHits={m.get('mtPrefixHits')} rss={m.get('residentBytes', 0)/1e6:.0f}MB | "
+                f"{res.get('translation', '')[:55]}"
+            )
+
+        # 2. Sequential baseline on BATCH_TEXTS (using a fresh worker or distinct strings so LRU cache doesn't shortcut)
+        # Send BATCH_TEXTS as ONE batched request first, then compare exact equivalence against single items
+        # using distinct whitespace-free marker? Better: run sequential with a fresh worker, or batch first on
+        # fresh strings and verify equivalence with a second worker!
+        batch_ms, _, batch_res = send_and_collect(
+            proc,
+            {"id": "batch-8", "texts": BATCH_TEXTS, "targetLanguage": target, "metrics": True},
+        )
+        if batch_res.get("error") or batch_res.get("translationError"):
+            raise RuntimeError(f"Batch translation error: {batch_res}")
+        batch_outs = batch_res.get("translations") or []
+        m = batch_res.get("metrics", {})
+        print(
+            f"  [batch x{len(BATCH_TEXTS)}] total={batch_ms:.1f}ms "
+            f"({batch_ms/len(BATCH_TEXTS):.1f}ms/item) batchedItems={m.get('mtBatchedItems')} "
+            f"rss={m.get('residentBytes', 0)/1e6:.0f}MB"
+        )
+        for i, out in enumerate(batch_outs):
+            print(f"    [{i}] {out}")
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=30)
+
+    # 3. Verify sequential time & exact equivalence on BATCH_TEXTS with a clean worker
+    proc2 = subprocess.Popen(
+        [str(worker), "--mt", str(model_dir)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        send_and_collect(proc2, {"id": "w", "text": WARMUP_TEXT, "targetLanguage": target})
+        seq_outs = []
+        t0 = time.perf_counter()
+        for idx, text in enumerate(BATCH_TEXTS):
+            _, _, res = send_and_collect(proc2, {"id": f"seq-{idx}", "text": text, "targetLanguage": target})
+            seq_outs.append(res.get("translation", ""))
+        seq_ms = (time.perf_counter() - t0) * 1000
+    finally:
+        proc2.stdin.close()
+        proc2.wait(timeout=30)
+
+    exact = sum(1 for a, b in zip(batch_outs, seq_outs) if a == b)
+    speedup = seq_ms / max(1e-6, batch_ms)
+    print(
+        f"  [summary] single avg={sum(single_totals)/len(single_totals):.1f}ms "
+        f"(ttft avg={sum(single_ttfts)/len(single_ttfts):.1f}ms) | "
+        f"8-block seq={seq_ms:.1f}ms vs batch={batch_ms:.1f}ms ({speedup:.2f}x speedup) | "
+        f"exact match={exact}/{len(BATCH_TEXTS)}"
+    )
+    if exact != len(BATCH_TEXTS):
+        for i, (a, b) in enumerate(zip(batch_outs, seq_outs)):
+            if a != b:
+                print(f"    DIFF [{i}]:\n      batch: {a}\n      seq:   {b}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--app",
+        type=Path,
+        default=Path("/Applications/Patter (Dev).app")
+        if Path("/Applications/Patter (Dev).app").exists()
+        else ROOT / "dist/Patter.app",
+    )
+    parser.add_argument("--worker", type=Path)
+    parser.add_argument("--models", type=Path, default=DEFAULT_MODELS)
+    parser.add_argument("--target", default="Chinese")
+    parser.add_argument("presets", nargs="*", default=["hy-mt3-18b-4bit", "hy-mt3-7b-4bit"])
+    args = parser.parse_args()
+
+    worker = (args.worker or (args.app / "Contents/Helpers/patter-mlx-worker")).resolve()
+    if not worker.exists():
+        raise SystemExit(f"Worker not found: {worker}")
+
+    for preset in args.presets:
+        model_dir = args.models / preset
+        if not model_dir.exists():
+            print(f"Skipping missing model: {model_dir}")
+            continue
+        benchmark_model(worker, model_dir, args.target)
+
+
+if __name__ == "__main__":
+    main()

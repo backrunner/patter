@@ -15,6 +15,12 @@ enum FusedOps {
         (gate * MLX.sigmoid(gate)) * up
     }
 
+    @inline(__always)
+    static func gateUpSwiglu(_ gateUpOut: MLXArray) -> MLXArray {
+        let half = gateUpOut.dim(-1) / 2
+        return swiglu(gateUpOut[.ellipsis, 0..<half], gateUpOut[.ellipsis, half...])
+    }
+
     /// Fused Whisper-style log-Mel normalization (clamping, log10, dynamic range clamp, affine scale).
     static let whisperLogMel: @Sendable (MLXArray) -> MLXArray = MLX.compile(shapeless: true) { mel in
         let clipped = MLX.log10(MLX.maximum(mel, Float(1e-10)))
@@ -110,24 +116,95 @@ enum FusedOps {
     }
 }
 
+// MARK: - Fast Text Translation Runner Protocol & Factory
+
+/// Shared interface for zero-extra-RAM fused & compiled text translation runners
+/// (`FastHunyuanRunner` for Hy-MT3 / HY-MT, `FastQwen3TextRunner` for Qwen3).
+protocol FastTextTranslationRunner: AnyObject, Sendable {
+    var layerCount: Int { get }
+    /// Populates KV cache for a static prompt prefix WITHOUT running the large vocab `lm_head`.
+    func prefillOnly(_ tokens: MLXArray, cache: [any MLXLMCommon.KVCache])
+    /// Prefills suffix tokens and projects ONLY the final token through `lm_head` -> greedy token `[1]`.
+    func prefillAndFirstToken(_ tokens: MLXArray, cache: [any MLXLMCommon.KVCache]) -> MLXArray
+    /// Single-token compiled autoregressive decode step -> greedy next token `[1]`.
+    func decodeNextToken(_ tokenArr: MLXArray, cache: [any MLXLMCommon.KVCache]) -> MLXArray
+    /// Batched prefill over left-padded suffix tokens `[B, L]` with shared prefix KV -> greedy tokens `[B]`.
+    func prefillAndFirstTokensBatch(
+        _ paddedTokens: MLXArray,
+        cache: [any MLXLMCommon.KVCache],
+        ropeOffset: MLXArray,
+        mask: MLXArray
+    ) -> MLXArray
+    /// Batched single-token decode step `[B]` with per-row RoPE offsets `[B]` and padding mask -> greedy tokens `[B]`.
+    func decodeNextTokensBatch(
+        _ tokens: MLXArray,
+        cache: [any MLXLMCommon.KVCache],
+        ropeOffset: MLXArray,
+        mask: MLXArray
+    ) -> MLXArray
+}
+
+enum FastTextRunnerFactory {
+    static func make(wrapping model: any MLXLMCommon.LanguageModel) -> (any FastTextTranslationRunner)? {
+        if let hunyuan = FastHunyuanRunner(wrapping: model) { return hunyuan }
+        if let qwen3 = FastQwen3TextRunner(wrapping: model) { return qwen3 }
+        return nil
+    }
+}
+
+private enum SharedQKVProjection: @unchecked Sendable {
+    case fusedQKV(Linear, qDim: Int, kDim: Int)
+    case fusedQKAndV(qk: Linear, v: Linear, qDim: Int)
+    case separate(q: Linear, k: Linear, v: Linear)
+
+    @inline(__always)
+    func project(_ x: MLXArray) -> (MLXArray, MLXArray, MLXArray) {
+        switch self {
+        case .fusedQKV(let proj, let qDim, let kDim):
+            let qkv = proj(x)
+            return (
+                qkv[.ellipsis, 0..<qDim],
+                qkv[.ellipsis, qDim..<(qDim + kDim)],
+                qkv[.ellipsis, (qDim + kDim)...]
+            )
+        case .fusedQKAndV(let qkProj, let vProj, let qDim):
+            let qk = qkProj(x)
+            return (
+                qk[.ellipsis, 0..<qDim],
+                qk[.ellipsis, qDim...],
+                vProj(x)
+            )
+        case .separate(let wq, let wk, let wv):
+            return (wq(x), wk(x), wv(x))
+        }
+    }
+}
+
+private func extractPrivateMLXArray(_ object: Any, named target: String) -> MLXArray? {
+    var mirror: Mirror? = Mirror(reflecting: object)
+    while let current = mirror {
+        for child in current.children where child.label == target {
+            if let arr = child.value as? MLXArray { return arr }
+        }
+        mirror = current.superclassMirror
+    }
+    return nil
+}
+
 // MARK: - Fast Fused Hunyuan (Hy-MT3) Runner
 
-/// Zero-extra-RAM fused inference runner for `HunyuanModel` (`Hy-MT3-1.8B` / `Hy-MT3-7B`):
+/// Zero-extra-RAM fused inference runner tailored for `HunyuanModel` (`Hy-MT3-1.8B` / `Hy-MT3-7B`):
 /// 1. Last-token-only `lm_head` projection during prefill (and zero `lm_head` during prefix cache warmup).
-/// 2. Fused `gate_proj + up_proj` quantized matmul + JIT `gateUpSwiglu` across all 32 layers.
-/// 3. Fused `q_proj + k_proj + v_proj` (on uniform-bit layers) or `q_proj + k_proj` (on mixed-bit layers).
-/// 4. JIT-fused `residual + delta -> RMSNorm` across all 32 transformer blocks.
-final class FastHunyuanRunner: @unchecked Sendable {
-    private enum QKVProjection {
-        case fusedQKV(Linear, qDim: Int, kDim: Int)
-        case fusedQKAndV(qk: Linear, v: Linear, qDim: Int)
-        case separate(q: Linear, k: Linear, v: Linear)
-    }
-
-    private struct Layer {
+/// 2. Fused `gate_proj + up_proj` quantized matmul + single-kernel JIT `gateUpSwiglu` across all 32 layers.
+/// 3. Fused `q_proj + k_proj + v_proj` (uniform 4/8-bit layers) or `q_proj + k_proj` (mixed 4/6-bit layers).
+/// 4. Shared evaluated Dynamic-NTK RoPE frequency table across all 32 layers + scalar-offset `mlx_fast_rope`.
+/// 5. Zero-transpose `L=1` head reshaping + direct `KVCacheSimple` SDPA (`mask: .none`) for single-token decode.
+/// 6. True batched prefill & decode (`[B, L]` / `[B, 1]`) over shared prefix KV for multi-chunk & screen OCR workloads.
+final class FastHunyuanRunner: FastTextTranslationRunner, @unchecked Sendable {
+    private struct Layer: @unchecked Sendable {
         let inputNormW: MLXArray
         let postNormW: MLXArray
-        let qkv: QKVProjection
+        let qkv: SharedQKVProjection
         let wo: Linear
         let queryNormW: MLXArray?
         let keyNormW: MLXArray?
@@ -144,8 +221,11 @@ final class FastHunyuanRunner: @unchecked Sendable {
     private let lmHead: Linear?
     private let finalNormW: MLXArray
     private let eps: Float
+    private let sharedRopeFreqs: MLXArray?
     private let addRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray)
     private let layers: [Layer]
+
+    var layerCount: Int { layers.count }
 
     init?(wrapping model: any MLXLMCommon.LanguageModel) {
         guard let hunyuan = model as? HunyuanModel else { return nil }
@@ -193,7 +273,7 @@ final class FastHunyuanRunner: @unchecked Sendable {
             guard headDim > 0, qDim % headDim == 0 else { return nil }
             let numHeads = qDim / headDim
 
-            let qkv: QKVProjection
+            let qkv: SharedQKVProjection
             if let fusedAll = FusedOps.fuse([wq, wk, wv]) {
                 qkv = .fusedQKV(fusedAll, qDim: qDim, kDim: kDim)
                 replaced.append(contentsOf: [wq, wk, wv])
@@ -222,6 +302,12 @@ final class FastHunyuanRunner: @unchecked Sendable {
             ))
         }
 
+        // Evaluate shared Dynamic-NTK RoPE frequencies once across all 32 layers.
+        let extractedFreqs = extractPrivateMLXArray(built[0].rope, named: "_freqs")
+        if let extractedFreqs {
+            eval(extractedFreqs)
+        }
+
         // All layers succeeded: release replaced unfused buffers to keep active memory unchanged.
         FusedOps.releaseReplaced(replaced)
         Memory.clearCache()
@@ -230,68 +316,88 @@ final class FastHunyuanRunner: @unchecked Sendable {
         self.lmHead = head
         self.finalNormW = finalNorm.weight
         self.eps = epsVal
+        self.sharedRopeFreqs = extractedFreqs
         self.addRMSNorm = FusedOps.makeAddRMSNorm(eps: epsVal)
         self.layers = built
     }
 
-    private func backbone(_ tokens: MLXArray, cache: [any MLXLMCommon.KVCache]) -> MLXArray {
+    @inline(__always)
+    private func applyRoPE(_ x: MLXArray, layer: Layer, offset: MLXLMCommon.RoPEOffset) -> MLXArray {
+        if let freqs = sharedRopeFreqs {
+            switch offset {
+            case .scalar(let v):
+                return MLXFast.RoPE(x, dimensions: layer.headDim, traditional: false, base: nil, scale: 1.0, offset: v, freqs: freqs)
+            case .batch(let arr):
+                return MLXFast.RoPE(x, dimensions: layer.headDim, traditional: false, base: nil, scale: 1.0, offset: arr, freqs: freqs)
+            }
+        }
+        return applyRotaryPosition(layer.rope, to: x, offset: offset)
+    }
+
+    private func backbone(
+        _ tokens: MLXArray,
+        cache: [any MLXLMCommon.KVCache],
+        explicitRoPEOffset: MLXLMCommon.RoPEOffset? = nil,
+        explicitMask: MLXFast.ScaledDotProductAttentionMaskMode? = nil
+    ) -> MLXArray {
         var h = embedTokens(tokens)
         let b = h.dim(0)
         let l = h.dim(1)
-        let mask = MLXLMCommon.createAttentionMask(h: h, cache: cache.first)
+        let mask = explicitMask ?? (l == 1 ? .none : MLXLMCommon.createAttentionMask(h: h, cache: cache.first))
+        let sharedScalarOffset: Int? = (explicitRoPEOffset == nil && l == 1) ? cache[0].offset : nil
         var normed = MLXFast.rmsNorm(h, weight: layers[0].inputNormW, eps: eps)
 
         for i in 0..<layers.count {
             let layer = layers[i]
             let layerCache = cache[i]
 
+            let (qRaw, kRaw, vRaw) = layer.qkv.project(normed)
             var q: MLXArray
             var k: MLXArray
-            var v: MLXArray
-            switch layer.qkv {
-            case .fusedQKV(let proj, let qDim, let kDim):
-                let qkv = proj(normed)
-                q = qkv[.ellipsis, 0..<qDim]
-                k = qkv[.ellipsis, qDim..<(qDim + kDim)]
-                v = qkv[.ellipsis, (qDim + kDim)...]
-            case .fusedQKAndV(let qkProj, let vProj, let qDim):
-                let qk = qkProj(normed)
-                q = qk[.ellipsis, 0..<qDim]
-                k = qk[.ellipsis, qDim...]
-                v = vProj(normed)
-            case .separate(let wq, let wk, let wv):
-                q = wq(normed)
-                k = wk(normed)
-                v = wv(normed)
+            let v: MLXArray
+            if l == 1 {
+                // Zero-transpose fast layout for any batch size when L == 1.
+                q = qRaw.reshaped(b, layer.numHeads, 1, layer.headDim)
+                k = kRaw.reshaped(b, layer.numKvHeads, 1, layer.headDim)
+                v = vRaw.reshaped(b, layer.numKvHeads, 1, layer.headDim)
+            } else {
+                q = qRaw.reshaped(b, l, layer.numHeads, layer.headDim).transposed(0, 2, 1, 3)
+                k = kRaw.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
+                v = vRaw.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
             }
 
-            q = q.reshaped(b, l, layer.numHeads, layer.headDim).transposed(0, 2, 1, 3)
-            k = k.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
-            v = v.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
-
-            let offset = layerCache.ropeOffset
-            q = applyRotaryPosition(layer.rope, to: q, offset: offset)
-            k = applyRotaryPosition(layer.rope, to: k, offset: offset)
+            let offset: MLXLMCommon.RoPEOffset
+            if let scalar = sharedScalarOffset {
+                offset = .scalar(scalar)
+            } else {
+                offset = explicitRoPEOffset ?? layerCache.ropeOffset
+            }
+            q = applyRoPE(q, layer: layer, offset: offset)
+            k = applyRoPE(k, layer: layer, offset: offset)
 
             if let qW = layer.queryNormW, let kW = layer.keyNormW {
                 q = MLXFast.rmsNorm(q, weight: qW, eps: eps)
                 k = MLXFast.rmsNorm(k, weight: kW, eps: eps)
             }
 
-            let attnOut = MLXLMCommon.attentionWithCacheUpdate(
-                queries: q,
-                keys: k,
-                values: v,
-                cache: layerCache,
-                scale: layer.scale,
-                mask: mask
-            ).transposed(0, 2, 1, 3).reshaped(b, l, -1)
+            let rawAttn: MLXArray
+            if let simple = layerCache as? MLXLMCommon.KVCacheSimple {
+                let (ck, cv) = simple.update(keys: k, values: v)
+                rawAttn = MLXFast.scaledDotProductAttention(
+                    queries: q, keys: ck, values: cv, scale: layer.scale, mask: mask
+                )
+            } else {
+                rawAttn = MLXLMCommon.attentionWithCacheUpdate(
+                    queries: q, keys: k, values: v, cache: layerCache, scale: layer.scale, mask: mask
+                )
+            }
+            let attnOut = l == 1
+                ? rawAttn.reshaped(b, 1, -1)
+                : rawAttn.transposed(0, 2, 1, 3).reshaped(b, l, -1)
 
             let rAttn = layer.wo(attnOut)
             let (hAfterAttn, postNormed) = addRMSNorm(h, rAttn, layer.postNormW)
-            let gateUpOut = layer.gateUp(postNormed)
-            let half = gateUpOut.dim(-1) / 2
-            let mlpOut = layer.down(FusedOps.swiglu(gateUpOut[.ellipsis, 0..<half], gateUpOut[.ellipsis, half...]))
+            let mlpOut = layer.down(FusedOps.gateUpSwiglu(layer.gateUp(postNormed)))
 
             if i + 1 < layers.count {
                 let (hNext, nextNormed) = addRMSNorm(hAfterAttn, mlpOut, layers[i + 1].inputNormW)
@@ -330,7 +436,288 @@ final class FastHunyuanRunner: @unchecked Sendable {
 
     /// Single-token autoregressive decode step -> returns greedy next token `[1]`.
     func decodeNextToken(_ tokenArr: MLXArray, cache: [any MLXLMCommon.KVCache]) -> MLXArray {
-        let hidden = backbone(tokenArr.reshaped(1, 1), cache: cache)
+        let hidden = backbone(tokenArr.reshaped(1, 1), cache: cache, explicitMask: .none)
+        return projectLastToken(hidden)
+    }
+
+    func prefillAndFirstTokensBatch(
+        _ paddedTokens: MLXArray,
+        cache: [any MLXLMCommon.KVCache],
+        ropeOffset: MLXArray,
+        mask: MLXArray
+    ) -> MLXArray {
+        let hidden = backbone(
+            paddedTokens,
+            cache: cache,
+            explicitRoPEOffset: .batch(ropeOffset),
+            explicitMask: .array(mask)
+        )
+        return projectLastToken(hidden)
+    }
+
+    func decodeNextTokensBatch(
+        _ tokens: MLXArray,
+        cache: [any MLXLMCommon.KVCache],
+        ropeOffset: MLXArray,
+        mask: MLXArray
+    ) -> MLXArray {
+        let hidden = backbone(
+            tokens.reshaped(-1, 1),
+            cache: cache,
+            explicitRoPEOffset: .batch(ropeOffset),
+            explicitMask: .array(mask)
+        )
+        return projectLastToken(hidden)
+    }
+}
+
+// MARK: - Fast Fused Qwen3 Text Runner
+
+/// Zero-extra-RAM fused inference runner for `Qwen3Model` (e.g. `Qwen3-1.7B-4bit`, `Qwen3-4B-Instruct-2507-4bit`).
+/// Matches Qwen3's exact `QK-RMSNorm -> RoPE` ordering, with zero-transpose L=1 decode and batched multi-item decode.
+final class FastQwen3TextRunner: FastTextTranslationRunner, @unchecked Sendable {
+    private struct Layer: @unchecked Sendable {
+        let inputNormW: MLXArray
+        let postNormW: MLXArray
+        let qkv: SharedQKVProjection
+        let wo: Linear
+        let qNormW: MLXArray
+        let kNormW: MLXArray
+        let rope: any MLXLMCommon.RoPELayer
+        let numHeads: Int
+        let numKvHeads: Int
+        let headDim: Int
+        let scale: Float
+        let gateUp: Linear
+        let down: Linear
+    }
+
+    private let embedTokens: Embedding
+    private let lmHead: Linear?
+    private let finalNormW: MLXArray
+    private let eps: Float
+    private let addRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray)
+    private let layers: [Layer]
+
+    var layerCount: Int { layers.count }
+
+    init?(wrapping model: any MLXLMCommon.LanguageModel) {
+        guard let qwen = model as? Qwen3Model else { return nil }
+        let inner = qwen.model
+        guard let embed = FusedOps.childModule(inner, key: "embed_tokens") as? Embedding,
+              let finalNorm = FusedOps.childModule(inner, key: "norm") as? RMSNorm,
+              let rawLayers = FusedOps.childArray(inner, key: "layers"),
+              !rawLayers.isEmpty,
+              rawLayers.count == qwen.kvHeads.count else { return nil }
+
+        // Only wrap full-attention Qwen3 models (no sliding window).
+        if let innerMirror = Mirror(reflecting: inner).children.first(where: { $0.label == "slidingWindow" }),
+           case Optional<Any>.some(let win) = innerMirror.value,
+           win is Int {
+            return nil
+        }
+
+        let head = FusedOps.childModule(qwen, key: "lm_head") as? Linear
+        let epsVal = finalNorm.eps
+        var built = [Layer]()
+        built.reserveCapacity(rawLayers.count)
+        var replaced = [Linear]()
+
+        for (i, blk) in rawLayers.enumerated() {
+            guard let inNorm = FusedOps.childModule(blk, key: "input_layernorm") as? RMSNorm,
+                  let postNorm = FusedOps.childModule(blk, key: "post_attention_layernorm") as? RMSNorm,
+                  let attn = FusedOps.childModule(blk, key: "self_attn"),
+                  let mlp = FusedOps.childModule(blk, key: "mlp"),
+                  let wq = FusedOps.childModule(attn, key: "q_proj") as? Linear,
+                  let wk = FusedOps.childModule(attn, key: "k_proj") as? Linear,
+                  let wv = FusedOps.childModule(attn, key: "v_proj") as? Linear,
+                  let wo = FusedOps.childModule(attn, key: "o_proj") as? Linear,
+                  let qNorm = FusedOps.childModule(attn, key: "q_norm") as? RMSNorm,
+                  let kNorm = FusedOps.childModule(attn, key: "k_norm") as? RMSNorm,
+                  let rope = (FusedOps.childModule(attn, key: "rope") as? any MLXLMCommon.RoPELayer)
+                      ?? (Mirror(reflecting: attn).children.first(where: { $0.label == "rope" })?.value as? any MLXLMCommon.RoPELayer),
+                  let gate = FusedOps.childModule(mlp, key: "gate_proj") as? Linear,
+                  let up = FusedOps.childModule(mlp, key: "up_proj") as? Linear,
+                  let down = FusedOps.childModule(mlp, key: "down_proj") as? Linear,
+                  let gateUp = FusedOps.fuse([gate, up]) else {
+                return nil
+            }
+            guard abs(inNorm.eps - epsVal) < 1e-12
+                    && abs(postNorm.eps - epsVal) < 1e-12
+                    && abs(qNorm.eps - epsVal) < 1e-12
+                    && abs(kNorm.eps - epsVal) < 1e-12 else { return nil }
+
+            let kvHeads = qwen.kvHeads[i]
+            let qDim = wq.shape.0
+            let kDim = wk.shape.0
+            guard kvHeads > 0, kDim % kvHeads == 0 else { return nil }
+            let headDim = kDim / kvHeads
+            guard headDim > 0, qDim % headDim == 0 else { return nil }
+            let numHeads = qDim / headDim
+
+            let qkv: SharedQKVProjection
+            if let fusedAll = FusedOps.fuse([wq, wk, wv]) {
+                qkv = .fusedQKV(fusedAll, qDim: qDim, kDim: kDim)
+                replaced.append(contentsOf: [wq, wk, wv])
+            } else if let fusedQK = FusedOps.fuse([wq, wk]) {
+                qkv = .fusedQKAndV(qk: fusedQK, v: wv, qDim: qDim)
+                replaced.append(contentsOf: [wq, wk])
+            } else {
+                qkv = .separate(q: wq, k: wk, v: wv)
+            }
+            replaced.append(contentsOf: [gate, up])
+
+            built.append(Layer(
+                inputNormW: inNorm.weight,
+                postNormW: postNorm.weight,
+                qkv: qkv,
+                wo: wo,
+                qNormW: qNorm.weight,
+                kNormW: kNorm.weight,
+                rope: rope,
+                numHeads: numHeads,
+                numKvHeads: kvHeads,
+                headDim: headDim,
+                scale: pow(Float(headDim), -0.5),
+                gateUp: gateUp,
+                down: down
+            ))
+        }
+
+        FusedOps.releaseReplaced(replaced)
+        Memory.clearCache()
+
+        self.embedTokens = embed
+        self.lmHead = head
+        self.finalNormW = finalNorm.weight
+        self.eps = epsVal
+        self.addRMSNorm = FusedOps.makeAddRMSNorm(eps: epsVal)
+        self.layers = built
+    }
+
+    private func backbone(
+        _ tokens: MLXArray,
+        cache: [any MLXLMCommon.KVCache],
+        explicitRoPEOffset: MLXLMCommon.RoPEOffset? = nil,
+        explicitMask: MLXFast.ScaledDotProductAttentionMaskMode? = nil
+    ) -> MLXArray {
+        var h = embedTokens(tokens)
+        let b = h.dim(0)
+        let l = h.dim(1)
+        let mask = explicitMask ?? (l == 1 ? .none : MLXLMCommon.createAttentionMask(h: h, cache: cache.first))
+        let sharedScalarOffset: Int? = (explicitRoPEOffset == nil && l == 1) ? cache[0].offset : nil
+        var normed = MLXFast.rmsNorm(h, weight: layers[0].inputNormW, eps: eps)
+
+        for i in 0..<layers.count {
+            let layer = layers[i]
+            let layerCache = cache[i]
+            let (qRaw, kRaw, vRaw) = layer.qkv.project(normed)
+            var q: MLXArray
+            var k: MLXArray
+            let v: MLXArray
+            if l == 1 {
+                q = MLXFast.rmsNorm(qRaw.reshaped(b, layer.numHeads, 1, layer.headDim), weight: layer.qNormW, eps: eps)
+                k = MLXFast.rmsNorm(kRaw.reshaped(b, layer.numKvHeads, 1, layer.headDim), weight: layer.kNormW, eps: eps)
+                v = vRaw.reshaped(b, layer.numKvHeads, 1, layer.headDim)
+            } else {
+                q = MLXFast.rmsNorm(qRaw.reshaped(b, l, layer.numHeads, layer.headDim), weight: layer.qNormW, eps: eps).transposed(0, 2, 1, 3)
+                k = MLXFast.rmsNorm(kRaw.reshaped(b, l, layer.numKvHeads, layer.headDim), weight: layer.kNormW, eps: eps).transposed(0, 2, 1, 3)
+                v = vRaw.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
+            }
+
+            let offset: MLXLMCommon.RoPEOffset
+            if let scalar = sharedScalarOffset {
+                offset = .scalar(scalar)
+            } else {
+                offset = explicitRoPEOffset ?? layerCache.ropeOffset
+            }
+            q = applyRotaryPosition(layer.rope, to: q, offset: offset)
+            k = applyRotaryPosition(layer.rope, to: k, offset: offset)
+
+            let rawAttn: MLXArray
+            if let simple = layerCache as? MLXLMCommon.KVCacheSimple {
+                let (ck, cv) = simple.update(keys: k, values: v)
+                rawAttn = MLXFast.scaledDotProductAttention(
+                    queries: q, keys: ck, values: cv, scale: layer.scale, mask: mask
+                )
+            } else {
+                rawAttn = MLXLMCommon.attentionWithCacheUpdate(
+                    queries: q, keys: k, values: v, cache: layerCache, scale: layer.scale, mask: mask
+                )
+            }
+            let attnOut = l == 1
+                ? rawAttn.reshaped(b, 1, -1)
+                : rawAttn.transposed(0, 2, 1, 3).reshaped(b, l, -1)
+
+            let rAttn = layer.wo(attnOut)
+            let (hAfterAttn, postNormed) = addRMSNorm(h, rAttn, layer.postNormW)
+            let mlpOut = layer.down(FusedOps.gateUpSwiglu(layer.gateUp(postNormed)))
+
+            if i + 1 < layers.count {
+                let (hNext, nextNormed) = addRMSNorm(hAfterAttn, mlpOut, layers[i + 1].inputNormW)
+                h = hNext
+                normed = nextNormed
+            } else {
+                let (hFinal, finalNormed) = addRMSNorm(hAfterAttn, mlpOut, finalNormW)
+                h = hFinal
+                normed = finalNormed
+            }
+        }
+        return normed
+    }
+
+    private func projectLastToken(_ hidden: MLXArray) -> MLXArray {
+        let last = hidden.dim(1) == 1 ? hidden : hidden[0..., (hidden.dim(1) - 1)..., 0...]
+        let logits: MLXArray
+        if let lmHead {
+            logits = lmHead(last)
+        } else {
+            logits = embedTokens.asLinear(last)
+        }
+        return logits[0..., -1, 0...].argMax(axis: -1)
+    }
+
+    func prefillOnly(_ tokens: MLXArray, cache: [any MLXLMCommon.KVCache]) {
+        _ = backbone(tokens.expandedDimensions(axis: 0), cache: cache)
+    }
+
+    func prefillAndFirstToken(_ tokens: MLXArray, cache: [any MLXLMCommon.KVCache]) -> MLXArray {
+        let hidden = backbone(tokens.expandedDimensions(axis: 0), cache: cache)
+        return projectLastToken(hidden)
+    }
+
+    func decodeNextToken(_ tokenArr: MLXArray, cache: [any MLXLMCommon.KVCache]) -> MLXArray {
+        let hidden = backbone(tokenArr.reshaped(1, 1), cache: cache, explicitMask: .none)
+        return projectLastToken(hidden)
+    }
+
+    func prefillAndFirstTokensBatch(
+        _ paddedTokens: MLXArray,
+        cache: [any MLXLMCommon.KVCache],
+        ropeOffset: MLXArray,
+        mask: MLXArray
+    ) -> MLXArray {
+        let hidden = backbone(
+            paddedTokens,
+            cache: cache,
+            explicitRoPEOffset: .batch(ropeOffset),
+            explicitMask: .array(mask)
+        )
+        return projectLastToken(hidden)
+    }
+
+    func decodeNextTokensBatch(
+        _ tokens: MLXArray,
+        cache: [any MLXLMCommon.KVCache],
+        ropeOffset: MLXArray,
+        mask: MLXArray
+    ) -> MLXArray {
+        let hidden = backbone(
+            tokens.reshaped(-1, 1),
+            cache: cache,
+            explicitRoPEOffset: .batch(ropeOffset),
+            explicitMask: .array(mask)
+        )
         return projectLastToken(hidden)
     }
 }

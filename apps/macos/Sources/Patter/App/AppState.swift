@@ -459,6 +459,9 @@ final class AppState: ObservableObject {
     func translateText(_ text:String, to target:String) async throws -> String {
         try await TextTranslationService.shared.translate(text, to:target)
     }
+    func translateTextBatch(_ texts: [String], to target: String) async throws -> [String] {
+        try await TextTranslationService.shared.translateBatch(texts, to: target)
+    }
     func chooseFiles(independentChannels: Bool = false) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true

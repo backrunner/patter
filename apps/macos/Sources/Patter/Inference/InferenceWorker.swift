@@ -17,6 +17,7 @@ struct InferenceResult: Codable {
     var stage: String?
     var text: String?
     var translation: String?
+    var translations: [String]?
     var translationError: String?
     var language: String?
     var error: String?
@@ -35,6 +36,7 @@ struct LocalInferenceInput: Codable {
     var isDraft: Bool?
     var skipLanguages: [String]?
     var text: String?
+    var texts: [String]?
     var sourceLanguage: String?
     var requiresTranslation: Bool?
     var id: String?

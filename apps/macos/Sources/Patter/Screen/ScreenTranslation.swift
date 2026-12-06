@@ -278,7 +278,9 @@ final class ScreenTranslation: ObservableObject {
             status = l("The image could not be opened.", "无法打开这张图片。")
             return
         }
-        run(repeatCapture: false, frame: nil, translate: { try await state.translateText($0, to: target) }) { image }
+        run(repeatCapture: false, frame: nil,
+            translate: { try await state.translateText($0, to: target) },
+            translateBatch: { try await state.translateTextBatch($0, to: target) }) { image }
     }
 
     func capture(area: Bool, continuous: Bool, displayID: UInt32?, target: String, state: AppState,
@@ -295,7 +297,9 @@ final class ScreenTranslation: ObservableObject {
         }) ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
         func begin(_ local: CGRect) {
             let frame = local.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
-            run(repeatCapture: continuous, frame: frame, onProblem: onProblem, translate: { try await state.translateText($0, to: target) }) {
+            run(repeatCapture: continuous, frame: frame, onProblem: onProblem,
+                translate: { try await state.translateText($0, to: target) },
+                translateBatch: { try await state.translateTextBatch($0, to: target) }) {
                 if continuous {
                     return try await self.nextFrame(screen: screen, local: local, excluded: state.blocked)
                 }
@@ -362,6 +366,7 @@ final class ScreenTranslation: ObservableObject {
 
     func run(repeatCapture: Bool, frame: CGRect?, onProblem: (() -> Void)? = nil,
              translate: @escaping @MainActor (String) async throws -> String,
+             translateBatch: (@MainActor ([String]) async throws -> [String])? = nil,
              capture: @escaping @MainActor () async throws -> CGImage) {
         clear()
         let token = generation
@@ -387,18 +392,43 @@ final class ScreenTranslation: ObservableObject {
                         lines = recognized
                         if let frame, showOverlay, !lines.isEmpty { present(frame: frame) }
                         else { hideOverlay() }
+                        var uncachedIndices = [Int]()
                         for index in recognized.indices {
                             let text = recognized[index].text
-                            let translation: String
-                            if let saved = cache.object(forKey: text as NSString) { translation = saved as String }
-                            else {
-                                translation = try await translate(text)
+                            if let saved = cache.object(forKey: text as NSString) {
+                                lines[index].translation = saved as String
+                            } else {
+                                uncachedIndices.append(index)
+                            }
+                        }
+                        if let translateBatch, uncachedIndices.count >= 2 {
+                            var cursor = 0
+                            while cursor < uncachedIndices.count {
+                                try Task.checkCancellation()
+                                let end = min(cursor + 8, uncachedIndices.count)
+                                let batchIndices = Array(uncachedIndices[cursor..<end])
+                                let batchTexts = batchIndices.map { recognized[$0].text }
+                                let translations = try await translateBatch(batchTexts)
+                                try Task.checkCancellation()
+                                guard token == generation else { return }
+                                for (idx, translation) in zip(batchIndices, translations) {
+                                    let text = recognized[idx].text
+                                    cache.setObject(translation as NSString, forKey: text as NSString,
+                                                    cost: text.utf8.count + translation.utf8.count)
+                                    lines[idx].translation = translation
+                                }
+                                cursor = end
+                            }
+                        } else {
+                            for index in uncachedIndices {
+                                let text = recognized[index].text
+                                let translation = try await translate(text)
                                 cache.setObject(translation as NSString, forKey: text as NSString,
                                                 cost: text.utf8.count + translation.utf8.count)
+                                try Task.checkCancellation()
+                                guard token == generation else { return }
+                                lines[index].translation = translation
                             }
-                            try Task.checkCancellation()
-                            guard token == generation else { return }
-                            lines[index].translation = translation
                         }
                     }
                     status = lines.isEmpty ? l("No readable text found.", "没有识别到可读文字。") :

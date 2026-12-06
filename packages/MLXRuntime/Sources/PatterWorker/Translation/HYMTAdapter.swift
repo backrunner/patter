@@ -66,7 +66,32 @@ enum HYMTAdapter {
         ("gd", "Scottish Gaelic", "苏格兰盖尔语"), ("ne", "Nepali", "尼泊尔语"),
     ].map(Language.init)
 
-    private static let allV3Languages = baseLanguages + v3ExtraLanguages
+    // Hy-MT3 refines Mongolian and Kazakh naming to disambiguate from Cyrillic variants.
+    private static let allV3Languages: [Language] = baseLanguages.map { lang in
+        switch lang.code {
+        case "mn": return Language(code: "mn", english: "Traditional Mongolian", chinese: "传统蒙古语")
+        case "kk": return Language(code: "kk", english: "Arabic Kazakh", chinese: "阿拉伯字母哈萨克语")
+        default: return lang
+        }
+    } + v3ExtraLanguages
+
+    /// Reads every declared EOS token ID (scalar or array, e.g. Hy-MT3-7B `[127960, 127967]`)
+    /// from `config.json` and `generation_config.json` in a model directory.
+    static func declaredEOSTokenIDs(in directory: URL) -> Set<Int> {
+        var ids = Set<Int>()
+        for filename in ["config.json", "generation_config.json"] {
+            let url = directory.appending(path: filename)
+            guard let data = try? Data(contentsOf: url),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let raw = json["eos_token_id"] else { continue }
+            if let single = raw as? Int {
+                ids.insert(single)
+            } else if let list = raw as? [Int] {
+                ids.formUnion(list)
+            }
+        }
+        return ids
+    }
 
     static func variant(in directory: URL) -> Variant? {
         let marker = directory.appending(path: "patter-translation-adapter")
@@ -98,6 +123,7 @@ enum HYMTAdapter {
             "zh-hans": "zh", "zh-cn": "zh", "simplified chinese": "zh", "chinese (simplified)": "zh",
             "zh-tr": "zh-hant", "zh-tw": "zh-hant", "zh-hk": "zh-hant", "chinese (traditional)": "zh-hant",
             "no": "nb", "norwegian bokmål": "nb", "norwegian bokmal": "nb",
+            "mongolian": "mn", "kazakh": "kk",
             "iw": "he", "in": "id",
         ]
         let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "_", with: "-")

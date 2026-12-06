@@ -180,4 +180,28 @@ final class HYMTAdapterTests: XCTestCase {
         }
         XCTAssertEqual(sameSpeaker.count, 1)
     }
+
+    func testHyMT3EOSExtractionRepetitionGuardAndThinkingSanitizer() throws {
+        // Verify Hy-MT3 refined naming + legacy aliases.
+        XCTAssertEqual(HYMTAdapter.language("Mongolian", variant: .v3)?.english, "Traditional Mongolian")
+        XCTAssertEqual(HYMTAdapter.language("Kazakh", variant: .v3)?.chinese, "阿拉伯字母哈萨克语")
+
+        // Verify scalar + array eos_token_id parsing (e.g., Hy-MT3-7B [127960, 127967]).
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(#"{"eos_token_id": [127960, 127967]}"#.utf8).write(to: dir.appending(path: "config.json"))
+        try Data(#"{"eos_token_id": 127960}"#.utf8).write(to: dir.appending(path: "generation_config.json"))
+        XCTAssertEqual(HYMTAdapter.declaredEOSTokenIDs(in: dir), [127960, 127967])
+
+        // Verify zero-cost n-gram repetition loop guard catches 1-token and multi-token phrase loops.
+        XCTAssertNil(TranslationEngine.detectRepetitionTrimLength([1, 2, 3, 4, 5, 6, 7]))
+        XCTAssertEqual(TranslationEngine.detectRepetitionTrimLength([10, 20, 99, 99, 99, 99, 99, 99]), 3)
+        XCTAssertEqual(TranslationEngine.detectRepetitionTrimLength([1, 5, 6, 7, 5, 6, 7, 5, 6, 7]), 4)
+        XCTAssertNil(TranslationEngine.detectRepetitionTrimLength([1, 5, 6, 7, 5, 6, 7]))
+
+        // Verify <think> sanitizer protects non-HY-MT models (e.g. Qwen3) while leaving HY-MT untouched.
+        XCTAssertEqual(TranslationEngine.cleanOutput("<think>reasoning</think>\n你好世界", isHYMT: false), "你好世界")
+        XCTAssertEqual(TranslationEngine.cleanOutput("你好世界", isHYMT: true), "你好世界")
+    }
 }
