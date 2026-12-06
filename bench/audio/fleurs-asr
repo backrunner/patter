@@ -25,7 +25,7 @@ from array import array
 from pathlib import Path
 
 REV = "70bb2e84b976b7e960aa89f1c648e09c59f894dd"
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 SUITES = {
     "en_us": ("English", 100, "word", "d9c2e37b41aacd41bc283554a0a82b5476b36887049774ecb2819dcaaa55a356"),
     "cmn_hans_cn": ("Chinese", 100, "char", "09d19ad18f5d7e91076880807e866cd16abd924c7052b55f71cdae91714fc166"),
@@ -216,10 +216,13 @@ def main():
     args = parser.parse_args()
     presets = json.loads((ROOT / "packages/MLXRuntime/models.json").read_text())
     model_info = {}
+    model_dirs = {}
     for kind in ["asr", "mt"]:
         preset = next(p for p in presets if p["kind"] == kind)
+        folder_name = preset.get("storage", kind)
+        model_dirs[kind] = args.models / folder_name
         for asset in preset["files"]:
-            if sha256(args.models / kind / asset["path"]) != asset["sha256"]:
+            if sha256(model_dirs[kind] / asset["path"]) != asset["sha256"]:
                 raise ValueError(f"Expected bundled default {kind} revision. Mismatch in {asset['path']}")
         model_info[kind] = {"name": preset["name"], "revision": preset["revision"]}
     helpers = args.app.resolve() / "Contents/Helpers"
@@ -236,7 +239,7 @@ def main():
                   "locales": {}}
         # The child reads only the pinned local files. Networking is used by curl outside this sandbox.
         child = stack.enter_context(subprocess.Popen(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network-outbound)",
-            str(worker), "--asr", str(args.models / "asr"), "--mt", str(args.models / "mt")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
+            str(worker), "--asr", str(model_dirs["asr"]), "--mt", str(model_dirs["mt"])], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True))
         stack.callback(child.kill)
         for locale in args.locales:
             data = folder / locale

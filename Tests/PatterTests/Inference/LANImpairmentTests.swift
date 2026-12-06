@@ -28,7 +28,7 @@ extension RemoteInferenceTests {
     @MainActor
     func testLoopbackNetworkImpairment() async throws {
         guard let config = ProcessInfo.processInfo.environment["PATTER_LAN_LAB"] else {
-            throw XCTSkip("Run bench/lan-impairment to start an isolated TLS host and relay.")
+            throw XCTSkip("Run bench/session/lan-impairment to start an isolated TLS host and relay.")
         }
         let lab = try JSONDecoder().decode(LoopbackLab.self, from: Data(config.utf8))
         let samples = try speech(in: lab.directory)

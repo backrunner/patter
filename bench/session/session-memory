@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("directory", type=Path, help="output directory of bench/long-session")
+parser.add_argument("directory", type=Path, help="output directory of bench/session/long-session")
 parser.add_argument(
     "--watch",
     action="store_true",

@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 scratch=$(mktemp -d)
 cleanup() {
     if [ -f "$scratch/pid" ]; then
@@ -24,7 +24,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Patter Selection Fixture</string>
 </dict></plist>
 PLIST
-swiftc bench/ax-selection/Fixture.swift -o "$app/Contents/MacOS/Fixture"
+swiftc bench/ui/ax-selection/Fixture.swift -o "$app/Contents/MacOS/Fixture"
 codesign --force --sign - "$app"
 # Build before opening the fixture so the window is only active during the test.
 swift test -c release -Xlinker "-L$PWD/target/release" --filter SelectionTranslationTests.testChangedFocusAfterReadDiscardsText

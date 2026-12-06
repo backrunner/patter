@@ -24,14 +24,25 @@ import numpy as np
 import torch
 import torchaudio
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from separation_metrics import baseline_errors, pair_errors, words
+
+def _default_asr():
+    root = Path.home() / "Library/Application Support/Patter/Models"
+    sel = root / "selection.json"
+    if sel.is_file():
+        chosen = json.loads(sel.read_text()).get("asr")
+        if chosen and (root / chosen).is_dir(): return root / chosen
+    for name in ("qwen3-asr-17b", "qwen3-asr-17b-8bit", "asr", "qwen3-asr-06b-8bit"):
+        if (root / name).is_dir(): return root / name
+    return root / "asr"
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("worker", type=Path)
 parser.add_argument("--export-weights", type=Path, help="write verified weights for standalone Swift MLX use")
 parser.add_argument("--native", type=Path, help="optional Swift MLX SeparationProbe executable for numerical and transcript comparison")
 parser.add_argument("--pairs", type=Path, help="optional JSON array of pairs of {wav, text}, 16 kHz mono PCM WAV")
-parser.add_argument("--asr", type=Path, default=Path.home() / "Library/Application Support/Patter/Models/asr")
+parser.add_argument("--asr", type=Path, default=_default_asr())
 parser.add_argument("--diarization", required=True, type=Path)
 parser.add_argument("--cache", type=Path, required=True, help="explicit directory for the research-only PyTorch weights")
 parser.add_argument("--listening-dir", type=Path, help="create a fresh randomized WAV pair packet and a separate answer key")

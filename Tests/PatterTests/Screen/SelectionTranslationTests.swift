@@ -62,7 +62,7 @@ final class SelectionTranslationTests: XCTestCase {
             throw XCTSkip("Accessibility permission is absent. The denial path was verified without prompting.")
         }
         guard let path = ProcessInfo.processInfo.environment["PATTER_AX_FIXTURE"] else {
-            throw XCTSkip("Run bench/selected-text to launch the isolated AX fixture.")
+            throw XCTSkip("Run bench/ui/selected-text to launch the isolated AX fixture.")
         }
         let dir = URL(fileURLWithPath: path)
         let pid = try XCTUnwrap(pid_t(try String(contentsOf: dir.appending(path: "pid"), encoding: .utf8)))

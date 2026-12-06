@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 app=${PATTER_APP:-"$PWD/dist/Patter.app"}
-destination=${1:?Usage: bench/caption-frames OUTPUT_DIRECTORY}
+destination=${1:?Usage: bench/ui/caption-frames OUTPUT_DIRECTORY}
 test_home=$(mktemp -d /tmp/patter-caption-frames-XXXXXX)
 trap 'rm -rf "$test_home"' EXIT
 mkdir -p "$test_home/Library/Application Support/Patter"

@@ -6,12 +6,24 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import wave
 import xml.etree.ElementTree as ET
 import zipfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from separation_metrics import baseline_errors, pair_errors, words
+
+def _default_asr():
+    root = Path.home() / "Library/Application Support/Patter/Models"
+    sel = root / "selection.json"
+    if sel.is_file():
+        chosen = json.loads(sel.read_text()).get("asr")
+        if chosen and (root / chosen).is_dir(): return root / chosen
+    for name in ("qwen3-asr-17b", "qwen3-asr-17b-8bit", "asr", "qwen3-asr-06b-8bit"):
+        if (root / name).is_dir(): return root / name
+    return root / "asr"
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("recording", type=Path, help="official 16 kHz mono WAV, e.g. ES2002a.Array1-01.wav")
@@ -19,7 +31,7 @@ parser.add_argument("manual", type=Path, help="AMI public manual annotation v1.6
 parser.add_argument("--worker", required=True, type=Path)
 parser.add_argument("--probe", required=True, type=Path)
 parser.add_argument("--weights", required=True, type=Path)
-parser.add_argument("--asr", type=Path, default=Path.home() / "Library/Application Support/Patter/Models/asr")
+parser.add_argument("--asr", type=Path, default=_default_asr())
 parser.add_argument("--diarization", required=True, type=Path)
 args = parser.parse_args()
 meeting = args.recording.name.split(".")[0]

@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 app=${1:-dist/Patter.app}
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/patter-replay.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
@@ -13,7 +13,9 @@ sandbox-exec -p '(version 1)(allow default)(deny network-outbound)' \
     "$app/Contents/MacOS/Patter" --replay "$scratch/library.aiff" "$scratch/train.aiff" --to Chinese > "$scratch/results.jsonl"
 # A fresh worker cannot reuse the translator from the first run. Denying
 # reads from its installed MT directory verifies the same-language fast path.
-mt_root=$(cd "$HOME/Library/Application Support/Patter/Models/mt" && pwd -P)
+mt_dir="$HOME/Library/Application Support/Patter/Models/hy-mt3-18b-4bit"
+if [[ ! -d "$mt_dir" ]]; then mt_dir="$HOME/Library/Application Support/Patter/Models/hy-mt3-7b-4bit"; fi
+mt_root=$(cd "$mt_dir" && pwd -P)
 sandbox-exec -D "MT_ROOT=$mt_root" -p '(version 1)(allow default)(deny network-outbound)(deny file-read* (subpath (param "MT_ROOT")))' \
     "$app/Contents/MacOS/Patter" --replay "$scratch/library.aiff" --to English > "$scratch/english.jsonl"
 python3 - "$scratch" <<'PY'

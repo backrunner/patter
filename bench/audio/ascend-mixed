@@ -18,7 +18,18 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 from opencc import OpenCC
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from separation_metrics import distance
+
+def _default_asr():
+    root = Path.home() / "Library/Application Support/Patter/Models"
+    sel = root / "selection.json"
+    if sel.is_file():
+        chosen = json.loads(sel.read_text()).get("asr")
+        if chosen and (root / chosen).is_dir(): return root / chosen
+    for name in ("qwen3-asr-17b", "qwen3-asr-17b-8bit", "asr", "qwen3-asr-06b-8bit"):
+        if (root / name).is_dir(): return root / name
+    return root / "asr"
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("parquet", type=Path)
@@ -26,8 +37,8 @@ parser.add_argument(
     "--asr-only", action="store_true", help="only evaluate transcription, skipping routing conditions"
 )
 parser.add_argument("--worker", type=Path, required=True)
-parser.add_argument("--asr", type=Path, default=Path.home() / "Library/Application Support/Patter/Models/asr")
-parser.add_argument("--mt", type=Path, default=Path.home() / "Library/Application Support/Patter/Models/mt")
+parser.add_argument("--asr", type=Path, default=_default_asr())
+parser.add_argument("--mt", type=Path, default=Path.home() / "Library/Application Support/Patter/Models/hy-mt3-18b-4bit")
 parser.add_argument("--mixed-limit", type=int, default=500)
 parser.add_argument("--control-limit", type=int, default=100)
 parser.add_argument(

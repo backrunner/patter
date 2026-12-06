@@ -16,8 +16,8 @@ import time
 
 from sacrebleu.metrics import CHRF
 
-ROOT = Path(__file__).resolve().parents[1]
-fleurs = runpy.run_path(str(ROOT / "bench/fleurs-asr"))
+ROOT = Path(__file__).resolve().parents[2]
+fleurs = runpy.run_path(str(ROOT / "bench/audio/fleurs-asr"))
 EN, ZH, JA, ES = "en_us", "cmn_hans_cn", "ja_jp", "es_419"
 DIRECTIONS = [(EN, ZH, 100), (ZH, EN, 100), (JA, ZH, 20), (ZH, JA, 20), (ES, ZH, 20), (EN, ES, 20)]
 

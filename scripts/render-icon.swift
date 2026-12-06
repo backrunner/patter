@@ -165,7 +165,7 @@ enum RenderIcon {
         guard args.isEmpty || (args.count == 2 && args[0] == "--iconset") else {
             throw NSError(domain: "Usage: scripts/render-icon [--sheet DIR | --iconset DIR]", code: 2)
         }
-        let resources = root.appending(path: "apps/macos/Resources")
+        let resources = root.appending(path: "apps/macos/Resources/Assets")
         try icon(pixels: 1024).write(to: resources.appending(path: "Patter.png"), options: .atomic)
         try png(PatterAppIcon(small: true), size: CGSize(width: 1024, height: 1024))
             .write(to: resources.appending(path: "PatterSmall.png"), options: .atomic)

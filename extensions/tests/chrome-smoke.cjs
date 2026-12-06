@@ -159,7 +159,7 @@ while True:
   }
   await poll(()=>popup.evaluate("document.querySelector('#language')?.disabled===false"),"language picker initialized");
   const codes=await popup.evaluate("[...document.querySelector('#language').options].map(o=>o.lang)");
-  const nativeCodes=JSON.parse(fs.readFileSync(path.resolve(__dirname,"../../apps/macos/Sources/Patter/CaptionStyle.swift"),"utf8").match(/static let codes = (\[[^\]]+\])/)[1]);
+  const nativeCodes=JSON.parse(fs.readFileSync(path.resolve(__dirname,"../../apps/macos/Sources/Patter/Captions/CaptionStyle.swift"),"utf8").match(/static let codes = (\[[^\]]+\])/)[1]);
   assert.deepEqual(codes,nativeCodes);
   assert.ok(await popup.evaluate("(async()=>document.querySelector('#language').value===new Intl.DisplayNames('en',{type:'language'}).of(new Intl.Locale((await chrome.i18n.getAcceptLanguages())[0]).language))()"));
   await popup.locator("#language").selectOption("Chinese");

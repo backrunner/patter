@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-repo = Path(__file__).resolve().parent.parent
+repo = Path(__file__).resolve().parents[2]
 source = Path(os.environ.get("PATTER_APP", repo / "dist/Patter.app")).resolve(strict=True)
 with tempfile.TemporaryDirectory(prefix="patter-archive-ui-", dir="/tmp") as temp:
     qa = Path(temp).resolve()
@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(prefix="patter-archive-ui-", dir="/tmp") as tem
     history = home / "Library/Application Support/Patter/History"
     exports = home / ("Archive-QA-Export-" + qa.name.split("-")[-1])
     exports.mkdir(parents=True)
-    subprocess.run([sys.executable, repo / "bench/transcript-ui/archive.py", history,
+    subprocess.run([sys.executable, repo / "bench/ui/transcript-ui/archive.py", history,
                     repo / ".agents/evidence/2026-12-04/dense-30m/events.jsonl"], check=True)
     subprocess.run(["ditto", source, app], check=True)
     plist = app / "Contents/Info.plist"
@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory(prefix="patter-archive-ui-", dir="/tmp") as tem
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", "--identifier", info["CFBundleIdentifier"], app], check=True)
     subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
     driver = qa / "drive"
-    subprocess.run(["swiftc", repo / "bench/transcript-ui/Drive.swift", "-o", driver], check=True)
+    subprocess.run(["swiftc", repo / "bench/ui/transcript-ui/Drive.swift", "-o", driver], check=True)
     real_home = Path.home().resolve()
     profile = "(version 1)(allow default)(deny file-read* file-write* (subpath %s))(deny file-write* (subpath %s))" % (
         json.dumps(str(real_home / "Library/Application Support/Patter/History")), json.dumps(str(real_home)))

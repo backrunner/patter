@@ -1,6 +1,6 @@
 # 多进程音频隔离探针
 
-在有可用输出设备的 Mac 上运行 `bench/CaptureProbe/run.sh`。脚本构建并签名本地测试 app，通过 LaunchServices 启动。系统要求录制权限时，授权主体为 **Patter Capture Probe**。可用 `PATTER_SIGN_IDENTITY` 指定固定签名身份，默认使用本机 ad hoc 签名。
+在有可用输出设备的 Mac 上运行 `bench/audio/CaptureProbe/run.sh`。脚本构建并签名本地测试 app，通过 LaunchServices 启动。系统要求录制权限时，授权主体为 **Patter Capture Probe**。可用 `PATTER_SIGN_IDENTITY` 指定固定签名身份，默认使用本机 ad hoc 签名。
 
 三个测试子进程分别播放低音量的 431、733、1171 Hz 纯音。探针只选取自己启动的前两个进程，分别调用应用使用的 CaptureKit 创建 tap。它逐轨检查自己的频率有正信号、另两个频率的幅度低于本轨的 3%，并检查停掉第二轨后第一轨的样本时序连续。仅输出采样率、帧数、缺口与三个标记的幅度。播放器在探针结束后退出。
 
