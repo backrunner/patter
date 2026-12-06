@@ -1,0 +1,41 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$PWD"
+
+paths=(
+    ".build"
+    ".xcode-build"
+    ".swiftpm"
+    "DerivedData"
+    "target"
+    "dist"
+    "packages/CaptureKit/.build"
+    "packages/CaptureKit/.swiftpm"
+    "packages/LanguageKit/.build"
+    "packages/LanguageKit/.swiftpm"
+    "packages/MLXRuntime/.build"
+    "packages/MLXRuntime/.xcode-build"
+    "packages/MLXRuntime/.swiftpm"
+    "packages/MLXRuntime/Research/.build"
+    "packages/MLXRuntime/Research/.xcode-build"
+    "packages/MLXRuntime/Research/.swiftpm"
+    "bench/audio/CaptureProbe/.build"
+    "bench/audio/CaptureProbe/.swiftpm"
+)
+
+removed=0
+for rel in "${paths[@]}"; do
+    if [[ -e "$root/$rel" ]]; then
+        rm -rf "$root/$rel"
+        echo "Removed $rel"
+        removed=$((removed + 1))
+    fi
+done
+
+while IFS= read -r -d '' cache; do
+    rm -rf "$cache"
+    removed=$((removed + 1))
+done < <(find "$root" -not -path "$root/.git/*" \( -name "__pycache__" -o -name ".DS_Store" -o -name "*.pyc" -o -name "*.profraw" \) -print0)
+
+echo "Clean complete ($removed build/cache entries removed)."

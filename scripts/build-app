@@ -2,14 +2,90 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
+
+mode="release"
+dev=0
+clean=0
+install_dir=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        debug|release)
+            mode="$1"
+            shift
+            ;;
+        --dev)
+            dev=1
+            shift
+            ;;
+        --clean)
+            clean=1
+            shift
+            ;;
+        --install)
+            if [[ $# -ge 2 && "$2" != --* && "$2" != debug && "$2" != release ]]; then
+                install_dir="$2"
+                shift 2
+            else
+                install_dir="/Applications"
+                shift
+            fi
+            ;;
+        -h|--help)
+            cat <<'USAGE'
+Usage: scripts/build-app [debug|release] [--dev] [--install [DIR]] [--clean]
+
+Options:
+  debug | release   Build configuration (default: release)
+  --dev             Package as "Patter (Dev).app" (bundle ID: app.patter.mac.dev)
+  --install [DIR]   Install bundle into DIR (default: /Applications) instead of dist/
+  --clean           Run scripts/clean before building
+USAGE
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            echo "Usage: scripts/build-app [debug|release] [--dev] [--install [DIR]] [--clean]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ "$clean" -eq 1 ]]; then
+    "$root/scripts/clean"
+fi
+
+if [[ "$dev" -eq 1 ]]; then
+    app_display_name="Patter (Dev)"
+    app_bundle_name="Patter (Dev).app"
+    bundle_id="app.patter.mac.dev"
+else
+    app_display_name="Patter"
+    app_bundle_name="Patter.app"
+    bundle_id="app.patter.mac"
+fi
+
 export CARGO_TARGET_DIR="$root/target" MACOSX_DEPLOYMENT_TARGET=14.2
-mode=${1:-release}
-case "$mode" in debug|release) ;; *) echo "Usage: scripts/build-app [debug|release]" >&2; exit 2;; esac
-mkdir -p "$root/dist"
-staging=$(mktemp -d "$root/dist/.stage-XXXXXX")
-trap 'rm -rf "$staging"' EXIT
-app="$staging/Patter.app"
+
+staging_parent="$root/dist"
+if [[ -n "$install_dir" ]]; then
+    mkdir -p "$install_dir"
+    staging_parent="$install_dir"
+else
+    mkdir -p "$root/dist"
+fi
+
+staging=$(mktemp -d "${TMPDIR:-/tmp}/patter-stage-XXXXXX")
+install_stage=""
+cleanup() {
+    rm -rf "$staging"
+    if [[ -n "$install_stage" ]]; then rm -rf "$install_stage"; fi
+}
+trap cleanup EXIT
+
+app="$staging/$app_bundle_name"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Helpers"
+
 args=(build -p patter-core -p patter-host --locked)
 if [[ "$mode" == release ]]; then args+=(--release); fi
 if command -v rustup >/dev/null 2>&1; then
@@ -19,6 +95,7 @@ if command -v rustup >/dev/null 2>&1; then
 else
     cargo "${args[@]}"
 fi
+
 # SwiftPM doesn't track changes to an external Cargo archive. Include its
 # content hash in the search path so a Rust-only change also relinks Patter.
 archive="$CARGO_TARGET_DIR/$mode/libpatter_core.a"
@@ -26,6 +103,7 @@ digest=$(shasum -a 256 "$archive" | cut -d' ' -f1)
 link_dir="$CARGO_TARGET_DIR/$mode/patter-swift/$digest"
 mkdir -p "$link_dir"
 ln -sf "$archive" "$link_dir/libpatter_core.a"
+
 # SwiftPM can stamp its minimum deployment version as the linked SDK, which
 # makes AppKit render current systems in backwards-compatibility mode.
 sdk_version=$(xcrun --sdk macosx --show-sdk-version)
@@ -33,28 +111,56 @@ swift build --product Patter -c "$mode" -Xlinker -L"$link_dir" \
     -Xlinker -platform_version -Xlinker macos -Xlinker "$MACOSX_DEPLOYMENT_TARGET" -Xlinker "$sdk_version"
 bin=$(swift build -c "$mode" --show-bin-path)
 cp "$bin/Patter" "$app/Contents/MacOS/"
+
 # SwiftPM records the deployment target as the linked SDK version. AppKit and
 # SwiftUI read that value to choose their design, so without the real SDK
 # version the app keeps the pre-macOS 26 look instead of Liquid Glass.
-vtool -set-build-version macos "$MACOSX_DEPLOYMENT_TARGET" "$(xcrun --show-sdk-version)" -replace \
+vtool -set-build-version macos "$MACOSX_DEPLOYMENT_TARGET" "$sdk_version" -replace \
     -output "$app/Contents/MacOS/Patter" "$app/Contents/MacOS/Patter"
+
 cp "$CARGO_TARGET_DIR/$mode/patter-host" "$app/Contents/Helpers/"
 cp apps/macos/Resources/Info.plist "$app/Contents/"
-cp apps/macos/Resources/Coast.jpg "$app/Contents/Resources/"
+cp apps/macos/Resources/Assets/Coast.jpg "$app/Contents/Resources/"
 cp -R apps/macos/Resources/*.lproj "$app/Contents/Resources/"
+
+if [[ "$dev" -eq 1 ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName $app_display_name" "$app/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Delete :CFBundleDisplayName" "$app/Contents/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $app_display_name" "$app/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $bundle_id" "$app/Contents/Info.plist"
+fi
+
 # Regenerate every size directly from the same vectors used by the menu bar.
 # This also refreshes the Chrome assets before they are copied into the bundle.
 iconset="$staging/Patter.iconset"
 scripts/render-icon --iconset "$iconset"
 ditto extensions/chrome "$app/Contents/Resources/ChromeExtension"
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/Patter.icns"
+
 cp packages/MLXRuntime/models.json "$app/Contents/Resources/"
-packages/MLXRuntime/build-worker.sh "$app/Contents/Helpers"
-codesign --force --deep --sign "${PATTER_SIGN_ID:--}" --identifier app.patter.mac "$app"
+packages/MLXRuntime/scripts/build-worker.sh "$app/Contents/Helpers"
+
+codesign --force --deep --sign "${PATTER_SIGN_ID:--}" --identifier "$bundle_id" "$app"
 codesign --verify --deep --strict "$app"
-if [[ -d "$root/dist/Patter.app" ]]; then mv "$root/dist/Patter.app" "$staging/previous.app"; fi
-if ! mv "$app" "$root/dist/Patter.app"; then
-    if [[ -d "$staging/previous.app" ]]; then mv "$staging/previous.app" "$root/dist/Patter.app"; fi
+
+destination="$staging_parent/$app_bundle_name"
+install_stage=$(mktemp -d "$staging_parent/.patter-install-XXXXXX")
+ditto "$app" "$install_stage/$app_bundle_name"
+
+if [[ -d "$destination" ]]; then
+    mv "$destination" "$install_stage/previous.app"
+fi
+if ! mv "$install_stage/$app_bundle_name" "$destination"; then
+    if [[ -d "$install_stage/previous.app" ]]; then
+        mv "$install_stage/previous.app" "$destination"
+    fi
     exit 1
 fi
-echo "$root/dist/Patter.app"
+
+touch "$destination"
+lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$lsregister" ]]; then
+    "$lsregister" -f "$destination" >/dev/null 2>&1 || true
+fi
+
+echo "$destination"

@@ -162,7 +162,8 @@ private final class LocalSourceLease: @unchecked Sendable {
 final class SharedInferenceClient: @unchecked Sendable {
     static let worker = Bundle.main.bundleURL.appending(path: "Contents/Helpers/patter-mlx-worker")
     static var isPackagedClient: Bool {
-        Bundle.main.bundleIdentifier == "app.patter.mac" && !["--benchmark-files","--replay","--local-inference-service"].contains(CommandLine.arguments.dropFirst().first ?? "")
+        ["app.patter.mac", "app.patter.mac.dev"].contains(Bundle.main.bundleIdentifier ?? "")
+            && !["--benchmark-files","--replay","--local-inference-service"].contains(CommandLine.arguments.dropFirst().first ?? "")
     }
     private let lock = NSLock()
     private var calls: [UUID: LocalServiceCall] = [:]

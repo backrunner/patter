@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+# Build "Patter (Dev).app" and install it into /Applications.
+# Usage: scripts/build-dev [debug|release] [--clean]
+exec "$(dirname "$0")/build-app" --dev --install /Applications "$@"

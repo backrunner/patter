@@ -4,7 +4,9 @@
 .xcode-build/
 target/
 dist/
-.DS_Store
 DerivedData/
+.DS_Store
+**/.DS_Store
 __pycache__/
 *.pyc
+*.profraw
