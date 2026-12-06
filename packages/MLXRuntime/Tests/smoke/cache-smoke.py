@@ -13,6 +13,22 @@ parser.add_argument("worker", type=Path)
 parser.add_argument("--models", type=Path, default=Path.home() / "Library/Application Support/Patter/Models")
 args = parser.parse_args()
 
+
+def resolve_model(root: Path, kind: str, candidates: list[str]) -> Path:
+    sel_file = root / "selection.json"
+    if sel_file.is_file():
+        chosen = json.loads(sel_file.read_text()).get(kind)
+        if chosen and (root / chosen).is_dir():
+            return root / chosen
+    for name in candidates:
+        if (root / name).is_dir():
+            return root / name
+    return root / candidates[0]
+
+
+asr_dir = resolve_model(args.models, "asr", ["qwen3-asr-17b", "qwen3-asr-17b-8bit", "asr", "qwen3-asr-06b-8bit"])
+mt_dir = resolve_model(args.models, "mt", ["hy-mt3-18b-4bit", "hy-mt3-18b-8bit", "hy-mt3-7b-4bit", "hy-mt3-7b-8bit"])
+
 with tempfile.TemporaryDirectory(prefix="patter-cache-") as name:
     def audio(voice, sentence):
         path = Path(name) / (voice + ".wav")
@@ -36,9 +52,9 @@ with tempfile.TemporaryDirectory(prefix="patter-cache-") as name:
                 row("other-source", final, "B:1:5", False),
                 row("final", final, "A:1:5", False, "Chinese"),
                 row("after-final", final, "A:1:5", False, "Chinese")]
-    process = subprocess.run([str(args.worker.resolve()), "--asr", str(args.models/"asr"), "--mt", str(args.models/"mt")],
+    process = subprocess.run([str(args.worker.resolve()), "--asr", str(asr_dir), "--mt", str(mt_dir)],
                              input="".join(json.dumps(r)+"\n" for r in requests), capture_output=True,
-                             check=True, text=True, timeout=120)
+                             check=True, text=True, timeout=180)
     replies = [json.loads(line) for line in process.stdout.splitlines()]
     assert [r["id"] for r in replies] == [r["id"] for r in requests]
     for reply in replies:

@@ -12,6 +12,22 @@ parser.add_argument("worker", type=Path)
 parser.add_argument("--models", type=Path, default=Path.home() / "Library/Application Support/Patter/Models")
 args = parser.parse_args()
 
+
+def resolve_model(root: Path, kind: str, candidates: list[str]) -> Path:
+    sel_file = root / "selection.json"
+    if sel_file.is_file():
+        chosen = json.loads(sel_file.read_text()).get(kind)
+        if chosen and (root / chosen).is_dir():
+            return root / chosen
+    for name in candidates:
+        if (root / name).is_dir():
+            return root / name
+    return root / candidates[0]
+
+
+asr_dir = resolve_model(args.models, "asr", ["qwen3-asr-17b", "qwen3-asr-17b-8bit", "asr", "qwen3-asr-06b-8bit"])
+mt_dir = resolve_model(args.models, "mt", ["hy-mt3-18b-4bit", "hy-mt3-18b-8bit", "hy-mt3-7b-4bit", "hy-mt3-7b-8bit"])
+
 # Each expression represents one fact, allowing more than one Chinese rendering.
 cases = [
     ("library", "Samantha", "The library opens on Friday. We will meet in the library.",
@@ -41,11 +57,11 @@ with tempfile.TemporaryDirectory(prefix="patter-translation-") as folder:
         requests.append(dict(id=source, audioPath=str(audio), targetLanguage="Chinese"))
     requests.append({**requests[0], "id": "same-language", "targetLanguage": "English", "emitOriginal": True})
     result = subprocess.run(
-        [str(args.worker.resolve()), "--asr", str(args.models / "asr"), "--mt", str(args.models / "mt")],
+        [str(args.worker.resolve()), "--asr", str(asr_dir), "--mt", str(mt_dir)],
         input="".join(json.dumps(request) + "\n" for request in requests),
-        text=True, stdout=subprocess.PIPE, check=True, timeout=120,
+        text=True, stdout=subprocess.PIPE, check=True, timeout=180,
     )
-    replies = [json.loads(line) for line in result.stdout.splitlines()]
+    replies = [row for row in (json.loads(line) for line in result.stdout.splitlines()) if row.get("stage") != "asr_partial"]
 
 if [row["id"] for row in replies] != [row["id"] for row in requests]:
     raise SystemExit("Unexpected response IDs or duplicate replies")

@@ -8,7 +8,7 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("worker", type=Path)
-parser.add_argument("--mt", type=Path, default=Path.home() / "Library/Application Support/Patter/Models/mt")
+parser.add_argument("--mt", type=Path, default=Path.home() / "Library/Application Support/Patter/Models/hy-mt3-18b-4bit")
 args = parser.parse_args()
 text = "Everyone agreed to put a small table by the window. Nous nous sommes retrouvés devant le restaurant."
 requests = [

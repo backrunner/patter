@@ -12,10 +12,23 @@ import tempfile
 import time
 import wave
 
+def default_asr() -> Path:
+    root = Path.home() / "Library/Application Support/Patter/Models"
+    sel = root / "selection.json"
+    if sel.is_file():
+        chosen = json.loads(sel.read_text()).get("asr")
+        if chosen and (root / chosen).is_dir():
+            return root / chosen
+    for name in ("qwen3-asr-17b", "qwen3-asr-17b-8bit", "asr", "qwen3-asr-06b-8bit"):
+        if (root / name).is_dir():
+            return root / name
+    return root / "asr"
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("worker", type=Path)
 parser.add_argument("--vad", required=True, type=Path)
-parser.add_argument("--asr", type=Path, default=Path.home()/"Library/Application Support/Patter/Models/asr")
+parser.add_argument("--asr", type=Path, default=default_asr())
 args = parser.parse_args()
 rate = 16_000
 randomizer = random.Random(1212)

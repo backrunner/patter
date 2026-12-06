@@ -14,6 +14,22 @@ parser.add_argument("--models", type=Path, default=Path.home() / "Library/Applic
 args = parser.parse_args()
 
 
+def resolve_model(root: Path, kind: str, candidates: list[str]) -> Path:
+    sel_file = root / "selection.json"
+    if sel_file.is_file():
+        chosen = json.loads(sel_file.read_text()).get(kind)
+        if chosen and (root / chosen).is_dir():
+            return root / chosen
+    for name in candidates:
+        if (root / name).is_dir():
+            return root / name
+    return root / candidates[0]
+
+
+asr_dir = resolve_model(args.models, "asr", ["qwen3-asr-17b", "qwen3-asr-17b-8bit", "asr", "qwen3-asr-06b-8bit"])
+mt_dir = resolve_model(args.models, "mt", ["hy-mt3-18b-4bit", "hy-mt3-18b-8bit", "hy-mt3-7b-4bit", "hy-mt3-7b-8bit"])
+
+
 def generate(folder, voice, text):
     audio = folder / (voice + ".wav")
     subprocess.run(["say", "-v", voice, "-o", str(audio), "--file-format=WAVE", "--data-format=LEI16@16000", text], check=True)
@@ -54,7 +70,7 @@ with tempfile.TemporaryDirectory(prefix="patter-speakers-") as location:
         dict(id="partial", audioPath=str(mixed), targetLanguage="French", skipLanguages=["English"]),
     ]
     turns, independent, mixed_reply, understood, partial = run(
-        ["--asr", args.models / "asr", "--mt", args.models / "mt", "--diarization", args.diarization], clips)
+        ["--asr", asr_dir, "--mt", mt_dir, "--diarization", args.diarization], clips)
     a, b = turns["speakerTurns"]
     assert a["speakers"] == [1] and b["speakers"] == [2] and b["start"] >= a["end"], turns
     assert "library" in a["text"].lower() and "图书馆" in a["translation"], a
@@ -63,7 +79,7 @@ with tempfile.TemporaryDirectory(prefix="patter-speakers-") as location:
     assert set(mixed_reply["languages"]) == {"English", "Chinese"} and "translation" in mixed_reply, mixed_reply
     assert "火车站" in mixed_reply["text"] and "library" in mixed_reply["text"], mixed_reply
     assert "translation" not in understood and "translation" in partial, (understood, partial)
-    text, same = run(["--mt", args.models / "mt"], [
+    text, same = run(["--mt", args.models / "hy-mt3-18b-4bit"], [
         dict(id="text", text="The next train leaves at eight.", targetLanguage="Chinese"),
         dict(id="same", text="The next train leaves at eight.", targetLanguage="en"),
     ])

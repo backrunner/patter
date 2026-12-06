@@ -25,14 +25,14 @@ private final class RangedModelResponse: URLProtocol {
 final class ModelTransferTests: XCTestCase {
     @MainActor func testPublicHubDownloadResumesAcrossLibraryRelaunch() async throws {
         guard let worker = ProcessInfo.processInfo.environment["PATTER_TEST_HUB_WORKER"] else {
-            throw XCTSkip("Set PATTER_TEST_HUB_WORKER for the 290 MB public Hub transfer")
+            throw XCTSkip("Set PATTER_TEST_HUB_WORKER for the public Hub transfer")
         }
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? fm.removeItem(at: root) }
         let engine = URL(fileURLWithPath: worker)
         let library = ModelLibrary(directory: root, catalog: [], validationWorker: engine)
-        let model = try await library.addRepository("mlx-community/Qwen2.5-0.5B-Instruct-4bit@a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3")
+        let model = try await library.addRepository("mlx-community/Qwen3-1.7B-4bit@3b1b1768f8f8cf8351c712464f906e86c2b8269e")
         let transfer = library.download(model)
         var pausedBytes = 0
         let deadline = ContinuousClock.now + .seconds(120)

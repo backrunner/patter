@@ -26,10 +26,41 @@ struct ModelPreset: Codable, Identifiable {
     let revision: String
     let files: [Asset]
     var storage: String? = nil
+    var family: String? = nil
+    var familyName: String? = nil
+    var quantization: String? = nil
     var repository: String? = nil
     var license: String? = nil
     var adapter: String? = nil
     var id: String { storage ?? kind }
+    var familyKey: String { family ?? id }
+    var displayTitle: String { familyName ?? name }
+    var quantizationLabel: String? {
+        if let quantization, !quantization.isEmpty { return quantization }
+        let lower = name.lowercased()
+        if lower.contains("4bit") || lower.contains("4-bit") { return "4-bit" }
+        if lower.contains("5bit") || lower.contains("5-bit") { return "5-bit" }
+        if lower.contains("6bit") || lower.contains("6-bit") { return "6-bit" }
+        if lower.contains("8bit") || lower.contains("8-bit") { return "8-bit" }
+        if lower.contains("bf16") { return "BF16" }
+        if lower.contains("fp16") { return "FP16" }
+        if lower.contains("fp32") { return "FP32" }
+        return nil
+    }
+    var quantizationBits: Int? {
+        guard let label = quantizationLabel?.lowercased() else { return nil }
+        if label.hasPrefix("4") { return 4 }
+        if label.hasPrefix("5") { return 5 }
+        if label.hasPrefix("6") { return 6 }
+        if label.hasPrefix("8") { return 8 }
+        if label.contains("16") { return 16 }
+        if label.contains("32") { return 32 }
+        return nil
+    }
+    /// Rough steady-state unified memory footprint (weights + KV cache / runtime overhead).
+    var estimatedMemoryBytes: Int64 {
+        Int64(Double(size) * 1.25) + 300_000_000
+    }
     var size: Int64 { files.reduce(0) { $0 + $1.size } }
     var hubRepository: String? {
         if let repository { return repository }
@@ -38,6 +69,26 @@ struct ModelPreset: Codable, Identifiable {
         guard path.count >= 5, path[3] == "resolve" else { return nil }
         return path[1] + "/" + path[2]
     }
+}
+
+struct ModelGroup: Identifiable {
+    let id: String
+    let kind: String
+    let title: String
+    let variants: [ModelPreset]
+    var hasMultipleQuantizations: Bool { variants.count > 1 }
+}
+
+struct ReclaimableModel: Identifiable, Equatable {
+    enum Kind: Equatable {
+        case unusedInstalled(presetID: String, modelKind: String)
+        case obsoleteFolder
+        case stalePartial
+    }
+    let id: String
+    let displayName: String
+    let size: Int64
+    let kind: Kind
 }
 
 @MainActor
@@ -54,10 +105,14 @@ final class ModelLibrary: ObservableObject {
     @Published private(set) var downloads: [String: String] = [:]
     @Published private(set) var paused = Set<String>()
     @Published private(set) var freeSpace: Int64?
+    @Published private(set) var totalDiskUsage: Int64 = 0
+    @Published private(set) var reclaimable: [ReclaimableModel] = []
     @Published var error: String?
     private var tasks: [String: Task<Void, Never>] = [:]
     private var discard = Set<String>()
     private var transferring = Set<String>()
+
+    var reclaimableBytes: Int64 { reclaimable.reduce(0) { $0 + $1.size } }
 
     init(directory: URL = ModelLibrary.root, catalog: [ModelPreset]? = nil,
          validationWorker: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/patter-mlx-worker"),
@@ -89,37 +144,84 @@ final class ModelLibrary: ObservableObject {
             $0.value.range(of: "^[A-Za-z0-9_-]{1,100}$", options: .regularExpression) != nil }
     }
 
+    nonisolated static let preferredASRStorage = [
+        "qwen3-asr-17b",
+        "qwen3-asr-17b-8bit",
+        "asr",
+        "qwen3-asr-06b-8bit",
+    ]
+
+    nonisolated static let preferredMTStorage = [
+        "hy-mt3-18b-4bit",
+        "hy-mt3-18b-8bit",
+        "hy-mt3-7b-4bit",
+        "hy-mt3-7b-8bit",
+        "qwen3-17b-4bit",
+        "qwen3-17b-8bit",
+        "qwen3-4b-instruct-2507-4bit",
+        "qwen3-4b-instruct-2507-8bit",
+    ]
+
+    /// Returns true if `directory` contains single-file or sharded MLX safetensors weights.
+    nonisolated static func hasWeights(in directory: URL) -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: directory.appending(path: "model.safetensors").path)
+            || fm.fileExists(atPath: directory.appending(path: "model.safetensors.index.json").path)
+        {
+            return true
+        }
+        guard let names = try? fm.contentsOfDirectory(atPath: directory.path) else { return false }
+        return names.contains { $0.hasSuffix(".safetensors") }
+    }
+
     nonisolated static func selectedURL(for kind: String, in root: URL = ModelLibrary.root) -> URL {
         if let saved = savedSelection(in: root)[kind] {
-            return root.appending(path: saved, directoryHint: .isDirectory)
+            let url = root.appending(path: saved, directoryHint: .isDirectory)
+            if FileManager.default.fileExists(atPath: url.path) {
+                return url
+            }
         }
         if kind == "mt" {
-            let preferred = root.appending(path: "hy-mt3-18b-4bit", directoryHint: .isDirectory)
-            if FileManager.default.fileExists(atPath: preferred.appending(path: "model.safetensors").path) {
-                return preferred
+            for candidate in preferredMTStorage {
+                let url = root.appending(path: candidate, directoryHint: .isDirectory)
+                if hasWeights(in: url) { return url }
+            }
+        }
+        if kind == "asr" {
+            let defaultASR = root.appending(path: "asr", directoryHint: .isDirectory)
+            if FileManager.default.fileExists(atPath: defaultASR.path) { return defaultASR }
+            for candidate in preferredASRStorage {
+                let url = root.appending(path: candidate, directoryHint: .isDirectory)
+                if hasWeights(in: url) { return url }
             }
         }
         return root.appending(path: kind, directoryHint: .isDirectory)
     }
 
+    private nonisolated static func selectedOptional(_ kind: String, in root: URL) -> URL? {
+        guard let saved = savedSelection(in: root)[kind] else { return nil }
+        let url = root.appending(path: saved, directoryHint: .isDirectory)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
     nonisolated static func selectedDiarizer(in root: URL = ModelLibrary.root) -> URL? {
-        savedSelection(in: root)["diarization"].map { root.appending(path: $0, directoryHint: .isDirectory) }
+        selectedOptional("diarization", in: root)
     }
 
     nonisolated static func selectedVAD(in root: URL = ModelLibrary.root) -> URL? {
-        savedSelection(in: root)["vad"].map { root.appending(path: $0, directoryHint: .isDirectory) }
+        selectedOptional("vad", in: root)
     }
 
     nonisolated static func selectedSeparator(in root: URL = ModelLibrary.root) -> URL? {
-        savedSelection(in: root)["separation"].map { root.appending(path: $0, directoryHint: .isDirectory) }
+        selectedOptional("separation", in: root)
     }
 
     nonisolated static func selectedSeparator3(in root: URL = ModelLibrary.root) -> URL? {
-        savedSelection(in: root)["separation3"].map { root.appending(path: $0, directoryHint: .isDirectory) }
+        selectedOptional("separation3", in: root)
     }
 
     nonisolated static func selectedVoiceprint(in root: URL = ModelLibrary.root) -> URL? {
-        savedSelection(in: root)["voiceprint"].map { root.appending(path: $0, directoryHint: .isDirectory) }
+        selectedOptional("voiceprint", in: root)
     }
 
     /// Selects a lightweight draft translator (`hy-mt3-18b-4bit`) alongside a heavy flagship MT
@@ -129,11 +231,43 @@ final class ModelLibrary: ObservableObject {
         guard ProcessInfo.processInfo.physicalMemory >= 24 * 1024 * 1024 * 1024 else { return nil }
         let primary = (primaryMT ?? selectedURL(for: "mt", in: root)).standardizedFileURL
         let candidate = root.appending(path: "hy-mt3-18b-4bit", directoryHint: .isDirectory).standardizedFileURL
-        guard candidate != primary,
-              FileManager.default.fileExists(atPath: candidate.appending(path: "model.safetensors").path) else {
+        guard candidate != primary, hasWeights(in: candidate) else {
             return nil
         }
         return candidate
+    }
+
+    func groups(for kind: String) -> [ModelGroup] {
+        var order: [String] = []
+        var grouped: [String: [ModelPreset]] = [:]
+        for preset in presets where preset.kind == kind {
+            let key = preset.familyKey
+            if grouped[key] == nil { order.append(key) }
+            grouped[key, default: []].append(preset)
+        }
+        return order.compactMap { key in
+            guard let items = grouped[key], let first = items.first else { return nil }
+            let sorted = items.sorted { lhs, rhs in
+                let lb = lhs.quantizationBits ?? Int.max
+                let rb = rhs.quantizationBits ?? Int.max
+                if lb != rb { return lb < rb }
+                return lhs.size < rhs.size
+            }
+            return ModelGroup(id: key, kind: kind, title: first.displayTitle, variants: sorted)
+        }
+    }
+
+    /// True when `model` (`hy-mt3-18b-4bit`) is actively paired as the fast live draft translator
+    /// alongside a heavier primary translation model on Macs with >= 24 GB unified memory.
+    func isActiveDraftMT(_ model: ModelPreset) -> Bool {
+        guard model.id == "hy-mt3-18b-4bit",
+              installed.contains(model.id),
+              !isSelected(model) else { return false }
+        guard let activePrimary = presets.first(where: { $0.kind == "mt" && installed.contains($0.id) && isSelected($0) }) else {
+            return false
+        }
+        let primaryURL = directory.appending(path: activePrimary.id, directoryHint: .isDirectory)
+        return Self.selectedDraftMT(in: directory, primaryMT: primaryURL)?.lastPathComponent == model.id
     }
 
     func refresh() {
@@ -148,11 +282,120 @@ final class ModelLibrary: ObservableObject {
             }
         }.map(\.id))
         ready = Set(presets.filter { installed.contains($0.id) && isSelected($0) }.map(\.kind))
+        refreshStorageMetrics()
+    }
+
+    private func refreshStorageMetrics() {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey, .totalFileAllocatedSizeKey],
+            options: []
+        ) else {
+            totalDiskUsage = 0
+            reclaimable = []
+            return
+        }
+        let knownIDs = Set(presets.map(\.id))
+        let validPartials = Set(presets.map { partialFolder($0).lastPathComponent })
+        let metadataFiles: Set<String> = ["selection.json", "imports.json", ".DS_Store"]
+
+        var totalBytes: Int64 = 0
+        var sizeByFolder: [String: Int64] = [:]
+        var items: [ReclaimableModel] = []
+
+        for entry in entries {
+            let name = entry.lastPathComponent
+            if metadataFiles.contains(name) { continue }
+            let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let bytes = isDir ? Self.directorySize(entry) : Self.fileSize(entry)
+            totalBytes += bytes
+            if isDir { sizeByFolder[name] = bytes }
+
+            if name.hasPrefix(".download-") || name.hasPrefix(".staging-") {
+                if !validPartials.contains(name) {
+                    items.append(ReclaimableModel(
+                        id: name,
+                        displayName: name,
+                        size: bytes,
+                        kind: .stalePartial
+                    ))
+                }
+            } else if isDir && !name.hasPrefix(".") && !knownIDs.contains(name) {
+                items.append(ReclaimableModel(
+                    id: name,
+                    displayName: name,
+                    size: bytes,
+                    kind: .obsoleteFolder
+                ))
+            }
+        }
+
+        for preset in presets where installed.contains(preset.id) && tasks[preset.id] == nil {
+            if !isSelected(preset) && !isActiveDraftMT(preset) {
+                let bytes = sizeByFolder[preset.id] ?? preset.size
+                items.append(ReclaimableModel(
+                    id: preset.id,
+                    displayName: preset.name,
+                    size: bytes,
+                    kind: .unusedInstalled(presetID: preset.id, modelKind: preset.kind)
+                ))
+            }
+        }
+
+        totalDiskUsage = totalBytes
+        reclaimable = items.sorted { lhs, rhs in
+            let lPriority = lhs.kind == .obsoleteFolder || lhs.kind == .stalePartial ? 0 : 1
+            let rPriority = rhs.kind == .obsoleteFolder || rhs.kind == .stalePartial ? 0 : 1
+            if lPriority != rPriority { return lPriority < rPriority }
+            return lhs.size > rhs.size
+        }
+    }
+
+    private nonisolated static func fileSize(_ url: URL) -> Int64 {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+        return Int64(values?.fileSize ?? 0)
+    }
+
+    private nonisolated static func directorySize(_ url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: []
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true else { continue }
+            total += Int64(values.fileSize ?? 0)
+        }
+        return total
     }
 
     func isSelected(_ model: ModelPreset) -> Bool {
-        if let chosen = selection[model.kind] { return chosen == model.id }
-        if model.kind == "mt", installed.contains("hy-mt3-18b-4bit") { return model.id == "hy-mt3-18b-4bit" }
+        if let chosen = selection[model.kind],
+           installed.contains(chosen),
+           presets.contains(where: { $0.id == chosen }) {
+            return chosen == model.id
+        }
+        if model.kind == "mt" {
+            for candidate in Self.preferredMTStorage where installed.contains(candidate) {
+                return model.id == candidate
+            }
+            if installed.contains("mt") { return model.id == "mt" }
+            if let firstInstalled = presets.first(where: { $0.kind == "mt" && installed.contains($0.id) }) {
+                return model.id == firstInstalled.id
+            }
+        }
+        if model.kind == "asr", !installed.contains("asr") {
+            for candidate in Self.preferredASRStorage where installed.contains(candidate) {
+                return model.id == candidate
+            }
+            if let firstInstalled = presets.first(where: { $0.kind == "asr" && installed.contains($0.id) }) {
+                return model.id == firstInstalled.id
+            }
+        }
         return model.kind == model.id && ["asr", "mt"].contains(model.kind)
     }
 
@@ -398,5 +641,45 @@ final class ModelLibrary: ObservableObject {
             }
             refresh()
         } catch { self.error = error.localizedDescription }
+    }
+
+    /// Removes a list of unused installed models, obsolete folders, or stale download staging folders.
+    /// Uses the same per-folder exclusive lock as `remove(_:)` so actively loaded weights are never deleted.
+    func removeReclaimable(_ items: [ReclaimableModel]) {
+        guard !items.isEmpty else { return }
+        error = nil
+        var choices = selection
+        var selectionChanged = false
+        var firstError: String?
+        let fm = FileManager.default
+
+        for item in items {
+            let folder = directory.appending(path: item.id)
+            guard fm.fileExists(atPath: folder.path) else { continue }
+            if case .unusedInstalled(let presetID, _) = item.kind, tasks[presetID] != nil {
+                continue
+            }
+            do {
+                let lock = try Self.lockDirectory(folder)
+                defer { close(lock) }
+                try fm.removeItem(at: folder)
+                for (kind, savedID) in choices where savedID == item.id {
+                    choices.removeValue(forKey: kind)
+                    selectionChanged = true
+                }
+            } catch {
+                if firstError == nil { firstError = error.localizedDescription }
+            }
+        }
+        if selectionChanged {
+            saveSelection(choices)
+        } else {
+            refresh()
+        }
+        if let firstError { self.error = firstError }
+    }
+
+    func removeUnusedModels() {
+        removeReclaimable(reclaimable)
     }
 }

@@ -52,13 +52,15 @@ def install(model, root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    catalog = json.loads(Path(__file__).with_name("models.json").read_text())
+    catalog = json.loads((Path(__file__).resolve().parents[1] / "models.json").read_text())
     parser.add_argument("kind", choices=["both"] + [m.get("storage", m["kind"]) for m in catalog])
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     args = parser.parse_args()
     args.root.mkdir(parents=True, exist_ok=True)
+    defaults = {"asr", "hy-mt3-18b-4bit"}
     for model in catalog:
-        if args.kind == model.get("storage", model["kind"]) or (args.kind == "both" and "storage" not in model):
+        storage = model.get("storage", model["kind"])
+        if args.kind == storage or (args.kind == "both" and storage in defaults):
             install(model, args.root)
 
 

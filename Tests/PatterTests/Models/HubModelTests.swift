@@ -18,7 +18,7 @@ final class HubModelTests: XCTestCase {
             return try HubModels.manifest(repo: repo, metadata: .init(sha: String(repeating: "a", count: 40), siblings: files),
                                           config: JSONSerialization.data(withJSONObject: ["model_type": architecture]), base: base)
         }
-        let model = try inspect("qwen2", required + ["modeling_custom.py", "other/pytorch_model.bin"])
+        let model = try inspect("qwen3", required + ["modeling_custom.py", "other/pytorch_model.bin"])
         XCTAssertEqual(model.kind, "mt")
         XCTAssertEqual(model.repository, repo)
         XCTAssertEqual(Set(model.files.map(\.path)), Set(required))
