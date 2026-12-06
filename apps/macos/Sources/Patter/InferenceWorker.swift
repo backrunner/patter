@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import NaturalLanguage
 
@@ -24,8 +25,11 @@ struct InferenceResult: Codable {
 }
 
 struct LocalInferenceInput: Codable {
+    var control: String?
     var pcm16Base64: String?
     var targetLanguage: String?
+    var nativeLanguage: String?
+    var allowNativeCaptions: Bool?
     var sourceID: String?
     var cacheScope: String?
     var isDraft: Bool?
@@ -40,6 +44,26 @@ struct LocalInferenceInput: Codable {
 /// Both the bundled worker and standard WAV endpoints consume this exact encoding.
 enum InferencePCM {
     static func encode(_ samples: [Float]) -> Data {
+        let count = samples.count
+        guard count > 0 else { return Data() }
+        // Fast vectorized vDSP path when all samples are finite (a single NaN/Inf poisons vDSP_sve).
+        var sum: Float = 0
+        samples.withUnsafeBufferPointer { ptr in
+            vDSP_sve(ptr.baseAddress!, 1, &sum, vDSP_Length(count))
+        }
+        if sum.isFinite {
+            var scaled = [Float](repeating: 0, count: count)
+            var scale: Float = 32768.0
+            var low: Float = -32768.0
+            var high: Float = 32767.0
+            var pcm = [Int16](repeating: 0, count: count)
+            samples.withUnsafeBufferPointer { src in
+                vDSP_vsmul(src.baseAddress!, 1, &scale, &scaled, 1, vDSP_Length(count))
+                vDSP_vclip(scaled, 1, &low, &high, &scaled, 1, vDSP_Length(count))
+                vDSP_vfixr16(scaled, 1, &pcm, 1, vDSP_Length(count))
+            }
+            return pcm.withUnsafeBytes { Data($0) }
+        }
         let pcm = samples.map { value -> Int16 in
             guard value.isFinite else { return 0 }
             let bounded = max(-1, min(1, value))
@@ -58,7 +82,9 @@ final class InferenceWorker {
     private let io = DispatchQueue(label: "app.patter.inference.pipe")
     private var buffer = Data()
 
-    init(asr: URL, mt: URL?, diarizer: URL? = nil, vad: URL? = nil, executable: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/patter-mlx-worker")) throws {
+    init(asr: URL, mt: URL?, draftMT: URL? = nil, diarizer: URL? = nil, vad: URL? = nil, separator: URL? = nil,
+         separator3: URL? = nil, voiceprint: URL? = nil,
+         executable: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/patter-mlx-worker")) throws {
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
             throw PatterError(l("The local inference worker is missing.", "应用内缺少本地推理组件。"))
         }
@@ -66,8 +92,12 @@ final class InferenceWorker {
         process.executableURL = executable
         var arguments = ["--asr", asr.path]
         if let mt { arguments += ["--mt", mt.path] }
+        if let draftMT { arguments += ["--draft-mt", draftMT.path] }
         if let diarizer { arguments += ["--diarization", diarizer.path] }
         if let vad { arguments += ["--vad", vad.path] }
+        if let separator { arguments += ["--separator", separator.path] }
+        if let separator3 { arguments += ["--separator-3spk", separator3.path] }
+        if let voiceprint { arguments += ["--voiceprint", voiceprint.path] }
         process.arguments = arguments
         let incoming = Pipe(), outgoing = Pipe()
         process.standardInput = incoming
@@ -79,12 +109,18 @@ final class InferenceWorker {
         catch { throw PatterError("MLX worker · " + error.localizedDescription) }
     }
 
-    func run(samples: [Float], target: String?, sourceID: String? = nil, cacheScope:String? = nil, isDraft:Bool = false,
+    func run(samples: [Float], target: String?, nativeLanguage: String? = nil, allowNativeCaptions: Bool? = nil,
+             sourceID: String? = nil, cacheScope: String? = nil, isDraft: Bool = false,
              skipLanguages: [String] = [], original: ((InferenceResult) -> Void)? = nil,
              completion: @escaping (Result<InferenceResult, Error>) -> Void) {
-        let request = LocalInferenceInput(pcm16Base64: InferencePCM.encode(samples).base64EncodedString(), targetLanguage: target,
+        let request = LocalInferenceInput(pcm16Base64: InferencePCM.encode(samples).base64EncodedString(),
+            targetLanguage: target, nativeLanguage: nativeLanguage, allowNativeCaptions: allowNativeCaptions,
             sourceID: sourceID, cacheScope: cacheScope, isDraft: isDraft, skipLanguages: skipLanguages)
         submit(request, original: original, completion: completion)
+    }
+
+    func reclaim(completion: @escaping (Result<InferenceResult, Error>) -> Void = { _ in }) {
+        submit(LocalInferenceInput(control: "reclaim"), original: nil, completion: completion)
     }
 
     func translate(_ text: String, to target: String, language: String? = nil,
@@ -109,7 +145,7 @@ final class InferenceWorker {
                     let reply = try readReply()
                     guard reply.id == id else { throw PatterError(l("Unexpected inference reply.", "推理响应与当前片段不符。")) }
                     if let why = reply.error { throw PatterError(why) }
-                    if reply.stage == "original" { original?(reply); continue }
+                    if reply.stage == "asr_partial" || reply.stage == "original" || reply.stage == "partial" { original?(reply); continue }
                     completion(.success(reply))
                     break
                 }

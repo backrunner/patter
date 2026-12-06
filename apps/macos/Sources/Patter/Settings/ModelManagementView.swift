@@ -16,13 +16,18 @@ struct ModelManagementView: View {
             if running {
                 Section { RunningNotice(inset: false) }
             }
-            ForEach(["asr", "mt", "diarization", "vad"], id: \.self) { kind in
+            ForEach(["asr", "mt", "diarization", "separation", "separation3", "voiceprint", "vad"], id: \.self) { kind in
                 Section {
                     ForEach(library.presets.filter { $0.kind == kind }) { model in
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
                                     Text(model.name).lineLimit(2)
+                                    if model.id == "hy-mt3-18b-4bit" {
+                                        StatusBadge(text: l("Fast", "极速推荐"), tint: .blue)
+                                    } else if model.id == "qwen3-asr-17b" || model.id == "hy-mt3-7b-4bit" {
+                                        StatusBadge(text: l("High Accuracy", "高精度推荐"), tint: .indigo)
+                                    }
                                     if library.installed.contains(model.id) && library.isSelected(model) {
                                         StatusBadge(text: l("Selected", "已选用"))
                                     }
@@ -41,7 +46,7 @@ struct ModelManagementView: View {
                 } header: {
                     HStack(spacing: 6) {
                         Text(title(kind))
-                        if ["diarization", "vad"].contains(kind) { Text(l("Optional", "可选")).foregroundStyle(.tertiary) }
+                        if ["diarization", "separation", "separation3", "voiceprint", "vad"].contains(kind) { Text(l("Optional", "可选")).foregroundStyle(.tertiary) }
                     }
                 } footer: { SettingsFooter(purpose(kind)) }
             }
@@ -132,7 +137,7 @@ struct ModelManagementView: View {
             Button(l("Cancel", "取消")) { library.cancel(model.id) }
         } else if library.installed.contains(model.id) {
             if library.isSelected(model) {
-                if ["diarization", "vad"].contains(model.kind) {
+                if ["diarization", "separation", "separation3", "voiceprint", "vad"].contains(model.kind) {
                     Button(l("Turn Off", "停用")) { library.disableOptionalModel(model.kind) }.disabled(running)
                 }
             } else {
@@ -156,6 +161,9 @@ struct ModelManagementView: View {
         case "asr": return l("Transcription", "听写")
         case "mt": return l("Translation", "翻译")
         case "vad": return l("Speech detection", "语音检测")
+        case "separation": return l("Overlapping speech separation (2-speaker)", "重叠语音分离（双人 16 kHz）")
+        case "separation3": return l("Multi-speaker separation (3–4 speakers)", "多人同时叠声分离（3–4 人）")
+        case "voiceprint": return l("Speaker voiceprint refinement", "声纹说话人精分 (CAM++)")
         default: return l("Speaker identification", "说话人区分")
         }
     }
@@ -177,6 +185,9 @@ struct ModelManagementView: View {
         case "asr": return l("Turns speech into text. Required for captions.", "把语音转成文字，字幕必需。")
         case "mt": return l("Translates captions and screen text. Not needed for Original only.", "翻译字幕和屏幕文字。选择「仅原文」时无需下载。")
         case "vad": return l("Filters out music and noise so they aren't transcribed as speech.", "过滤音乐和噪声，避免被误写成字幕。")
+        case "separation": return l("Automatically separates simultaneous speakers at 16 kHz whenever Speaker identification detects overlap (zero cost on non-overlapping speech).", "配合「说话人区分」使用：检测到多人同时发言时自动启用 16 kHz 语音分离，单人轮流发言时零开销。")
+        case "separation3": return l("Lazily separates 3–4 simultaneous speakers when more than two people speak at the exact same instant (zero cost for 1–2 speakers).", "仅在检测到 3–4 人完全同时重叠发言时按需加载分离，1–2 人场景零开销。")
+        case "voiceprint": return l("14 MB Chinese/English voiceprint encoder that splits merged same-gender speakers and tracks unlimited speakers persistently across long sessions.", "仅 14 MB 的中英声纹模型：自动拆分被合并的同性说话人，突破 4 人上限并保持长会议说话人编号稳定。")
         default: return l("Tells up to four speakers apart and marks overlapping speech.", "区分最多四位说话人，并标记多人同时发言。")
         }
     }

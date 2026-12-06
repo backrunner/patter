@@ -18,6 +18,7 @@ struct CaptionStyle: DynamicProperty {
     @AppStorage("captionSize") var size = 20.0
     @AppStorage("captionOpacity") var opacity = 0.78
     @AppStorage("captionLines") var lines = 3
+    @AppStorage("captionMaxSources") var maxSources = 4
     @AppStorage("captionCentered") var centered = false
     @AppStorage("captionSourceLabels") var labels = true
     @AppStorage("captionPrevious") var showPrevious = true
@@ -27,7 +28,7 @@ struct CaptionStyle: DynamicProperty {
 
     /// Every stored appearance preference, including the floating window behavior,
     /// so "Restore Defaults" returns the captions to how Patter first shows them.
-    static let storageKeys = ["captionLayout", "captionSize", "captionOpacity", "captionLines", "captionCentered",
+    static let storageKeys = ["captionLayout", "captionSize", "captionOpacity", "captionLines", "captionMaxSources", "captionCentered",
                               "captionSourceLabels", "captionPrevious", "subtitleLight", "subtitleTypeface", "subtitleShadow",
                               "captionIdleSeconds", "captionPositionLocked", "captionClickThrough"]
 }
@@ -86,6 +87,31 @@ enum PatterLanguages {
         let code = language.languageCode?.identifier ?? "en"
         if code == "zh" { return language.script?.identifier == "Hant" ? "zh-Hant" : "zh-Hans" }
         return english.localizedString(forLanguageCode: code) ?? "English"
+    }
+    static func title(for key: String) -> String {
+        targets.first(where: { $0.key == key })?.title ?? key
+    }
+    static var effectiveNativeLanguage: String {
+        let stored = UserDefaults.standard.string(forKey: "nativeLanguage")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return stored.isEmpty ? localTarget : stored
+    }
+    static var allowNativeLanguageCaptions: Bool {
+        (UserDefaults.standard.object(forKey: "allowNativeLanguageCaptions") as? Bool) ?? true
+    }
+}
+
+struct NativeLanguagePicker: View {
+    @Binding var nativeLanguage: String
+    var body: some View {
+        let systemTitle = PatterLanguages.title(for: PatterLanguages.localTarget)
+        Picker(l("Native language", "母语"), selection: $nativeLanguage) {
+            Text(l("System language (\(systemTitle))", "跟随系统（\(systemTitle)）")).tag("")
+            Divider()
+            ForEach(PatterLanguages.targets, id: \.key) { choice in Text(choice.title).tag(choice.key) }
+            if !nativeLanguage.isEmpty && !PatterLanguages.targets.contains(where: { $0.key == nativeLanguage }) {
+                Text(nativeLanguage).tag(nativeLanguage)
+            }
+        }
     }
 }
 

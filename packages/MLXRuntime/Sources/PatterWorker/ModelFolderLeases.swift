@@ -18,5 +18,11 @@ final class ModelFolderLeases {
         descriptors[directory] = descriptor
     }
 
+    func release(_ directory: URL) {
+        if let descriptor = descriptors.removeValue(forKey: directory) {
+            close(descriptor)
+        }
+    }
+
     deinit { for descriptor in descriptors.values { close(descriptor) } }
 }

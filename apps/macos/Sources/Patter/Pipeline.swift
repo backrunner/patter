@@ -81,6 +81,27 @@ protocol ProcessAudioInput: AnyObject {
     func stop()
 }
 extension ProcessAudioCapture: ProcessAudioInput {}
+extension AudioInputDeviceCapture: ProcessAudioInput {}
+
+struct AudioInputLane {
+    // Keep hardware/virtual input IDs disjoint from process taps (<= UInt32.max, rightChannelBase = 1<<48)
+    // and file sequences, while remaining exactly representable in SQLite and JSON.
+    static let inputBase: UInt64 = 1 << 49
+    static let rightChannelBase: UInt64 = 1 << 50
+    let id: UInt64
+    let channel: Int?
+
+    static func lanes(for deviceID: UInt32, stereo: Bool) -> [Self] {
+        let base = inputBase | UInt64(deviceID)
+        if stereo { return [Self(id: base, channel: 0), Self(id: rightChannelBase | base, channel: 1)] }
+        return [Self(id: base, channel: nil)]
+    }
+
+    func name(_ source: String) -> String {
+        guard let channel else { return source }
+        return source + " · " + (channel == 0 ? l("Channel 1", "声道 1") : l("Channel 2", "声道 2"))
+    }
+}
 
 struct ProcessAudioLane {
     // Keep both channel identifiers exactly representable in SQLite and JSON.
@@ -109,6 +130,8 @@ private final class InputTrack {
     let speakerChannel: Int?
     var eof: Date?
     private var converter: AVAudioConverter?
+    private var resampleInput: AVAudioPCMBuffer?
+    private var resampleOutput: AVAudioPCMBuffer?
     private var outputStart: UInt64 = 0
     private var expectedInput: UInt64?
     var reportedLoss: UInt64 = 0
@@ -165,7 +188,7 @@ private final class InputTrack {
             outputStart += UInt64(chunk.samples.count)
             return (start, chunk.samples)
         }
-        if converter == nil {
+        if converter == nil || converter?.inputFormat.sampleRate != chunk.sampleRate {
             guard let input = AVAudioFormat(standardFormatWithSampleRate: chunk.sampleRate, channels: 1),
                   let output = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1),
                   let resampler = AVAudioConverter(from: input, to: output) else {
@@ -173,14 +196,23 @@ private final class InputTrack {
             }
             resampler.primeMethod = .none
             converter = resampler
+            resampleInput = nil
+            resampleOutput = nil
         }
         let resampler = converter!
+        let inputFrames = AVAudioFrameCount(chunk.samples.count)
         let capacity = AVAudioFrameCount(ceil(Double(chunk.samples.count) * 16000 / chunk.sampleRate)) + 128
-        guard let input = AVAudioPCMBuffer(pcmFormat: resampler.inputFormat, frameCapacity: AVAudioFrameCount(chunk.samples.count)),
-              let output = AVAudioPCMBuffer(pcmFormat: resampler.outputFormat, frameCapacity: capacity) else {
+        if resampleInput == nil || resampleInput!.frameCapacity < inputFrames {
+            resampleInput = AVAudioPCMBuffer(pcmFormat: resampler.inputFormat, frameCapacity: max(inputFrames, 4096))
+        }
+        if resampleOutput == nil || resampleOutput!.frameCapacity < capacity {
+            resampleOutput = AVAudioPCMBuffer(pcmFormat: resampler.outputFormat, frameCapacity: max(capacity, 2048))
+        }
+        guard let input = resampleInput, let output = resampleOutput else {
             throw PatterError(l("Audio buffer unavailable.", "音频缓冲不可用。"))
         }
-        input.frameLength = input.frameCapacity
+        input.frameLength = inputFrames
+        output.frameLength = 0
         chunk.samples.withUnsafeBufferPointer {
             input.floatChannelData![0].update(from: $0.baseAddress!, count: $0.count)
         }
@@ -208,6 +240,7 @@ final class LivePipeline {
     private var powerMode = CaptionPowerMode.normal
     private var nextPowerCheck: UInt64 = 0
     private let prepareCapture: (AudioProcessSource, CaptureCancellation, Bool) throws -> ProcessAudioInput
+    private let prepareInputCapture: (AudioInputDevice, CaptureCancellation, Bool) throws -> ProcessAudioInput
     private var tracks: [UInt64: InputTrack] = [:]
     private struct PendingSource {
         let token: UUID
@@ -234,12 +267,16 @@ final class LivePipeline {
     init(executable: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/patter-mlx-worker"),
          startupTimeout: TimeInterval = 20,
          readPowerMode: @escaping () -> CaptionPowerMode = CaptionPowerMode.current,
+         prepareInputCapture: @escaping (AudioInputDevice, CaptureCancellation, Bool) throws -> ProcessAudioInput = {
+             try AudioInputDeviceCapture(device: $0, cancellation: $1, stereo: $2)
+         },
          prepareCapture: @escaping (AudioProcessSource, CaptureCancellation, Bool) throws -> ProcessAudioInput = {
              try ProcessAudioCapture(sources: [$0], cancellation: $1, stereo: $2)
          }) {
         self.executable = executable
         self.startupTimeout = startupTimeout
         self.readPowerMode = readPowerMode
+        self.prepareInputCapture = prepareInputCapture
         self.prepareCapture = prepareCapture
     }
 
@@ -311,6 +348,72 @@ final class LivePipeline {
         }
     }
 
+    func startInputs(_ devices: [AudioInputDevice], models: URL, translation: String?,
+                     routes: [UInt64: InferenceRoute] = [:], stereoDevices: Set<UInt32> = []) {
+        queue.async { [self] in
+            if tracks.isEmpty && pending.isEmpty { modelRoot = models; target = translation }
+            for device in devices {
+                let stereo = stereoDevices.contains(device.id) && device.channelCount >= 2
+                let lanes = AudioInputLane.lanes(for: device.id, stereo: stereo)
+                let possible = AudioInputLane.lanes(for: device.id, stereo: true)
+                guard possible.allSatisfy({ tracks[$0.id] == nil && pending[$0.id] == nil }) else { continue }
+                let token = UUID()
+                let cancellation = CaptureCancellation()
+                let route = routes[AudioInputLane.inputBase | UInt64(device.id)] ?? .local
+                for lane in lanes {
+                    pending[lane.id] = PendingSource(token: token, cancellation: cancellation, route: route)
+                }
+                queue.asyncAfter(deadline: .now() + startupTimeout) { [weak self] in
+                    guard let self else { return }
+                    let waiting = lanes.filter { self.pending[$0.id]?.token == token }
+                    guard !waiting.isEmpty else { return }
+                    for lane in waiting { self.remove(lane.id) }
+                    self.emit(.issue(device.name + " · " + l("Audio input did not finish starting. Check Microphone access in System Settings and retry.",
+                                                             "音频输入启动超时。请在系统设置中检查麦克风权限后重试。")))
+                }
+                preparation.addOperation { [self] in
+                    guard !cancellation.isCancelled else { return }
+                    let outcome = Result { try prepareInputCapture(device, cancellation, stereo) }
+                    queue.async { [self] in
+                        var requests = [(AudioInputLane, InferenceRoute)]()
+                        for lane in lanes where pending[lane.id]?.token == token {
+                            if let entry = pending.removeValue(forKey: lane.id) { requests.append((lane, entry.route)) }
+                        }
+                        guard !requests.isEmpty else {
+                            if case .success(let capture) = outcome { capture.stop() }
+                            return
+                        }
+                        switch outcome {
+                        case .success(let capture):
+                            let origin = DispatchTime.now().uptimeNanoseconds
+                            for lane in lanes where !requests.contains(where: { $0.0.id == lane.id }) {
+                                capture.discardChannel(lane.channel ?? 0)
+                            }
+                            for (lane, laneRoute) in requests {
+                                let epoch = patter_core_start(core, lane.id)
+                                guard epoch != 0 else {
+                                    capture.discardChannel(lane.channel ?? 0)
+                                    emit(.stopped(lane.id, nil))
+                                    emit(.issue(device.name + " · " + l("Audio input could not start.", "音频输入启动失败。")))
+                                    continue
+                                }
+                                let track = InputTrack(name: lane.name(device.name), epoch: epoch, capture: capture,
+                                                       channel: lane.channel, origin: origin)
+                                track.route = laneRoute
+                                tracks[lane.id] = track
+                                emit(.started(lane.id, epoch, track.name))
+                            }
+                            if requests.contains(where: { tracks[$0.0.id] != nil }) { beginPolling() } else { capture.stop() }
+                        case .failure(let error):
+                            for (lane, _) in requests { emit(.stopped(lane.id, nil)) }
+                            emit(.issue(device.name + " · " + error.localizedDescription))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func startFile(_ url: URL, id: UInt64, models: URL, translation: String?, route: InferenceRoute = .local,
                    channel: Int? = nil, startNS: UInt64? = nil) {
         queue.async { [self] in
@@ -334,7 +437,7 @@ final class LivePipeline {
     private func beginPolling() {
         guard timer == nil else { return }
         let pulse = DispatchSource.makeTimerSource(queue: queue)
-        pulse.schedule(deadline: .now(), repeating: .milliseconds(35), leeway: .milliseconds(5))
+        pulse.schedule(deadline: .now(), repeating: .milliseconds(15), leeway: .milliseconds(3))
         pulse.setEventHandler { [weak self] in self?.tick() }
         timer = pulse
         pulse.resume()
@@ -457,77 +560,94 @@ final class LivePipeline {
             emit(.issue(name + " · " + l("Inference timed out. Restart this source to retry.", "推理超时，请重新开始此来源。")))
             remove(id)
         }
-        // The GPU scheduler has one local child. Independent network stages
-        // can progress while that child is busy, bounded by four source jobs.
-        guard !tracks.isEmpty, busy.count < 4 else { return }
+        // The GPU scheduler has one local child. Independent network stages and multi-source
+        // queues can progress concurrently without waiting for the next 35 ms timer tick.
+        let maxInFlight = max(4, min(8, tracks.count))
+        guard !tracks.isEmpty, busy.count < maxInFlight else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         if now >= nextPowerCheck {
             nextPowerCheck = now + 1_000_000_000
             let updated = tracks.values.contains { $0.route.asr == nil } ? readPowerMode() : .normal
             if updated != powerMode { powerMode = updated; emit(.powerMode(updated)) }
         }
-        let excluded = Array(busy.keys)
-        func next(_ draft: Bool) -> UnsafeMutablePointer<PatterSegment>? {
-            var skipped = excluded
-            if draft && powerMode != .normal {
-                skipped += tracks.compactMap { id, track in
-                    track.route.asr == nil && !powerMode.allowsDraft(last: track.lastDraftAt, now: now) ? id : nil
+        while busy.count < maxInFlight {
+            let excluded = Array(busy.keys)
+            func next(_ draft: Bool) -> UnsafeMutablePointer<PatterSegment>? {
+                var skipped = excluded
+                if draft && powerMode != .normal {
+                    skipped += tracks.compactMap { id, track in
+                        track.route.asr == nil && !powerMode.allowsDraft(last: track.lastDraftAt, now: now) ? id : nil
+                    }
+                }
+                return skipped.withUnsafeBufferPointer {
+                    patter_core_next_available(core, $0.baseAddress, $0.count, draft)
                 }
             }
-            return skipped.withUnsafeBufferPointer {
-                patter_core_next_available(core, $0.baseAddress, $0.count, draft)
+            let final = next(false)
+            let isDraft = final == nil
+            guard let ptr = final ?? next(true) else { break }
+            defer { patter_segment_free(ptr) }
+            let segment = ptr.pointee
+            let id = segment.source_id, epoch = segment.epoch, start = segment.start_ns, end = segment.end_ns
+            let key = Caption.ID(source: id, epoch: epoch, segment: segment.segment_id)
+            guard let track = tracks[id], let root = modelRoot else { break }
+            track.lastDraftAt = isDraft ? now : nil
+            let name = track.name
+            let token = UUID()
+            if track.runner == nil {
+                track.runner = RoutedInferenceWorker(asr: ModelLibrary.selectedURL(for:"asr", in:root),
+                    mt: ModelLibrary.selectedURL(for:"mt", in:root), route:.local,
+                    diarizer: ModelLibrary.selectedDiarizer(in:root), executable: executable)
             }
-        }
-        let final = next(false)
-        let isDraft = final == nil
-        guard let ptr = final ?? next(true) else { return }
-        defer { patter_segment_free(ptr) }
-        let segment = ptr.pointee
-        let id = segment.source_id, epoch = segment.epoch, start = segment.start_ns, end = segment.end_ns
-        let key = Caption.ID(source: id, epoch: epoch, segment: segment.segment_id)
-        guard let track = tracks[id], let root = modelRoot else { return }
-        track.lastDraftAt = isDraft ? now : nil
-        let name = track.name
-        let token = UUID()
-        if track.runner == nil {
-            track.runner = RoutedInferenceWorker(asr: ModelLibrary.selectedURL(for:"asr", in:root),
-                mt: ModelLibrary.selectedURL(for:"mt", in:root), route:.local,
-                diarizer: ModelLibrary.selectedDiarizer(in:root), executable: executable)
-        }
-        busy[id] = ActiveRequest(token: token, start: Date())
-        let samples = Array(UnsafeBufferPointer(start: segment.samples, count: segment.count))
-        let publishOriginal: (InferenceResult) -> Void = { [weak self] reply in
-            guard let self, let text = reply.text, !text.isEmpty else { return }
-            self.queue.async {
-                guard self.busy[id]?.token == token, patter_core_is_current(self.core, id, epoch) else { return }
-                self.emit(.caption(Caption(id: key, sourceID: id, source: name, start: start, end: end, text: text, translation: nil,
-                                           speakerTurns: track.turns(for: reply, start: start, end: end), languages: reply.languages ?? [],
-                                           timelineOrigin: track.timelineOrigin)))
-            }
-        }
-        track.runner!.run(samples: samples, target: isDraft ? nil : target, sourceID: isDraft || track.speakerChannel != nil ? nil : track.speakerScope,
-                    cacheScope:"\(track.speakerScope):\(key.segment)", isDraft:isDraft,
-                    route: track.route, original: isDraft ? nil : publishOriginal) { [weak self] result in
-            guard let self else { return }
-            self.queue.async {
-                guard self.busy[id]?.token == token else { return }
-                self.busy.removeValue(forKey: id)
-                guard patter_core_is_current(self.core, id, epoch) else { return }
-                switch result {
-                case .success(let reply):
-                    if let text = reply.text, !text.isEmpty {
-                        let line = Caption(id: key, sourceID: id, source: name, start: start, end: end, text: text, translation: reply.translation,
-                                           speakerTurns: track.turns(for: reply, start: start, end: end), languages:reply.languages ?? [],
-                                           timelineOrigin: track.timelineOrigin)
-                        self.emit(isDraft ? .preview(line) : .caption(line))
-                    } else if !isDraft { self.emit(.emptyFinal(key)) }
-                    if !isDraft, self.tracks[id]?.eof != nil { self.tracks[id]?.eof = Date() }
-                    if let why = reply.translationError { self.emit(.issue(name + " · " + why)) }
-                case .failure(let error):
-                    self.emit(.issue(name + " · " + error.localizedDescription))
-                    self.remove(id)
+            busy[id] = ActiveRequest(token: token, start: Date())
+            let samples = Array(UnsafeBufferPointer(start: segment.samples, count: segment.count))
+            let publishIncremental: (InferenceResult) -> Void = { [weak self] reply in
+                guard let self, let text = reply.text, !text.isEmpty else { return }
+                self.queue.async {
+                    guard self.busy[id]?.token == token, patter_core_is_current(self.core, id, epoch) else { return }
+                    // Under `.hot` thermal throttling, suppress speculative partial churn and deliver final captions cleanly.
+                    if self.powerMode == .hot && (isDraft || reply.stage == "asr_partial" || reply.stage == "partial") {
+                        return
+                    }
+                    let line = Caption(id: key, sourceID: id, source: name, start: start, end: end, text: text, translation: reply.translation,
+                                       speakerTurns: track.turns(for: reply, start: start, end: end), languages: reply.languages ?? [],
+                                       timelineOrigin: track.timelineOrigin)
+                    // Stream partial ASR updates and live drafts as `.preview` (never archiving half-decoded text),
+                    // while committing final originals and progressive translations in place via `.caption`.
+                    if isDraft || reply.stage == "asr_partial" {
+                        self.emit(.preview(line))
+                    } else {
+                        self.emit(.caption(line))
+                    }
                 }
             }
+            let effectiveTarget = isDraft ? (track.route.mt == nil && powerMode == .normal ? target : nil) : target
+            track.runner!.run(samples: samples, target: effectiveTarget, sourceID: isDraft || track.speakerChannel != nil ? nil : track.speakerScope,
+                        cacheScope:"\(track.speakerScope):\(key.segment)", isDraft:isDraft,
+                        route: track.route, original: publishIncremental) { [weak self] result in
+                guard let self else { return }
+                self.queue.async {
+                    guard self.busy[id]?.token == token else { return }
+                    self.busy.removeValue(forKey: id)
+                    guard patter_core_is_current(self.core, id, epoch) else { return }
+                    switch result {
+                    case .success(let reply):
+                        if let text = reply.text, !text.isEmpty {
+                            let line = Caption(id: key, sourceID: id, source: name, start: start, end: end, text: text, translation: reply.translation,
+                                               speakerTurns: track.turns(for: reply, start: start, end: end), languages:reply.languages ?? [],
+                                               timelineOrigin: track.timelineOrigin)
+                            self.emit(isDraft ? .preview(line) : .caption(line))
+                        } else if !isDraft { self.emit(.emptyFinal(key)) }
+                        if !isDraft, self.tracks[id]?.eof != nil { self.tracks[id]?.eof = Date() }
+                        if let why = reply.translationError { self.emit(.issue(name + " · " + why)) }
+                    case .failure(let error):
+                        self.emit(.issue(name + " · " + error.localizedDescription))
+                        self.remove(id)
+                    }
+                }
+            }
+            // Only dispatch at most one draft per tick to avoid crowding out incoming finals.
+            if isDraft { break }
         }
     }
 }

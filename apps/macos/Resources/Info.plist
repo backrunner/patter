@@ -21,5 +21,6 @@
 <key>LSItemContentTypes</key><array><string>public.audio</string></array>
 </dict></array>
 <key>NSAudioCaptureUsageDescription</key><string>Patter captures the audio processes you select to generate local captions.</string>
+<key>NSMicrophoneUsageDescription</key><string>Patter captures audio from the microphones and input devices you select to generate live captions.</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>

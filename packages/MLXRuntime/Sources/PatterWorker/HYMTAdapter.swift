@@ -1,16 +1,30 @@
 import Foundation
 import MLXLMCommon
 
-/// Implements the translation interface of Tencent's HY-MT1.5-1.8B MLX conversion.
+/// Implements the translation interface for Tencent's HY-MT model family
+/// (HY-MT1.5 / Hy-MT2 with 38 languages, and Hy-MT3 with 102 languages).
 enum HYMTAdapter {
-    struct Language {
+    enum Variant: String, Equatable, Sendable {
+        case v15 = "hy-mt1.5-1.8b"
+        case v3 = "hy-mt3"
+
+        var addGenerationPrompt: Bool {
+            switch self {
+            case .v15: return false
+            case .v3: return true
+            }
+        }
+    }
+
+    struct Language: Equatable, Sendable {
         let code: String
         let english: String
         let chinese: String
-        var isChinese: Bool { ["zh", "zh-Hant", "yue"].contains(code) }
+        var isChinese: Bool { ["zh", "zh-Hant", "zh-TR", "yue"].contains(code) }
     }
 
-    private static let languages = [
+    // 38 languages supported since HY-MT1.5 / Hy-MT2.
+    private static let baseLanguages: [Language] = [
         ("zh", "Chinese", "中文"), ("en", "English", "英语"), ("fr", "French", "法语"),
         ("pt", "Portuguese", "葡萄牙语"), ("es", "Spanish", "西班牙语"), ("ja", "Japanese", "日语"),
         ("tr", "Turkish", "土耳其语"), ("ru", "Russian", "俄语"), ("ar", "Arabic", "阿拉伯语"),
@@ -26,46 +40,115 @@ enum HYMTAdapter {
         ("mn", "Mongolian", "蒙古语"), ("ug", "Uyghur", "维吾尔语"), ("yue", "Cantonese", "粤语"),
     ].map(Language.init)
 
-    static func usesAdapter(in directory: URL) -> Bool {
+    // 64 additional languages added in Hy-MT3 (102 total).
+    private static let v3ExtraLanguages: [Language] = [
+        ("el", "Greek", "希腊语"), ("cy", "Welsh", "威尔士语"), ("si", "Sinhala", "僧伽罗语"),
+        ("ro", "Romanian", "罗马尼亚语"), ("ca", "Catalan", "加泰罗尼亚语"), ("pa", "Punjabi", "旁遮普语"),
+        ("hu", "Hungarian", "匈牙利语"), ("gl", "Galician", "加利西亚语"), ("sd", "Sindhi", "信德语"),
+        ("bg", "Bulgarian", "保加利亚语"), ("eu", "Basque", "巴斯克语"), ("as", "Assamese", "阿萨姆语"),
+        ("sr", "Serbian", "塞尔维亚语"), ("af", "Afrikaans", "南非荷兰语"), ("or", "Odia", "奥里亚语"),
+        ("hr", "Croatian", "克罗地亚语"), ("lb", "Luxembourgish", "卢森堡语"), ("kn", "Kannada", "卡纳达语"),
+        ("sk", "Slovak", "斯洛伐克语"), ("mt", "Maltese", "马耳他语"), ("ml", "Malayalam", "马拉雅拉姆语"),
+        ("sl", "Slovenian", "斯洛文尼亚语"), ("eo", "Esperanto", "世界语"), ("sa", "Sanskrit", "梵语"),
+        ("sq", "Albanian", "阿尔巴尼亚语"), ("yi", "Yiddish", "意第绪语"), ("lo", "Lao", "老挝语"),
+        ("mk", "Macedonian", "马其顿语"), ("hy", "Armenian", "亚美尼亚语"), ("jv", "Javanese", "爪哇语"),
+        ("be", "Belarusian", "白俄罗斯语"), ("ka", "Georgian", "格鲁吉亚语"), ("su", "Sundanese", "巽他语"),
+        ("lt", "Lithuanian", "立陶宛语"), ("az", "Azerbaijani", "阿塞拜疆语"), ("ceb", "Cebuano", "宿务语"),
+        ("lv", "Latvian", "拉脱维亚语"), ("uz", "Uzbek", "乌兹别克语"), ("war", "Waray", "瓦瑞语"),
+        ("et", "Estonian", "爱沙尼亚语"), ("ky", "Kyrgyz", "吉尔吉斯语"), ("sw", "Swahili", "斯瓦希里语"),
+        ("fi", "Finnish", "芬兰语"), ("tk", "Turkmen", "土库曼语"), ("am", "Amharic", "阿姆哈拉语"),
+        ("sv", "Swedish", "瑞典语"), ("tg", "Tajik", "塔吉克语"), ("so", "Somali", "索马里语"),
+        ("da", "Danish", "丹麦语"), ("tt", "Tatar", "鞑靼语"), ("mg", "Malagasy", "马达加斯加语"),
+        ("nb", "Norwegian", "挪威语"), ("ba", "Bashkir", "巴什基尔语"), ("ht", "Haitian Creole", "海地克里奥尔语"),
+        ("nn", "Norwegian Nynorsk", "新挪威语"), ("ku", "Kurdish", "库尔德语"), ("kk-Cyrl", "Cyrillic Kazakh", "西里尔哈萨克语"),
+        ("is", "Icelandic", "冰岛语"), ("ckb", "Central Kurdish", "中库尔德语"), ("mn-Cyrl", "Cyrillic Mongolian", "西里尔蒙古语"),
+        ("ga", "Irish", "爱尔兰语"), ("ps", "Pashto", "普什图语"),
+        ("gd", "Scottish Gaelic", "苏格兰盖尔语"), ("ne", "Nepali", "尼泊尔语"),
+    ].map(Language.init)
+
+    private static let allV3Languages = baseLanguages + v3ExtraLanguages
+
+    static func variant(in directory: URL) -> Variant? {
         let marker = directory.appending(path: "patter-translation-adapter")
-        return (try? Data(contentsOf: marker)) == Data("hy-mt1.5-1.8b".utf8)
+        if let raw = try? String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = Variant(rawValue: raw) {
+            return parsed
+        }
+        // Built-in or manually placed Hy-MT3 folder detection: require both folder naming
+        // and verified hunyuan_v1_dense config so unrelated Hunyuan models are never matched.
+        let folderName = directory.lastPathComponent.lowercased()
+        if folderName.contains("hy-mt3") || folderName.contains("hymt3") {
+            let configURL = directory.appending(path: "config.json")
+            if let data = try? Data(contentsOf: configURL),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (json["model_type"] as? String) == "hunyuan_v1_dense" {
+                return .v3
+            }
+        }
+        return nil
     }
 
-    static func language(_ name: String) -> Language? {
-        let aliases = ["fil": "tl", "tagalog": "tl", "zh-hans": "zh", "simplified chinese": "zh",
-                       "chinese (simplified)": "zh", "chinese (traditional)": "zh-hant"]
-        let key = name.lowercased()
+    static func usesAdapter(in directory: URL) -> Bool {
+        variant(in: directory) != nil
+    }
+
+    static func language(_ name: String, variant: Variant = .v15) -> Language? {
+        let aliases = [
+            "fil": "tl", "tagalog": "tl",
+            "zh-hans": "zh", "zh-cn": "zh", "simplified chinese": "zh", "chinese (simplified)": "zh",
+            "zh-tr": "zh-hant", "zh-tw": "zh-hant", "zh-hk": "zh-hant", "chinese (traditional)": "zh-hant",
+            "no": "nb", "norwegian bokmål": "nb", "norwegian bokmal": "nb",
+            "iw": "he", "in": "id",
+        ]
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "_", with: "-")
         let canonical = aliases[key] ?? key
-        return languages.first { $0.english.lowercased() == canonical || $0.code.lowercased() == canonical }
+        let list = variant == .v3 ? allV3Languages : baseLanguages
+        return list.first { $0.english.lowercased() == canonical || $0.code.lowercased() == canonical }
     }
 
     enum AdapterError: LocalizedError {
-        case unsupportedLanguage(String)
+        case unsupportedLanguage(String, Variant)
 
         var errorDescription: String? {
             switch self {
-            case .unsupportedLanguage(let name):
+            case let .unsupportedLanguage(name, variant):
+                let label = variant == .v3 ? "Hy-MT3" : "HY-MT1.5"
                 if Locale.preferredLanguages.first?.hasPrefix("zh") == true {
-                    return "HY-MT1.5 不支持翻译为「\(name)」。请选择其他目标语言或翻译模型。"
+                    return "\(label) 不支持翻译为「\(name)」。请选择其他目标语言或翻译模型。"
                 }
-                return "HY-MT1.5 does not support translation into \(name). Choose another language or translation model."
+                return "\(label) does not support translation into \(name). Choose another language or translation model."
             }
         }
     }
 
-    static func prompt(_ text: String, target: String, source: String?) throws -> String {
-        guard let language = language(target) else { throw AdapterError.unsupportedLanguage(target) }
-        if language.isChinese || source.flatMap(Self.language)?.isChinese == true {
-            return "将以下文本翻译为\(language.chinese)，注意只需要输出翻译后的结果，不要额外解释：\n\n\(text)"
+    static func promptPrefix(target: String, source: String?, variant: Variant = .v15) throws -> String {
+        guard let language = language(target, variant: variant) else {
+            throw AdapterError.unsupportedLanguage(target, variant)
         }
-        return "Translate the following segment into \(language.english), without additional explanation.\n\n\(text)"
+        let sourceIsChinese = source.flatMap { Self.language($0, variant: variant) }?.isChinese == true
+        if language.isChinese || sourceIsChinese {
+            return "将以下文本翻译为\(language.chinese)，注意只需要输出翻译后的结果，不要额外解释：\n\n"
+        }
+        switch variant {
+        case .v15:
+            return "Translate the following segment into \(language.english), without additional explanation.\n\n"
+        case .v3:
+            return "Translate the following text into \(language.english). Note that you should only output the translated result without any additional explanation:\n\n"
+        }
+    }
+
+    static func prompt(_ text: String, target: String, source: String?, variant: Variant = .v15) throws -> String {
+        try promptPrefix(target: target, source: source, variant: variant) + text
     }
 
     static func translate(_ text: String, target: String, source: String?, model: ModelContainer,
-                          maxTokens: Int = 512) async throws -> String {
-        let user = try prompt(text, target: target, source: source)
-        let session = ChatSession(model, generateParameters: GenerateParameters(maxTokens: maxTokens, temperature: 0, repetitionPenalty: 1.05),
-                                  additionalContext: ["add_generation_prompt": false])
+                          variant: Variant = .v15, maxTokens: Int = 512) async throws -> String {
+        let user = try prompt(text, target: target, source: source, variant: variant)
+        let session = ChatSession(
+            model,
+            generateParameters: GenerateParameters(maxTokens: maxTokens, temperature: 0, repetitionPenalty: 1.05),
+            additionalContext: ["add_generation_prompt": variant.addGenerationPrompt]
+        )
         return try await session.respond(to: user)
     }
 }

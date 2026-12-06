@@ -28,6 +28,7 @@ struct ModelPreset: Codable, Identifiable {
     var storage: String? = nil
     var repository: String? = nil
     var license: String? = nil
+    var adapter: String? = nil
     var id: String { storage ?? kind }
     var size: Int64 { files.reduce(0) { $0 + $1.size } }
     var hubRepository: String? {
@@ -84,12 +85,21 @@ final class ModelLibrary: ObservableObject {
     private nonisolated static func savedSelection(in root: URL) -> [String: String] {
         guard let data = try? Data(contentsOf: root.appending(path: "selection.json")),
               let values = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
-        return values.filter { ["asr", "mt", "diarization", "vad"].contains($0.key) &&
+        return values.filter { ["asr", "mt", "diarization", "separation", "separation3", "voiceprint", "vad"].contains($0.key) &&
             $0.value.range(of: "^[A-Za-z0-9_-]{1,100}$", options: .regularExpression) != nil }
     }
 
     nonisolated static func selectedURL(for kind: String, in root: URL = ModelLibrary.root) -> URL {
-        root.appending(path: savedSelection(in: root)[kind] ?? kind, directoryHint: .isDirectory)
+        if let saved = savedSelection(in: root)[kind] {
+            return root.appending(path: saved, directoryHint: .isDirectory)
+        }
+        if kind == "mt" {
+            let preferred = root.appending(path: "hy-mt3-18b-4bit", directoryHint: .isDirectory)
+            if FileManager.default.fileExists(atPath: preferred.appending(path: "model.safetensors").path) {
+                return preferred
+            }
+        }
+        return root.appending(path: kind, directoryHint: .isDirectory)
     }
 
     nonisolated static func selectedDiarizer(in root: URL = ModelLibrary.root) -> URL? {
@@ -98,6 +108,32 @@ final class ModelLibrary: ObservableObject {
 
     nonisolated static func selectedVAD(in root: URL = ModelLibrary.root) -> URL? {
         savedSelection(in: root)["vad"].map { root.appending(path: $0, directoryHint: .isDirectory) }
+    }
+
+    nonisolated static func selectedSeparator(in root: URL = ModelLibrary.root) -> URL? {
+        savedSelection(in: root)["separation"].map { root.appending(path: $0, directoryHint: .isDirectory) }
+    }
+
+    nonisolated static func selectedSeparator3(in root: URL = ModelLibrary.root) -> URL? {
+        savedSelection(in: root)["separation3"].map { root.appending(path: $0, directoryHint: .isDirectory) }
+    }
+
+    nonisolated static func selectedVoiceprint(in root: URL = ModelLibrary.root) -> URL? {
+        savedSelection(in: root)["voiceprint"].map { root.appending(path: $0, directoryHint: .isDirectory) }
+    }
+
+    /// Selects a lightweight draft translator (`hy-mt3-18b-4bit`) alongside a heavy flagship MT
+    /// (e.g. `hy-mt3-7b-4bit`) on >= 24 GB Macs so live drafts stream ~10 ms TTFT translations
+    /// while finals refine seamlessly with the flagship model.
+    nonisolated static func selectedDraftMT(in root: URL = ModelLibrary.root, primaryMT: URL? = nil) -> URL? {
+        guard ProcessInfo.processInfo.physicalMemory >= 24 * 1024 * 1024 * 1024 else { return nil }
+        let primary = (primaryMT ?? selectedURL(for: "mt", in: root)).standardizedFileURL
+        let candidate = root.appending(path: "hy-mt3-18b-4bit", directoryHint: .isDirectory).standardizedFileURL
+        guard candidate != primary,
+              FileManager.default.fileExists(atPath: candidate.appending(path: "model.safetensors").path) else {
+            return nil
+        }
+        return candidate
     }
 
     func refresh() {
@@ -115,7 +151,9 @@ final class ModelLibrary: ObservableObject {
     }
 
     func isSelected(_ model: ModelPreset) -> Bool {
-        selection[model.kind] == model.id || (selection[model.kind] == nil && model.kind == model.id && ["asr", "mt"].contains(model.kind))
+        if let chosen = selection[model.kind] { return chosen == model.id }
+        if model.kind == "mt", installed.contains("hy-mt3-18b-4bit") { return model.id == "hy-mt3-18b-4bit" }
+        return model.kind == model.id && ["asr", "mt"].contains(model.kind)
     }
 
     func select(_ model: ModelPreset) {
@@ -126,7 +164,7 @@ final class ModelLibrary: ObservableObject {
     }
 
     func disableOptionalModel(_ kind: String) {
-        guard ["vad", "diarization"].contains(kind) else { return }
+        guard ["vad", "diarization", "separation", "separation3", "voiceprint"].contains(kind) else { return }
         var choices = selection
         choices.removeValue(forKey: kind)
         saveSelection(choices)
@@ -189,12 +227,12 @@ final class ModelLibrary: ObservableObject {
                 }
                 try Task.checkCancellation()
                 let target = directory.appending(path: model.id)
+                let adapterMarker = model.adapter ?? (HubModels.isHYMT3(model) ? "hy-mt3" : (HubModels.isHYMT(model) ? "hy-mt1.5-1.8b" : nil))
+                if let adapterMarker {
+                    try Data(adapterMarker.utf8).write(to: staging.appending(path: "patter-translation-adapter"), options: .atomic)
+                }
                 if model.repository != nil {
                     downloads[model.id] = l("Checking local inference…", "正在验证本地推理…")
-                    if HubModels.isHYMT(model) {
-                        // Only the verified Hub snapshot can opt into this model-specific prompt interface.
-                        try Data("hy-mt1.5-1.8b".utf8).write(to: staging.appending(path: "patter-translation-adapter"), options: .atomic)
-                    }
                     try await Self.verifyRuntime(staging, kind: model.kind, worker: validationWorker)
                 }
                 try Task.checkCancellation()

@@ -33,6 +33,11 @@ struct SourcesView: View {
                     }
                 }
             }
+            if !visibleInputDevices.isEmpty {
+                Section(l("Audio inputs", "音频输入设备")) {
+                    ForEach(visibleInputDevices) { device in inputDeviceRow(device) }
+                }
+            }
             Section {
                 ForEach(visibleSources) { item in sourceRow(item) }
                 if visibleSources.isEmpty {
@@ -78,6 +83,52 @@ struct SourcesView: View {
             }
         }
         .onAppear { state.refresh() }
+    }
+
+    private var visibleInputDevices: [AudioInputDevice] {
+        state.inputDevices.filter {
+            search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
+        }
+    }
+
+    private func inputDeviceRow(_ device: AudioInputDevice) -> some View {
+        HStack(spacing: 10) {
+            Toggle(isOn: Binding(
+                get: { state.selectedInputs[device.id] != nil || state.isInputEnrolled(device) },
+                set: { _ in state.toggleInput(device) }
+            )) {
+                Text(device.name)
+            }.labelsHidden().toggleStyle(.checkbox)
+            Image(systemName: device.channelCount >= 2 ? "mic.and.signal.meter" : "mic")
+                .font(.system(size: 18)).foregroundStyle(.secondary).frame(width: 28, height: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(device.name).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(verbatim: "\(device.channelCount) ch · \(Int((device.sampleRate / 1000).rounded())) kHz")
+                    if device.isDefaultInput { Text(l("Default", "默认")) }
+                    if state.independentChannels(device) { Text(l("Ch 1 / Ch 2", "分轨 1 / 2")) }
+                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if state.isInputEnrolled(device) {
+                StatusBadge(text: l("Captioning", "字幕中"), tint: .accentColor)
+            }
+            if device.channelCount >= 2 {
+                Menu {
+                    Toggle(l("Separate channel 1 and channel 2", "分离声道 1 与声道 2"), isOn: Binding(
+                        get: { state.independentChannels(device) },
+                        set: { state.setIndependentChannels($0, for: device) }
+                    )).disabled(state.isInputEnrolled(device))
+                    ForEach(state.inputChannelLanes(device), id: \.id) { lane in
+                        Button(lane.channel == 0 ? l("Stop channel 1", "停止声道 1") : l("Stop channel 2", "停止声道 2")) {
+                            state.pipeline.stop(lane.id)
+                        }
+                    }
+                } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel(l("Options for ", "输入选项，") + device.name)
+            }
+        }
+        .padding(.vertical, 3)
     }
 
     private var visibleSources: [AudioProcessSource] {
@@ -159,7 +210,7 @@ struct SourcesView: View {
                     .glassButtonStyle(prominent: true).controlSize(.large)
                     .tint(state.running ? .red : .accentColor)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!state.running && !state.includeSystem && state.selected.isEmpty)
+                    .disabled(!state.running && !state.hasSelectedSources)
                 }
             }
         }

@@ -56,6 +56,8 @@ final class AppState: ObservableObject {
     }
     @Published var sources: [AudioProcessSource] = []
     @Published var selected: [UInt32: AudioProcessSource] = [:]
+    @Published var inputDevices: [AudioInputDevice] = []
+    @Published var selectedInputs: [UInt32: AudioInputDevice] = [:]
     @Published var active: [UInt64: String] = [:]
     private var activeEpochs: [UInt64: UInt64] = [:]
     @Published var starting = Set<UInt64>()
@@ -75,21 +77,36 @@ final class AppState: ObservableObject {
     private var systemTimer: Timer?
     private var readingCatalog = false
     private let enumerateSources: @Sendable () throws -> [AudioProcessSource]
+    private let enumerateInputs: @Sendable () throws -> [AudioInputDevice]
     private var excludedWhileActive = Set<UInt64>()
     private var enrolledOwners = [UInt32: String]()
     private var audioObjectForTrack = [UInt64: UInt32]()
+    private var inputDeviceForTrack = [UInt64: UInt32]()
     @Published private var stereoInstances = Set<String>()
+    @Published private var stereoInputUIDs = Set<String>()
     private var systemAttempts = Set<String>()
     private var omitted = Set<String>()
     private var enrolled: [UInt32: AudioProcessSource] = [:]
+    private var enrolledInputs: [UInt32: AudioInputDevice] = [:]
     private var preferredBundles = Set(UserDefaults.standard.stringArray(forKey: "preferredAudioApps") ?? [])
+    private var preferredInputUIDs = Set(UserDefaults.standard.stringArray(forKey: "preferredAudioInputs") ?? [])
     private var fileSequence = UInt64(UInt32.max)
     private let chromeLeaseDirectory: URL
     private var chromeLease: BrowserCaptureLease?
     private var chromeSources = Set<UInt32>()
     @Published var issue: String?
     @Published private(set) var captionPowerMode = CaptionPowerMode.normal
-    @Published var target = UserDefaults.standard.string(forKey: "target") ?? PatterLanguages.localTarget {
+    @Published var nativeLanguage = UserDefaults.standard.string(forKey: "nativeLanguage") ?? "" {
+        didSet { UserDefaults.standard.set(nativeLanguage, forKey: "nativeLanguage") }
+    }
+    var effectiveNativeLanguage: String {
+        let trimmed = nativeLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? PatterLanguages.localTarget : trimmed
+    }
+    @Published var allowNativeLanguageCaptions = PatterLanguages.allowNativeLanguageCaptions {
+        didSet { UserDefaults.standard.set(allowNativeLanguageCaptions, forKey: "allowNativeLanguageCaptions") }
+    }
+    @Published var target = UserDefaults.standard.string(forKey: "target") ?? PatterLanguages.effectiveNativeLanguage {
         didSet { UserDefaults.standard.set(target, forKey: "target") }
     }
     var onActivity: ((Bool) -> Void)?
@@ -100,28 +117,34 @@ final class AppState: ObservableObject {
          initialPage: Page = .sources,
          chromeLeaseDirectory: URL = BrowserIntegration.support,
          enumerateSources: @escaping @Sendable () throws -> [AudioProcessSource] = { try AudioSourceCatalog.processes() },
+         enumerateInputs: @escaping @Sendable () throws -> [AudioInputDevice] = { try AudioInputCatalog.devices() },
          saveTranscripts: @escaping () -> Bool = { UserDefaults.standard.bool(forKey: "saveTranscripts") }) {
         self.page = initialPage
         self.archive = archive
         self.pipeline = pipeline
         self.chromeLeaseDirectory = chromeLeaseDirectory
         self.enumerateSources = enumerateSources
+        self.enumerateInputs = enumerateInputs
         self.transcriptLimit = max(1, transcriptLimit)
         self.saveTranscripts = saveTranscripts
         pipeline.onEvent = { [weak self] event in self?.receive(event) }
     }
 
     var running: Bool { monitoringSystem || !active.isEmpty || !starting.isEmpty }
+    var hasSelectedSources: Bool { includeSystem || !selected.isEmpty || !selectedInputs.isEmpty }
 
     func refresh() {
         guard !readingCatalog else { return }
         readingCatalog = true
         let enumerate = enumerateSources
+        let enumerateHardwareInputs = enumerateInputs
         Task { [weak self] in
-            let snapshot = await Task.detached(priority: .utility) { Result { try enumerate() } }.value
+            let snapshot = await Task.detached(priority: .utility) {
+                (Result { try enumerate() }, Result { try enumerateHardwareInputs() })
+            }.value
             guard let self else { return }
             self.readingCatalog = false
-            switch snapshot {
+            switch snapshot.0 {
             case .success(let items):
                 self.applyCatalog(items)
                 if self.monitoringSystem { self.enrollSystemSources() }
@@ -129,7 +152,25 @@ final class AppState: ObservableObject {
                 self.issue = error.localizedDescription
                 if let failure = error as? AudioCaptureError, case .permission = failure { self.stopSystemMonitoring() }
             }
+            if case .success(let devices) = snapshot.1 {
+                self.applyInputDevices(devices)
+            }
         }
+    }
+
+    private func applyInputDevices(_ devices: [AudioInputDevice]) {
+        if devices != inputDevices { inputDevices = devices }
+        let current = Dictionary(uniqueKeysWithValues: devices.map { ($0.id, $0) })
+        var picks = selectedInputs.filter { key, previous in
+            guard let fresh = current[key] else { return false }
+            return fresh.uid == previous.uid
+        }
+        if !running {
+            for device in devices where preferredInputUIDs.contains(device.uid) {
+                picks[device.id] = device
+            }
+        }
+        if picks != selectedInputs { selectedInputs = picks }
     }
 
     private func applyCatalog(_ items: [AudioProcessSource]) {
@@ -231,10 +272,37 @@ final class AppState: ObservableObject {
         let key = instance(source)
         if enabled { stereoInstances.insert(key) } else { stereoInstances.remove(key) }
     }
-    func isFileTrack(_ id: UInt64) -> Bool { id > UInt32.max && audioObjectForTrack[id] == nil }
+    func isFileTrack(_ id: UInt64) -> Bool {
+        id > UInt32.max && audioObjectForTrack[id] == nil && inputDeviceForTrack[id] == nil
+    }
     func channelLanes(_ source: AudioProcessSource) -> [ProcessAudioLane] {
         guard independentChannels(source) else { return [] }
         return ProcessAudioLane.lanes(for: source.id, stereo: true).filter { audioObjectForTrack[$0.id] != nil }
+    }
+
+    func toggleInput(_ device: AudioInputDevice) {
+        if selectedInputs[device.id] != nil || enrolledInputs[device.id] != nil {
+            preferredInputUIDs.remove(device.uid)
+            selectedInputs.removeValue(forKey: device.id)
+            for (track, object) in inputDeviceForTrack where object == device.id { pipeline.stop(track) }
+        } else {
+            selectedInputs[device.id] = device
+            preferredInputUIDs.insert(device.uid)
+            if running { enrollInputs([device]) }
+        }
+        UserDefaults.standard.set(Array(preferredInputUIDs), forKey: "preferredAudioInputs")
+    }
+    func isInputEnrolled(_ device: AudioInputDevice) -> Bool { enrolledInputs[device.id] != nil }
+    func independentChannels(_ device: AudioInputDevice) -> Bool {
+        device.channelCount >= 2 && stereoInputUIDs.contains(device.uid)
+    }
+    func setIndependentChannels(_ enabled: Bool, for device: AudioInputDevice) {
+        guard !isInputEnrolled(device), device.channelCount >= 2 else { return }
+        if enabled { stereoInputUIDs.insert(device.uid) } else { stereoInputUIDs.remove(device.uid) }
+    }
+    func inputChannelLanes(_ device: AudioInputDevice) -> [AudioInputLane] {
+        guard independentChannels(device) else { return [] }
+        return AudioInputLane.lanes(for: device.id, stereo: true).filter { inputDeviceForTrack[$0.id] != nil }
     }
 
     private func instance(_ s: AudioProcessSource) -> String { "\(s.id)-\(s.pid)-\(s.processStart)" }
@@ -250,7 +318,11 @@ final class AppState: ObservableObject {
     }
     func start(_ picks: [AudioProcessSource]? = nil) {
         let picksForSession = (picks ?? Array(selected.values)).filter { !isBlocked($0) }
-        let locations = picksForSession.map { remoteConfiguration.overrides[identity($0)] ?? remoteConfiguration.stages }
+        let inputsForSession = picks == nil ? Array(selectedInputs.values) : []
+        var locations = picksForSession.map { remoteConfiguration.overrides[identity($0)] ?? remoteConfiguration.stages }
+        if !inputsForSession.isEmpty {
+            locations += inputsForSession.map { remoteConfiguration.overrides["input:\($0.uid)"] ?? remoteConfiguration.stages }
+        }
         guard modelsAvailable(for: locations.isEmpty ? [remoteConfiguration.stages] : locations) else { return }
         issue = nil
         if picks == nil && includeSystem && !monitoringSystem {
@@ -263,7 +335,32 @@ final class AppState: ObservableObject {
             }
         }
         enroll(picksForSession)
+        enrollInputs(inputsForSession)
         if picks == nil && monitoringSystem { scanSystem() }
+    }
+
+    private func enrollInputs(_ devices: [AudioInputDevice]) {
+        let candidates = devices.filter { enrolledInputs[$0.id] == nil }
+        guard !candidates.isEmpty else { return }
+        let locations = candidates.map { remoteConfiguration.overrides["input:\($0.uid)"] ?? remoteConfiguration.stages }
+        guard modelsAvailable(for: locations) else { return }
+        var routes = [UInt64: InferenceRoute]()
+        do {
+            for device in candidates {
+                routes[AudioInputLane.inputBase | UInt64(device.id)] = try remoteConfiguration.route(source: "input:\(device.uid)")
+            }
+        } catch { issue = error.localizedDescription; return }
+        let stereo = Set(candidates.filter(independentChannels).map(\.id))
+        for device in candidates {
+            enrolledInputs[device.id] = device
+            for lane in AudioInputLane.lanes(for: device.id, stereo: stereo.contains(device.id)) {
+                inputDeviceForTrack[lane.id] = device.id
+                starting.insert(lane.id)
+            }
+        }
+        onActivity?(!active.isEmpty)
+        pipeline.startInputs(candidates, models: ModelLibrary.root, translation: target.isEmpty ? nil : target,
+                             routes: routes, stereoDevices: stereo)
     }
     private func scanSystem() {
         guard monitoringSystem else { return }
@@ -343,6 +440,7 @@ final class AppState: ObservableObject {
         var requirements = [StageLocations]()
         for id in Set(active.keys).union(starting) {
             let source = audioObjectForTrack[id].flatMap { enrolled[$0] }.map(identity)
+                ?? inputDeviceForTrack[id].flatMap { enrolledInputs[$0] }.map { "input:\($0.uid)" }
             let previous = source.flatMap { remoteConfiguration.overrides[$0] } ?? remoteConfiguration.stages
             let next = source.flatMap { updated.overrides[$0] } ?? updated.stages
             if previous != next {
@@ -433,6 +531,9 @@ final class AppState: ObservableObject {
                 enrolledOwners.removeValue(forKey: key)
                 chromeSources.remove(key)
                 if chromeSources.isEmpty { chromeLease = nil }
+            }
+            if let key = inputDeviceForTrack.removeValue(forKey: id), !inputDeviceForTrack.values.contains(key) {
+                enrolledInputs.removeValue(forKey: key)
             }
             if focused == id { focused = nil }
             onActivity?(!active.isEmpty)

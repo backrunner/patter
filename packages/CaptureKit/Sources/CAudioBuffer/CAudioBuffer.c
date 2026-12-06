@@ -180,3 +180,100 @@ uint64_t PatterProcessStart(int32_t pid) {
 OSStatus PatterInstallIOProc(AudioObjectID device, PatterAudioRing *ring, AudioDeviceIOProcID *outProc) {
     return AudioDeviceCreateIOProcID(device, PatterCaptureIOProc, ring, outProc);
 }
+
+OSStatus PatterInputCaptureIOProc(AudioObjectID device, const AudioTimeStamp *now,
+                                  const AudioBufferList *input, const AudioTimeStamp *time,
+                                  AudioBufferList *output, const AudioTimeStamp *outputTime, void *context) {
+    PatterAudioRing *ring = context;
+    if (!ring || !input || !input->mNumberBuffers) return noErr;
+    if (atomic_load_explicit(&ring->discard, memory_order_acquire) &&
+        (!ring->right || atomic_load_explicit(&ring->right->discard, memory_order_acquire))) return noErr;
+
+    uint32_t totalChannels = 0;
+    uint32_t frames = 0;
+    bool haveFrames = false;
+    for (uint32_t b = 0; b < input->mNumberBuffers; b++) {
+        const AudioBuffer *buf = &input->mBuffers[b];
+        if (!buf->mNumberChannels) continue;
+        if (!buf->mDataByteSize) return noErr;
+        if (!buf->mData) goto formatChanged;
+        uint32_t bytesPerFrame = (uint32_t)sizeof(float) * buf->mNumberChannels;
+        if (buf->mDataByteSize % bytesPerFrame) goto formatChanged;
+        uint32_t bufFrames = buf->mDataByteSize / bytesPerFrame;
+        if (!haveFrames) {
+            frames = bufFrames;
+            haveFrames = true;
+        } else if (bufFrames != frames) {
+            goto formatChanged;
+        }
+        totalChannels += buf->mNumberChannels;
+    }
+    if (!haveFrames || frames == 0 || totalChannels == 0) return noErr;
+
+    uint64_t start = ring->nextSample;
+    ring->nextSample += frames;
+    uint64_t host = time && (time->mFlags & kAudioTimeStampHostTimeValid)
+                         ? time->mHostTime : mach_absolute_time();
+
+    if (ring->right) {
+        if (totalChannels < 2) goto formatChanged;
+        const float *chPtr[2] = { NULL, NULL };
+        uint32_t chStride[2] = { 1, 1 };
+        uint32_t flat = 0;
+        for (uint32_t b = 0; b < input->mNumberBuffers && flat < 2; b++) {
+            const AudioBuffer *buf = &input->mBuffers[b];
+            const float *base = buf->mData;
+            for (uint32_t c = 0; c < buf->mNumberChannels && flat < 2; c++) {
+                chPtr[flat] = base + c;
+                chStride[flat] = buf->mNumberChannels;
+                flat++;
+            }
+        }
+        if (!chPtr[0] || !chPtr[1]) goto formatChanged;
+        writeChannel(ring, chPtr[0], chStride[0], frames, start, host);
+        writeChannel(ring->right, chPtr[1], chStride[1], frames, start, host);
+        return noErr;
+    }
+
+    if (totalChannels == 1 && input->mNumberBuffers == 1) {
+        writeChannel(ring, input->mBuffers[0].mData, 1, frames, start, host);
+        return noErr;
+    }
+
+    // Lock-free N-channel to mono downmix using a bounded stack buffer on the HAL thread.
+    float mixed[framesPerBlock];
+    const float invChannels = 1.0f / (float)totalChannels;
+    for (uint32_t offset = 0; offset < frames; offset += framesPerBlock) {
+        uint32_t count = frames - offset;
+        if (count > framesPerBlock) count = framesPerBlock;
+        memset(mixed, 0, sizeof(float) * count);
+        for (uint32_t b = 0; b < input->mNumberBuffers; b++) {
+            const AudioBuffer *buf = &input->mBuffers[b];
+            const uint32_t ch = buf->mNumberChannels;
+            if (!ch || !buf->mData) continue;
+            const float *src = (const float *)buf->mData + (size_t)offset * ch;
+            if (ch == 1) {
+                for (uint32_t i = 0; i < count; i++) mixed[i] += src[i];
+            } else {
+                for (uint32_t i = 0; i < count; i++) {
+                    float sum = 0.0f;
+                    const float *frame = src + (size_t)i * ch;
+                    for (uint32_t c = 0; c < ch; c++) sum += frame[c];
+                    mixed[i] += sum;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < count; i++) mixed[i] *= invChannels;
+        uint64_t chunkHost = host + (uint64_t)(offset * ring->ticksPerFrame);
+        writeChannel(ring, mixed, 1, count, start + offset, chunkHost);
+    }
+    return noErr;
+
+formatChanged:
+    atomic_store_explicit(&ring->formatChanged, true, memory_order_release);
+    return noErr;
+}
+
+OSStatus PatterInstallInputIOProc(AudioObjectID device, PatterAudioRing *ring, AudioDeviceIOProcID *outProc) {
+    return AudioDeviceCreateIOProcID(device, PatterInputCaptureIOProc, ring, outProc);
+}

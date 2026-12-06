@@ -29,6 +29,12 @@ struct AppearanceSettingsView: View {
                 Picker(l("Line limit", "最多行数"), selection: style.$lines) {
                     ForEach(2...4, id: \.self) { Text(verbatim: "\($0)").tag($0) }
                 }.pickerStyle(.segmented)
+                Picker(l("Simultaneous sources", "同屏多路字幕"), selection: style.$maxSources) {
+                    Text(verbatim: "2").tag(2)
+                    Text(verbatim: "3").tag(3)
+                    Text(verbatim: "4").tag(4)
+                    Text(l("All", "全部")).tag(0)
+                }.pickerStyle(.segmented)
                 Toggle(isOn: style.$showPrevious) {
                     SettingsLabel(title: l("Keep previous line", "保留上一句"),
                                   detail: l("Shown above the current line when three or more lines fit.", "行数为 3 行以上且空间足够时显示在当前句上方。"))

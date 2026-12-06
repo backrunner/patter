@@ -19,4 +19,8 @@ OSStatus PatterInstallIOProc(AudioObjectID device, PatterAudioRing *ring, AudioD
 OSStatus PatterCaptureIOProc(AudioObjectID device, const AudioTimeStamp *now,
                             const AudioBufferList *input, const AudioTimeStamp *time,
                             AudioBufferList *output, const AudioTimeStamp *outputTime, void *context);
+OSStatus PatterInstallInputIOProc(AudioObjectID device, PatterAudioRing *ring, AudioDeviceIOProcID *outProc);
+OSStatus PatterInputCaptureIOProc(AudioObjectID device, const AudioTimeStamp *now,
+                                  const AudioBufferList *input, const AudioTimeStamp *time,
+                                  AudioBufferList *output, const AudioTimeStamp *outputTime, void *context);
 uint64_t PatterProcessStart(int32_t pid);

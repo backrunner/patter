@@ -22,6 +22,14 @@ final class SpeakerTracker {
     private var states: [String: StreamingState] = [:]
     private var recent: [String] = []
 
+    var isLoaded: Bool { model != nil }
+
+    func evict() {
+        model = nil
+        states.removeAll()
+        recent.removeAll()
+    }
+
     func regions(audio: MLXArray, source: String, directory: URL) async throws -> [Region] {
         let model = try self.model ?? SortformerModel.fromModelDirectory(directory)
         self.model = model

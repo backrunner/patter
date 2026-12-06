@@ -129,6 +129,10 @@ struct QuickPanelView: View {
                 TranslationLanguagePicker(target: $state.target).labelsHidden().fixedSize().controlSize(.small)
                     .disabled(state.running)
             }
+            row(icon: "character.bubble", title: l("Native captions", "母语字幕")) {
+                Toggle(l("Native captions", "母语字幕"), isOn: $state.allowNativeLanguageCaptions).labelsHidden()
+                    .toggleStyle(.switch).controlSize(.mini).disabled(state.running)
+            }
             if model.browserActive {
                 row(icon: "globe.desk", title: l("Chrome tab captions", "Chrome 标签页字幕")) {
                     Button(l("Stop", "停止")) { BrowserIntegration.stopSessions() }.controlSize(.small)
@@ -144,7 +148,7 @@ struct QuickPanelView: View {
             .glassButtonStyle(prominent: true).controlSize(.large)
             .tint(state.running ? .red : .accentColor)
             .keyboardShortcut(.return, modifiers: .command)
-            .disabled(!state.running && !state.includeSystem && state.selected.isEmpty)
+            .disabled(!state.running && !state.hasSelectedSources)
             .padding(.top, 4)
         }
         .padding(8)
@@ -153,9 +157,9 @@ struct QuickPanelView: View {
 
     private var sourceSummary: String {
         if !state.active.isEmpty { return state.active.values.sorted().joined(separator: ", ") }
-        let names = state.selected.values.map(\.name).sorted()
+        let names = (state.selected.values.map(\.name) + state.selectedInputs.values.map(\.name)).sorted()
         if !names.isEmpty { return names.joined(separator: ", ") }
-        return state.includeSystem ? l("Apps as they start playing", "开始播放的应用") : l("Choose apps to caption", "选择要生成字幕的应用")
+        return state.includeSystem ? l("Apps as they start playing", "开始播放的应用") : l("Choose apps or audio inputs", "选择应用或音频输入")
     }
 
     // MARK: Caption window

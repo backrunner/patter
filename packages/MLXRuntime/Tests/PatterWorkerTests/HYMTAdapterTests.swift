@@ -1,3 +1,4 @@
+import MLX
 import XCTest
 @testable import PatterWorker
 
@@ -14,5 +15,169 @@ final class HYMTAdapterTests: XCTestCase {
         XCTAssertEqual(HYMTAdapter.language("fil")?.english, "Filipino")
         XCTAssertEqual(HYMTAdapter.language("zh-Hant")?.chinese, "繁体中文")
         XCTAssertThrowsError(try HYMTAdapter.prompt(source, target: "Swedish", source: nil))
+    }
+
+    func testHyMT3SupportsExpandedLanguagesAndOfficialPromptFormat() throws {
+        let source = "The library opens at nine tomorrow morning."
+        for expanded in ["Swedish", "Danish", "Finnish", "Greek", "Hungarian", "Romanian", "Norwegian", "Icelandic", "Swahili"] {
+            XCTAssertNotNil(HYMTAdapter.language(expanded, variant: .v3), "Missing \(expanded) in Hy-MT3")
+        }
+        let swedish = try HYMTAdapter.prompt(source, target: "Swedish", source: "English", variant: .v3)
+        XCTAssertTrue(swedish.hasPrefix("Translate the following text into Swedish."))
+        XCTAssertTrue(swedish.hasSuffix("\n\n" + source))
+        let chinese = try HYMTAdapter.prompt(source, target: "zh-Hans", source: "English", variant: .v3)
+        XCTAssertTrue(chinese.hasPrefix("将以下文本翻译为中文"))
+        XCTAssertTrue(HYMTAdapter.Variant.v3.addGenerationPrompt)
+        XCTAssertFalse(HYMTAdapter.Variant.v15.addGenerationPrompt)
+    }
+
+    func testNativeLanguageDetectionHandlesShortAndMixedUtterances() {
+        XCTAssertTrue(LanguageDetection.isPurelyLanguage("zh-Hans", detected: "Chinese", text: "好的。", names: ["Chinese"]))
+        XCTAssertTrue(LanguageDetection.isPurelyLanguage("zh-Hant", detected: "Chinese", text: "沒問題。", names: ["Chinese"]))
+        XCTAssertTrue(LanguageDetection.isPurelyLanguage("English", detected: "English", text: "Okay.", names: ["English"]))
+        XCTAssertTrue(LanguageDetection.isPurelyLanguage("Japanese", detected: "Japanese", text: "わかりました。", names: ["Japanese"]))
+        XCTAssertTrue(LanguageDetection.isPurelyLanguage("Korean", detected: "Korean", text: "알겠습니다.", names: ["Korean"]))
+        // Mixed speech must NOT be classified as purely native.
+        XCTAssertFalse(LanguageDetection.isPurelyLanguage("zh-Hans", detected: nil, text: "好的。The train leaves at noon.", names: ["Chinese", "English"]))
+        XCTAssertFalse(LanguageDetection.isPurelyLanguage("zh-Hans", detected: "English", text: "The train leaves at noon.", names: ["English"]))
+        XCTAssertFalse(LanguageDetection.isPurelyLanguage("English", detected: "Chinese", text: "图书馆明天九点开门。", names: ["Chinese"]))
+    }
+
+    func testHybridOverlapTrackReconstructionAlignsSpeakersAndUsesCleanSolo() {
+        let sr = 16_000
+        let total = 3 * sr // 0..1s spk1 solo, 1..2s overlap, 2..3s spk2 solo
+        var mono = [Float](repeating: 0, count: total)
+        var stem0 = [Float](repeating: 0, count: total) // deliberately swapped: stem0 = spk2, stem1 = spk1
+        var stem1 = [Float](repeating: 0, count: total)
+        for i in 0..<(2 * sr) { stem1[i] = 0.5 }
+        for i in sr..<(3 * sr) { stem0[i] = -0.4 }
+        for i in 0..<total { mono[i] = stem0[i] + stem1[i] }
+
+        let regions = [
+            SpeakerTracker.Region(start: 0.0, end: 1.0, speakers: [1]),
+            SpeakerTracker.Region(start: 1.0, end: 2.0, speakers: [1, 2]),
+            SpeakerTracker.Region(start: 2.0, end: 3.0, speakers: [2]),
+        ]
+        let tracks = MossFormer2Separator.reconstructTracks(mono: mono, stem0: stem0, stem1: stem1, regions: regions, sampleRate: sr)
+        XCTAssertEqual(tracks.count, 2)
+        XCTAssertEqual(tracks.map(\.speaker), [1, 2])
+        // Speaker 1 track should be cropped near [0..2.1s] and hold positive ~0.5 signal (from stem1 + solo mono)
+        XCTAssertLessThan(tracks[0].samples.count, total)
+        XCTAssertGreaterThan(tracks[0].samples[sr / 2], 0.45)
+        // Speaker 2 track should be cropped near [0.9..3.0s] and hold negative ~-0.4 signal (from stem0 + solo mono)
+        XCTAssertLessThan(tracks[1].samples.count, total)
+        XCTAssertLessThan(tracks[1].samples[tracks[1].samples.count - sr / 2], -0.35)
+    }
+
+    func testEnergyVerifiedSoloGatingPreventsFalseNegativeBleedAndCropping() {
+        let sr = 16_000
+        let total = sr * 4
+        // Both speakers actually talk across the full 0..4s (100% overlap),
+        // but Sortformer erroneously drops Speaker 2 after 1.8s and labels [1.8..4.0s] as solo Speaker 1.
+        let spk1: [Float] = (0..<total).map { 0.12 * sin(Float($0) * 0.08) }
+        let spk2: [Float] = (0..<total).map { 0.12 * sin(Float($0) * 0.17) }
+        let mono = zip(spk1, spk2).map(+)
+        let regions = [
+            SpeakerTracker.Region(start: 0.0, end: 1.8, speakers: [1, 2]),
+            SpeakerTracker.Region(start: 1.8, end: 4.0, speakers: [1]),
+        ]
+        let tracks = MossFormer2Separator.reconstructTracks(mono: mono, stem0: spk1, stem1: spk2, regions: regions, sampleRate: sr)
+        XCTAssertEqual(tracks.count, 2)
+        // Because stem1 stays active across [1.8..4.0s], Speaker 2 must NOT be cropped at 1.8s.
+        XCTAssertGreaterThan(tracks[1].end, 3.6)
+        XCTAssertEqual(tracks[0].samples.count, total)
+        XCTAssertEqual(tracks[1].samples.count, total)
+    }
+
+    func testMultiSpeakerOverlapIslandAndResamplingAndCalibration() throws {
+        let sr = 16_000
+        let total = sr * 6
+        // 3 staggered speakers: spk1 [0..2.5s], spk2 [1.5..4.5s], spk3 [3.5..6.0s]
+        let s1: [Float] = (0..<total).map { $0 < Int(2.5 * Double(sr)) ? 0.10 * sin(Float($0) * 0.05) : 0 }
+        let s2: [Float] = (0..<total).map { ($0 >= Int(1.5 * Double(sr)) && $0 < Int(4.5 * Double(sr))) ? 0.10 * sin(Float($0) * 0.11) : 0 }
+        let s3: [Float] = (0..<total).map { $0 >= Int(3.5 * Double(sr)) ? 0.10 * sin(Float($0) * 0.19) : 0 }
+        let mono = (0..<total).map { s1[$0] + s2[$0] + s3[$0] }
+        let regions = [
+            SpeakerTracker.Region(start: 0.0, end: 1.5, speakers: [1]),
+            SpeakerTracker.Region(start: 1.5, end: 2.5, speakers: [1, 2]),
+            SpeakerTracker.Region(start: 2.5, end: 3.5, speakers: [2]),
+            SpeakerTracker.Region(start: 3.5, end: 4.5, speakers: [2, 3]),
+            SpeakerTracker.Region(start: 4.5, end: 6.0, speakers: [3]),
+        ]
+        var windowCounts = [Int]()
+        let tracks = try MossFormer2Separator.reconstructMultiSpeakerTracks(
+            mono: mono,
+            regions: regions,
+            sampleRate: sr,
+            separateWindow: { window, count in
+                windowCounts.append(count)
+                return [window.map { $0 * 0.5 }, window.map { $0 * 0.5 }]
+            }
+        )
+        XCTAssertEqual(tracks.count, 3)
+        XCTAssertEqual(tracks.map(\.speaker), [1, 2, 3])
+        XCTAssertEqual(windowCounts, [2, 2]) // Each overlap island only needed 2-speaker separation
+
+        // Verify 3-speaker calibration & 16k <-> 8k resampling preserve length and low-frequency energy.
+        let lowFreq: [Float] = (0..<sr).map { 0.15 * sin(2.0 * Float.pi * 440.0 * Float($0) / Float(sr)) }
+        let roundTrip = MossFormer2Separator.upsample2x(MossFormer2Separator.downsample2x(lowFreq), targetCount: sr)
+        XCTAssertEqual(roundTrip.count, sr)
+        let cal = MossFormer2Separator.calibrateStems(
+            [s1.map { $0 * 2.0 }, s2.map { $0 * 0.5 }, s3.map { $0 * 3.0 }],
+            mixture: mono
+        )
+        XCTAssertEqual(cal.count, 3)
+        XCTAssertEqual(cal[0].count, total)
+    }
+
+    func testSpeakerIdentityResolverSplitsCollapsedTrackAndTracksUnlimitedSpeakers() {
+        let sr = 16_000
+        let resolver = SpeakerIdentityResolver(matchThreshold: 0.70, splitThreshold: 0.70)
+        // Construct a 5.3s track with two distinct voices separated by a 0.3s quiet pause at [2.5..2.8s].
+        let partA = [Float](repeating: 0.12, count: Int(2.5 * Double(sr)))
+        let pause = [Float](repeating: 0.0, count: Int(0.3 * Double(sr)))
+        let partB = [Float](repeating: -0.12, count: Int(2.5 * Double(sr)))
+        let combined = partA + pause + partB
+        let track = MossFormer2Separator.SeparatedTrack(
+            speaker: 1, start: 0.0, end: Double(combined.count) / Double(sr),
+            audio: MLXArray(combined), samples: combined
+        )
+        // Mock voiceprint: positive-mean burst -> [1, 0, 0, ...], negative-mean burst -> [0, 1, 0, ...].
+        let mockEmbed: ([Float]) -> [Float]? = { clip in
+            let mean = clip.reduce(0, +) / Float(max(1, clip.count))
+            var v = [Float](repeating: 0, count: 8)
+            if mean >= 0 { v[0] = 1.0 } else { v[1] = 1.0 }
+            return v
+        }
+        let split = resolver.splitCollapsedTrack(track, sampleRate: sr, embed: mockEmbed)
+        XCTAssertEqual(split.count, 2)
+        XCTAssertGreaterThan(split[0].end, 2.3)
+        XCTAssertLessThan(split[0].end, 2.9)
+
+        // Verify unlimited (> 4) persistent speaker registration across 6 orthogonal speakers.
+        var assigned = [Int]()
+        for spk in 0..<6 {
+            var v = [Float](repeating: 0, count: 8)
+            v[spk] = 1.0
+            assigned.append(resolver.resolveSpeaker(source: "meeting-1", embedding: v, hintSpeaker: (spk % 4) + 1))
+        }
+        XCTAssertEqual(assigned, [1, 2, 3, 4, 5, 6])
+        // Re-observing speaker 5 with a different diarizer hint must still map back to persistent ID 5.
+        var repeat5 = [Float](repeating: 0, count: 8)
+        repeat5[4] = 1.0
+        XCTAssertEqual(resolver.resolveSpeaker(source: "meeting-1", embedding: repeat5, hintSpeaker: 1), 5)
+
+        // Default splitThreshold (0.65) keeps continuous single-speaker tracks intact without false splits.
+        let defaultResolver = SpeakerIdentityResolver()
+        XCTAssertEqual(defaultResolver.splitThreshold, 0.65, accuracy: 1e-4)
+        let longTrack = MossFormer2Separator.SeparatedTrack(
+            speaker: 1, start: 0.0, end: 6.0,
+            audio: MLXArray([Float](repeating: 0.08, count: 6 * sr)),
+            samples: [Float](repeating: 0.08, count: 6 * sr)
+        )
+        let sameSpeaker = defaultResolver.splitCollapsedTrack(longTrack, sampleRate: sr) { _ in
+            [1.0, 0.0, 0.0, 0.0]
+        }
+        XCTAssertEqual(sameSpeaker.count, 1)
     }
 }

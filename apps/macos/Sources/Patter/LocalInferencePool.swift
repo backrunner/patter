@@ -6,12 +6,20 @@ struct LocalModelSetup: Equatable {
     let mt: URL?
     let diarizer: URL?
     let executable: URL
+    var draftMT: URL? = nil
     var vad: URL? = nil
+    var separator: URL? = nil
+    var separator3: URL? = nil
+    var voiceprint: URL? = nil
 
     static var selected: Self {
-        Self(asr: ModelLibrary.selectedURL(for: "asr"), mt: ModelLibrary.selectedURL(for: "mt"),
+        let primaryMT = ModelLibrary.selectedURL(for: "mt")
+        return Self(asr: ModelLibrary.selectedURL(for: "asr"), mt: primaryMT,
              diarizer: ModelLibrary.selectedDiarizer(),
-             executable: Bundle.main.bundleURL.appending(path: "Contents/Helpers/patter-mlx-worker"), vad: ModelLibrary.selectedVAD())
+             executable: Bundle.main.bundleURL.appending(path: "Contents/Helpers/patter-mlx-worker"),
+             draftMT: ModelLibrary.selectedDraftMT(primaryMT: primaryMT),
+             vad: ModelLibrary.selectedVAD(), separator: ModelLibrary.selectedSeparator(),
+             separator3: ModelLibrary.selectedSeparator3(), voiceprint: ModelLibrary.selectedVoiceprint())
     }
 }
 
@@ -49,7 +57,14 @@ final class LocalInferencePool: @unchecked Sendable {
     init(useService: Bool = false) {
         service = useService ? SharedInferenceClient() : nil
         let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: queue)
-        source.setEventHandler { [weak self] in self?.releaseForPressure() }
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            if self.pressure?.data.contains(.critical) == true || self.owners.isEmpty {
+                self.releaseForPressure()
+            } else if self.active == nil, let worker = self.worker {
+                worker.reclaim()
+            }
+        }
         source.resume()
         pressure = source
     }
@@ -110,7 +125,11 @@ final class LocalInferencePool: @unchecked Sendable {
         do {
             if configuration != job.setup { unload() }
             if worker == nil {
-                worker = try InferenceWorker(asr: job.setup.asr, mt: job.setup.mt, diarizer: job.setup.diarizer, vad: job.setup.vad, executable: job.setup.executable)
+                worker = try InferenceWorker(asr: job.setup.asr, mt: job.setup.mt, draftMT: job.setup.draftMT,
+                                             diarizer: job.setup.diarizer,
+                                             vad: job.setup.vad, separator: job.setup.separator,
+                                             separator3: job.setup.separator3, voiceprint: job.setup.voiceprint,
+                                             executable: job.setup.executable)
                 configuration = job.setup
             }
             job.operation(worker!) { reply in self.queue.async { self.finish(job, reply) } }

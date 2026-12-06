@@ -37,6 +37,8 @@ enum LiveFileBenchmark {
         let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
         var overrides = previous
         overrides["understoodLanguages"] = [String]()
+        overrides["nativeLanguage"] = target
+        overrides["allowNativeLanguageCaptions"] = true
         defaults.setVolatileDomain(overrides, forName: UserDefaults.argumentDomain)
         defer { defaults.setVolatileDomain(previous, forName: UserDefaults.argumentDomain) }
         let durations = try files.map { url in

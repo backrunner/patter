@@ -24,6 +24,7 @@ let package = Package(
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
                 .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
                 .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXNN", package: "mlx-swift"),
                 .product(name: "Tokenizers", package: "swift-transformers"),
             ]),
         .testTarget(name: "PatterWorkerTests", dependencies: ["PatterWorker"]),

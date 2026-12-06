@@ -10,6 +10,15 @@ struct LanguageSettingsView: View {
     var body: some View {
         Form {
             Section {
+                NativeLanguagePicker(nativeLanguage: $state.nativeLanguage)
+                Toggle(isOn: $state.allowNativeLanguageCaptions) {
+                    SettingsLabel(
+                        title: l("Allow captions for native language", "允许对母语内容产生字幕"),
+                        detail: state.allowNativeLanguageCaptions
+                            ? l("Native-language speech shows original captions and skips translation.", "母语内容直接显示原文字幕，不再执行翻译。")
+                            : l("Speech solely in your native language is hidden and never translated.", "纯母语内容不产生字幕，也不执行翻译。")
+                    )
+                }
                 TranslationLanguagePicker(target: $state.target)
                 LabeledContent {
                     Button(summary) { choosing = true }.lineLimit(1)

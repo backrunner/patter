@@ -180,4 +180,82 @@ final class CaptureKitTests: XCTestCase {
         XCTAssertFalse(first.matchesIdentity(pid: 42, start: 200, bundle: "test"))
         XCTAssertFalse(first.matchesIdentity(pid: 42, start: 100, bundle: "other"))
     }
+
+    func testMultiChannelInputIOProcDownmixAndStereoSplit() throws {
+        // 4-channel interleaved input -> mono downmix
+        let mono = try XCTUnwrap(PatterRingCreate(48_000, 3))
+        defer { PatterRingDestroy(mono) }
+        let interleaved4ch: [Float] = [
+            0.4, 0.8, 0.2, 0.6,   // mean = 0.5
+            -0.4, 0.0, 0.4, 0.8,  // mean = 0.2
+        ]
+        interleaved4ch.withUnsafeBytes { bytes in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 4, mDataByteSize: UInt32(bytes.count),
+                                      mData: UnsafeMutableRawPointer(mutating: bytes.baseAddress))
+            )
+            XCTAssertEqual(PatterInputCaptureIOProc(0, nil, &list, nil, nil, nil, UnsafeMutableRawPointer(mono)), noErr)
+        }
+        let downmixed = read(mono)
+        XCTAssertEqual(downmixed.samples.count, 2)
+        XCTAssertEqual(downmixed.samples[0], 0.5, accuracy: 1e-5)
+        XCTAssertEqual(downmixed.samples[1], 0.2, accuracy: 1e-5)
+        XCTAssertFalse(PatterRingFormatChanged(mono))
+
+        // 4-channel planar input -> mono downmix AND stereo ch0/ch1 extraction
+        let planarMono = try XCTUnwrap(PatterRingCreate(48_000, 3))
+        let planarStereo = try XCTUnwrap(PatterStereoRingCreate(48_000, 3))
+        defer { PatterRingDestroy(planarMono); PatterRingDestroy(planarStereo) }
+        let ch0: [Float] = [0.2, 0.6]
+        let ch1: [Float] = [-0.2, -0.6]
+        let ch2: [Float] = [0.4, 0.0]
+        let ch3: [Float] = [0.0, 0.8]
+        let buffers = AudioBufferList.allocate(maximumBuffers: 4)
+        defer { UnsafeMutableRawPointer(buffers.unsafeMutablePointer).deallocate() }
+        buffers.unsafeMutablePointer.pointee.mNumberBuffers = 4
+        ch0.withUnsafeBytes { b0 in
+            ch1.withUnsafeBytes { b1 in
+                ch2.withUnsafeBytes { b2 in
+                    ch3.withUnsafeBytes { b3 in
+                        for (idx, b) in [b0, b1, b2, b3].enumerated() {
+                            buffers[idx] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(b.count),
+                                                       mData: UnsafeMutableRawPointer(mutating: b.baseAddress))
+                        }
+                        XCTAssertEqual(PatterInputCaptureIOProc(0, nil, buffers.unsafePointer, nil, nil, nil, UnsafeMutableRawPointer(planarMono)), noErr)
+                        XCTAssertEqual(PatterInputCaptureIOProc(0, nil, buffers.unsafePointer, nil, nil, nil, UnsafeMutableRawPointer(planarStereo)), noErr)
+                    }
+                }
+            }
+        }
+        let pm = read(planarMono)
+        XCTAssertEqual(pm.samples.count, 2)
+        XCTAssertEqual(pm.samples[0], 0.1, accuracy: 1e-5)
+        XCTAssertEqual(pm.samples[1], 0.2, accuracy: 1e-5)
+        let right = try XCTUnwrap(PatterRingChannel(planarStereo, 1))
+        XCTAssertEqual(read(planarStereo).samples, ch0)
+        XCTAssertEqual(read(right).samples, ch1)
+        XCTAssertFalse(PatterRingFormatChanged(planarStereo))
+
+        // Mono buffer into stereo split ring flags formatChanged
+        let badStereo = try XCTUnwrap(PatterStereoRingCreate(48_000, 2))
+        defer { PatterRingDestroy(badStereo) }
+        var oneCh: [Float] = [0.5, 0.25]
+        oneCh.withUnsafeMutableBytes { bytes in
+            var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 1,
+                mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress))
+            XCTAssertEqual(PatterInputCaptureIOProc(0, nil, &list, nil, nil, nil, UnsafeMutableRawPointer(badStereo)), noErr)
+        }
+        XCTAssertTrue(PatterRingFormatChanged(badStereo))
+    }
+
+    func testAudioInputCatalogEnumeratesSafely() throws {
+        let devices = try AudioInputCatalog.devices()
+        for device in devices {
+            XCTAssertFalse(device.uid.isEmpty)
+            XCTAssertFalse(device.name.isEmpty)
+            XCTAssertGreaterThan(device.channelCount, 0)
+            XCTAssertGreaterThanOrEqual(device.sampleRate, 8000)
+        }
+    }
 }

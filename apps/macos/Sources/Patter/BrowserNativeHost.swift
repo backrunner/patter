@@ -232,7 +232,8 @@ final class BrowserNativeHost {
         }
     }
     private func original(_ response: InferenceResult, request: BrowserMessage) {
-        guard busy?.id == request.id, let text = response.text, !text.isEmpty, permitted else { return }
+        guard response.stage == nil || response.stage == "original",
+              busy?.id == request.id, let text = response.text, !text.isEmpty, permitted else { return }
         saveCaption(response, request: request)
         position?.sentOriginal = true
         reply(["event":"original", "id":request.id, "session":request.session, "tab":request.tab, "text":text])

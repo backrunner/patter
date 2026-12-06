@@ -44,6 +44,8 @@ def install(model, root):
                         raise ValueError(f"Size mismatch: {name}")
             if target.stat().st_size != item["size"] or digest.hexdigest() != item["sha256"]:
                 raise ValueError(f"Verification failed: {name}")
+        if adapter := model.get("adapter"):
+            (staging / "patter-translation-adapter").write_text(adapter, encoding="utf-8")
         os.rename(staging, destination)
         print(f"Installed: {destination}")
 

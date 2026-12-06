@@ -37,6 +37,11 @@ enum HubModels {
     static func isHYMT(_ model: ModelPreset) -> Bool {
         model.hubRepository == hyMTRepository && model.revision == hyMTRevision
     }
+    static func isHYMT3(_ model: ModelPreset) -> Bool {
+        if model.adapter == "hy-mt3" { return true }
+        guard model.kind == "mt", let repo = model.hubRepository?.lowercased() else { return false }
+        return repo.contains("hy-mt3") || repo.contains("hymt3")
+    }
 
     struct Metadata: Decodable {
         let sha: String

@@ -41,25 +41,41 @@ final class RoutedInferenceWorker {
          pool: LocalInferencePool = .shared) {
         self.route = route
         self.pool = pool
+        let root = asr.deletingLastPathComponent()
         model = LocalModelSetup(asr: asr, mt: mt, diarizer: diarizer, executable: executable,
-                                vad: ModelLibrary.selectedVAD(in: asr.deletingLastPathComponent()))
+                                draftMT: ModelLibrary.selectedDraftMT(in: root, primaryMT: mt),
+                                vad: ModelLibrary.selectedVAD(in: root),
+                                separator: ModelLibrary.selectedSeparator(in: root),
+                                separator3: ModelLibrary.selectedSeparator3(in: root),
+                                voiceprint: ModelLibrary.selectedVoiceprint(in: root))
     }
-    func run(samples: [Float], target: String?, sourceID: String? = nil, cacheScope:String? = nil, isDraft:Bool = false, route override: InferenceRoute? = nil,
+    func run(samples: [Float], target: String?, nativeLanguage: String? = nil, allowNativeCaptions: Bool? = nil,
+             sourceID: String? = nil, cacheScope: String? = nil, isDraft: Bool = false, route override: InferenceRoute? = nil,
              original: ((InferenceResult) -> Void)? = nil, completion: @escaping (Result<InferenceResult, Error>) -> Void) {
         let selected = override ?? route
-        let understood = UserDefaults.standard.stringArray(forKey:"understoodLanguages") ?? []
+        let understood = UserDefaults.standard.stringArray(forKey: "understoodLanguages") ?? []
+        let effectiveNative = nativeLanguage ?? PatterLanguages.effectiveNativeLanguage
+        let effectiveAllowNative = allowNativeCaptions ?? PatterLanguages.allowNativeLanguageCaptions
+        let effectiveUnderstood = effectiveNative.isEmpty ? understood : understood + [effectiveNative]
         lock.withLock {
             guard !stopped else { completion(.failure(CancellationError())); return }
             task = Task {
                 do {
                     var result: InferenceResult
                     if let remote = selected.asr {
-                        result = try await remote.transcribe(samples, sourceID:sourceID)
+                        result = try await remote.transcribe(samples, sourceID: sourceID)
                     } else {
                         let combined = selected.mt == nil
-                        let input = LocalInferenceInput(pcm16Base64: InferencePCM.encode(samples).base64EncodedString(),
-                            targetLanguage: combined ? target : nil, sourceID: sourceID, cacheScope: cacheScope,
-                            isDraft: isDraft, skipLanguages: understood)
+                        let input = LocalInferenceInput(
+                            pcm16Base64: InferencePCM.encode(samples).base64EncodedString(),
+                            targetLanguage: combined ? target : nil,
+                            nativeLanguage: effectiveNative.isEmpty ? nil : effectiveNative,
+                            allowNativeCaptions: effectiveAllowNative,
+                            sourceID: sourceID,
+                            cacheScope: cacheScope,
+                            isDraft: isDraft,
+                            skipLanguages: understood
+                        )
                         result = try await pool.perform(input, owner: owner, setup: model, original: combined ? original : nil)
                         if combined {
                             try Task.checkCancellation()
@@ -68,7 +84,29 @@ final class RoutedInferenceWorker {
                         }
                     }
                     try Task.checkCancellation()
-                    if let text = result.text, !text.isEmpty, let target, Self.shouldSkip(result, target:target, understood:understood) {
+                    if !effectiveNative.isEmpty {
+                        if let policyResult = Self.applyNativePolicy(result, native: effectiveNative,
+                                                                     allowNativeCaptions: effectiveAllowNative,
+                                                                     target: target) {
+                            completion(.success(policyResult))
+                            return
+                        }
+                        if !effectiveAllowNative, var turns = result.speakerTurns, !turns.isEmpty {
+                            turns.removeAll { turn in
+                                let speech = InferenceResult(id: result.id, text: turn.text,
+                                                             language: turn.language, languages: turn.languages)
+                                return Self.isPurelyLanguage(effectiveNative, in: speech)
+                            }
+                            if turns.isEmpty {
+                                completion(.success(InferenceResult(id: result.id, text: "")))
+                                return
+                            }
+                            result.speakerTurns = turns
+                            result.text = turns.map(\.text).joined(separator: "\n")
+                        }
+                    }
+                    if let text = result.text, !text.isEmpty, let target,
+                       Self.shouldSkip(result, target: target, understood: effectiveUnderstood) {
                         result.displayUnderstood(in: TranslationTarget(target))
                     } else if let text = result.text, !text.isEmpty, let target {
                         original?(result)
@@ -90,16 +128,17 @@ final class RoutedInferenceWorker {
                                     }
                                     let speech = InferenceResult(id: result.id, text: turn.text,
                                                                  language: turn.language, languages: turn.languages)
-                                    if Self.shouldSkip(speech, target: target, understood: understood) {
+                                    let isNativeTurn = !effectiveNative.isEmpty && Self.isPurelyLanguage(effectiveNative, in: speech)
+                                    if isNativeTurn || Self.shouldSkip(speech, target: target, understood: effectiveUnderstood) {
                                         turns[index].displayUnderstood(in: destination)
                                     } else {
-                                        turns[index].translation = try await translate(turn.text, to:target, speech:speech,
-                                                                                     understood:understood, endpoint:selected.mt)
+                                        turns[index].translation = try await translate(turn.text, to: target, speech: speech,
+                                                                                     understood: effectiveUnderstood, endpoint: selected.mt)
                                     }
                                 }
                             } else {
-                                result.translation = try await translate(text, to:target, speech:result,
-                                                                         understood:understood, endpoint:selected.mt)
+                                result.translation = try await translate(text, to: target, speech: result,
+                                                                         understood: effectiveUnderstood, endpoint: selected.mt)
                             }
                         } catch { result.translationError = error.localizedDescription }
                     }
@@ -167,6 +206,69 @@ final class RoutedInferenceWorker {
         let observed = (result.languages ?? []) + (result.language.map { [$0] } ?? [])
         let known = Set((understood + [target]).map(languageName))
         return observed.contains { !known.contains(languageName($0)) }
+    }
+
+    static func isPurelyLanguage(_ language: String, in result: InferenceResult) -> Bool {
+        guard let raw = result.text else { return false }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let expected = languageName(language)
+        let observed = Set((result.languages ?? []).map(languageName))
+        if !observed.isEmpty && !observed.isSubset(of: [expected]) { return false }
+        if let detected = result.language, languageName(detected) != expected { return false }
+        let latin = trimmed.range(of: #"\p{Latin}{2,}"#, options: .regularExpression) != nil
+        let nonLatin = trimmed.range(of: #"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}\p{Cyrillic}\p{Arabic}]"#, options: .regularExpression) != nil
+        if latin && nonLatin { return false }
+        if expected == "chinese" {
+            let hasHan = trimmed.range(of: #"\p{sc=Han}"#, options: .regularExpression) != nil
+            let hasKanaOrHangul = trimmed.range(of: #"[\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}]"#, options: .regularExpression) != nil
+            let hasOtherLetters = trimmed.range(of: #"[\p{L}&&[^\p{Han}]]"#, options: .regularExpression) != nil
+            if hasHan && !hasKanaOrHangul && !hasOtherLetters {
+                if let detected = result.language, languageName(detected) == "chinese" { return true }
+                let detector = NLLanguageRecognizer()
+                detector.processString(trimmed)
+                if let best = detector.languageHypotheses(withMaximum: 1).first, best.value >= 0.80,
+                   languageName(best.key.rawValue) == "chinese" { return true }
+            }
+            return false
+        }
+        if expected == "japanese" {
+            let hasKana = trimmed.range(of: #"[\p{sc=Hiragana}\p{sc=Katakana}]"#, options: .regularExpression) != nil
+            let hasOther = trimmed.range(of: #"[\p{L}&&[^\p{Han}\p{sc=Hiragana}\p{sc=Katakana}]]"#, options: .regularExpression) != nil
+            if hasKana && !hasOther { return true }
+        }
+        if expected == "korean" {
+            let hasHangul = trimmed.range(of: #"\p{sc=Hangul}"#, options: .regularExpression) != nil
+            let hasOther = trimmed.range(of: #"[\p{L}&&[^\p{sc=Hangul}]]"#, options: .regularExpression) != nil
+            if hasHangul && !hasOther { return true }
+        }
+        let detector = NLLanguageRecognizer()
+        detector.processString(trimmed)
+        let best = detector.languageHypotheses(withMaximum: 1).first
+        if let detected = result.language, languageName(detected) == expected {
+            if let best, best.value >= 0.80 { return languageName(best.key.rawValue) == expected }
+            return trimmed.contains(where: \.isLetter)
+        }
+        if let best, best.value >= 0.85, languageName(best.key.rawValue) == expected {
+            return observed.isEmpty || observed == [expected]
+        }
+        return false
+    }
+
+    static func applyNativePolicy(_ result: InferenceResult, native: String, allowNativeCaptions: Bool,
+                                  target: String?) -> InferenceResult? {
+        guard result.speakerTurns == nil || result.speakerTurns?.isEmpty == true else { return nil }
+        guard isPurelyLanguage(native, in: result) else { return nil }
+        if !allowNativeCaptions { return InferenceResult(id: result.id, text: "") }
+        var output = result
+        output.translation = nil
+        let displayTarget = TranslationTarget((target?.isEmpty == false) ? target! : native)
+        if displayTarget.script != nil {
+            output.displayUnderstood(in: displayTarget)
+        } else {
+            output.displayUnderstood(in: TranslationTarget(native))
+        }
+        return output
     }
 }
 
