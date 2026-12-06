@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="apps/macos/Resources/Patter.png" alt="Patter App Icon" width="120" height="120" />
+<img src="apps/macos/Resources/Assets/Patter.png" alt="Patter App Icon" width="120" height="120" />
 
 # Patter
 
@@ -91,8 +91,15 @@ Patter is a native macOS menu bar application built with **Swift**, **Rust**, an
 The first build downloads pinned Rust and SwiftPM dependencies and packages the macOS app bundle together with the MLX worker, Rust inference host, Chrome extension, and vector-rendered app icons:
 
 ```sh
+# Build release bundle into dist/Patter.app
 ./scripts/build-app release
 open dist/Patter.app
+
+# Build & install development bundle into /Applications/Patter (Dev).app
+./scripts/build-dev
+
+# Clean all Rust, Swift, Xcode, and dist build artifacts
+./scripts/clean
 ```
 
 > Development bundles use ad hoc signing by default (override with `PATTER_SIGN_ID`).
@@ -126,20 +133,24 @@ Enable optional global hotkeys in **Screen Translation**:
 
 ## Models
 
-Built-in models are downloaded on demand to `~/Library/Application Support/Patter/Models` with pinned commits and SHA-256 verification. The default 4-bit pair (`Qwen3-ASR-0.6B-4bit` + `Qwen2.5-1.5B-Instruct-4bit`) totals **~1.59 GB**.
+Built-in models are downloaded on demand to `~/Library/Application Support/Patter/Models` with pinned commits and SHA-256 verification. The recommended default 4-bit pair (`Qwen3-ASR-0.6B-4bit` + `Hy-MT3-1.8B-MLX-4bit`) totals **~1.76 GB**.
 
-| Role | Model | Size | Notes | Upstream License |
-| :--- | :--- | ---: | :--- | :--- |
-| **ASR** *(default)* | `Qwen3-ASR-0.6B-4bit` | ~713 MB | Fast local multilingual transcription | Apache-2.0 |
-| **ASR** *(optional)* | `Qwen3-ASR-1.7B-4bit` | ~1.61 GB | Higher capacity ASR alternative | Apache-2.0 |
-| **Translation** *(default)* | `Qwen2.5-1.5B-Instruct-4bit` | ~880 MB | Fast local subtitle &amp; text translation | Apache-2.0 |
-| **Translation** *(optional)* | `Qwen2.5-3B-Instruct-4bit` | ~1.75 GB | Larger translation alternative | Qwen Research *(non-commercial)* |
-| **Diarization** *(optional)* | `diar_streaming_sortformer_4spk-v2.1-fp16` | ~236 MB | Up to 4 speakers + overlap markers | NVIDIA Open Model |
+| Role | Model Family | Quantizations &amp; Size | Notes | Upstream License |
+| :--- | :--- | :--- | :--- | :--- |
+| **ASR** *(lightweight)* | `Qwen3-ASR-0.6B` | `4-bit` (~713 MB) · `8-bit` (~1.01 GB) | Fast local multilingual transcription | Apache-2.0 |
+| **ASR** *(high accuracy)* | `Qwen3-ASR-1.7B` | `4-bit` (~1.61 GB) · `8-bit` (~2.47 GB) | Higher capacity ASR for accents &amp; code-switching | Apache-2.0 |
+| **Translation** *(recommended)* | `Hy-MT3-1.8B` | `4-bit` (~1.04 GB) · `8-bit` (~1.91 GB) | Dedicated 102-language translator with compiled MLX kernels &amp; batched decode | Apache-2.0 |
+| **Translation** *(high accuracy)* | `Hy-MT3-7B` | `4-bit` (~4.36 GB) · `8-bit` (~7.99 GB) | Flagship 102-language translator (auto-pairs with 1.8B live draft on ≥24 GB Macs) | Apache-2.0 |
+| **Translation** *(general LLM)* | `Qwen3-1.7B` | `4-bit` (~984 MB) · `8-bit` (~1.84 GB) | Lightweight Qwen3 general alternative (non-thinking mode) | Apache-2.0 |
+| **Translation** *(general LLM)* | `Qwen3-4B-Instruct-2507` | `4-bit` (~2.28 GB) · `8-bit` (~4.29 GB) | Higher-capacity Qwen3 general alternative | Apache-2.0 |
+| **Diarization** *(optional)* | `diar_streaming_sortformer_4spk-v2.1-fp16` | `FP16` (~236 MB) | Up to 4 speakers + overlap markers | NVIDIA Open Model |
+| **Separation** *(optional)* | `MossFormer2-SS-16K` / `MossFormer2-SS-3SPK-8K` | `FP32` (~223 / 224 MB) | Overlapping speech separation (2–4 speakers) | Apache-2.0 |
+| **Voiceprint** *(optional)* | `CAM++-ZH-EN-16K` | `FP16` (~14 MB) | Bilingual speaker refinement &amp; persistent IDs | Apache-2.0 |
 | **Speech Gate** *(optional)* | `Silero VAD` | ~2.2 MB | Filters non-speech audio before ASR | MIT |
 
 ### Importing Custom Hugging Face Models
 
-In **Settings → Models**, enter a Hugging Face repo ID, model URL, pinned `owner/model@revision`, or `/tree/` URL. Patter inspects the model architecture, weight shards, tokenizer, and digests, downloads and verifies files, and trial-loads the snapshot in an isolated MLX worker before adding it to your library. Read tokens for gated repositories stay in memory only. Verified custom imports include dedicated translation models such as **HY-MT1.5**.
+In **Settings → Models**, enter a Hugging Face repo ID, model URL, pinned `owner/model@revision`, or `/tree/` URL. Patter inspects the model architecture, weight shards, tokenizer, and digests, downloads and verifies files, and trial-loads the snapshot in an isolated MLX worker before adding it to your library. Read tokens for gated repositories stay in memory only. Dedicated translation models such as the **Hy-MT3** family are recommended first; general models starting from **Qwen3** are supported with non-thinking mode enabled automatically.
 
 ---
 
@@ -180,15 +191,15 @@ flowchart LR
 
 | Path | Language | Responsibility |
 | :--- | :--- | :--- |
-| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | Menu bar UI, floating `NSPanel` overlay, settings, transcripts, screen OCR &amp; AX selection |
-| [`packages/CaptureKit`](packages/CaptureKit) | Swift + Core Audio | Process audio enumeration, private Core Audio taps, bounded ring buffers |
+| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | Organized by domain (`App`, `Captions`, `Inference`, `Models`, `Screen`, `Browser`, `Transcript`, `Settings`, `Benchmarks`) |
+| [`packages/CaptureKit`](packages/CaptureKit) | Swift + Core Audio | Process audio enumeration, hardware/virtual audio inputs, private Core Audio taps, bounded ring buffers |
 | [`packages/LanguageKit`](packages/LanguageKit) | Swift | Target language normalization, Simplified/Traditional Chinese conversion, skip-translation logic |
-| [`packages/MLXRuntime`](packages/MLXRuntime) | Swift + MLX | Isolated `patter-mlx-worker` executing ASR, MT, Sortformer diarization, and Silero VAD |
+| [`packages/MLXRuntime`](packages/MLXRuntime) | Swift + MLX | Isolated `patter-mlx-worker` (`Core`, `ASR`, `Translation`, `Audio`), `models.json`, and worker scripts |
 | [`crates/patter-core`](crates/patter-core) | Rust | C-ABI core engine: session state machine, source policy, segmentation, scheduling |
 | [`crates/patter-host`](crates/patter-host) | Rust | TLS/HTTP LAN inference host with one-time pairing and OpenAI-compatible routes |
 | [`extensions/chrome`](extensions/chrome) | JavaScript (MV3) | Chrome tab audio capture, webpage DOM segmenter, and native messaging bridge |
-| [`scripts`](scripts) | Shell / Swift | Release/debug app bundler (`build-app`) and vector icon renderer (`render-icon`) |
-| [`bench`](bench) | Python / Swift | Replay smoke tests, live file tests, screen OCR tests, and multi-hour stability benchmarks |
+| [`scripts`](scripts) | Shell / Swift | App bundler (`build-app`), Dev installer (`build-dev`), artifact cleaner (`clean`), and icon renderer (`render-icon`) |
+| [`bench`](bench) | Python / Swift | Categorized benchmarks (`audio/`, `translation/`, `session/`, `ui/`, `lib/`) |
 
 ---
 
@@ -206,17 +217,18 @@ swift test -c release --package-path packages/CaptureKit
 swift test -c release -Xlinker "-L$PWD/target/release"
 
 # End-to-end benchmarks
-./bench/replay-smoke
-./bench/live-files
-./bench/screen-image
-./bench/long-session --smoke
+./bench/audio/replay-smoke
+./bench/audio/live-files
+./bench/ui/screen-image
+./bench/session/long-session --smoke
+./bench/translation/hy-mt3-bench
 ```
 
 Additional probes:
 
-- **2-hour stability soak**: `./bench/long-session --hours 2 --output /tmp/patter-two-hour` validates dual-source isolation, idle worker unloading, memory trends, and independent track cancellation in real time.
-- **Screen static-frame caching**: `./bench/screen-image dist/Patter.app --test-window 61` (macOS 14.4+) measures repeated translation counts on static frames using a synthetic test window.
-- **Controlled system audio probe**: see [`bench/CaptureProbe/README.md`](bench/CaptureProbe/README.md).
+- **2-hour stability soak**: `./bench/session/long-session --hours 2 --output /tmp/patter-two-hour` validates dual-source isolation, idle worker unloading, memory trends, and independent track cancellation in real time.
+- **Screen static-frame caching**: `./bench/ui/screen-image dist/Patter.app --test-window 61` (macOS 14.4+) measures repeated translation counts on static frames using a synthetic test window.
+- **Controlled system audio probe**: see [`bench/audio/CaptureProbe/README.md`](bench/audio/CaptureProbe/README.md).
 
 ---
 
@@ -224,4 +236,4 @@ Additional probes:
 
 Patter's source code is licensed under the **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)**.
 
-> **Note on ML Models:** Patter does not bundle model weights in this repository or its app bundle. Pre-configured and custom models are downloaded separately from Hugging Face at runtime and remain subject to their respective upstream licenses (for example, Apache-2.0 for Qwen3-ASR / Qwen2.5-1.5B, MIT for Silero VAD, NVIDIA Open Model License for Sortformer, and Qwen Research License for Qwen2.5-3B).
+> **Note on ML Models:** Patter does not bundle model weights in this repository or its app bundle. Pre-configured and custom models are downloaded separately from Hugging Face at runtime and remain subject to their respective upstream licenses (for example, Apache-2.0 for Qwen3-ASR, Hy-MT3, Qwen3, MossFormer2, and CAM++, MIT for Silero VAD, and NVIDIA Open Model License for Sortformer).

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="apps/macos/Resources/Patter.png" alt="Patter 应用图标" width="120" height="120" />
+<img src="apps/macos/Resources/Assets/Patter.png" alt="Patter 应用图标" width="120" height="120" />
 
 # Patter
 
@@ -91,8 +91,15 @@ Patter 是一款基于 **Swift**、**Rust** 与 **MLX** 打造的 Apple Silicon 
 首次构建会自动下载已锁定版本的 Rust 与 SwiftPM 依赖，并打包生成包含 MLX worker、Rust 推理主机、Chrome 扩展与矢量图标的 macOS 应用包：
 
 ```sh
+# 构建正式包至 dist/Patter.app
 ./scripts/build-app release
 open dist/Patter.app
+
+# 构建开发版并安装至 /Applications/Patter (Dev).app
+./scripts/build-dev
+
+# 清理工作区全部 Rust / Swift / Xcode / dist 构建产物
+./scripts/clean
 ```
 
 > 开发包默认采用 ad hoc 签名（可通过环境变量 `PATTER_SIGN_ID` 指定签名身份）。
@@ -126,20 +133,24 @@ open dist/Patter.app
 
 ## 模型说明
 
-内置模型按需下载至 `~/Library/Application Support/Patter/Models`，所有文件均锁定 commit 并执行 SHA-256 校验。默认的 4-bit 组合（`Qwen3-ASR-0.6B-4bit` + `Qwen2.5-1.5B-Instruct-4bit`）共约 **1.59 GB**。
+内置模型按需下载至 `~/Library/Application Support/Patter/Models`，所有文件均锁定 commit 并执行 SHA-256 校验。推荐的默认 4-bit 组合（`Qwen3-ASR-0.6B-4bit` + `Hy-MT3-1.8B-MLX-4bit`）共约 **1.76 GB**。
 
-| 用途 | 模型名称 | 大小 | 说明 | 上游模型协议 |
-| :--- | :--- | ---: | :--- | :--- |
-| **听写** *（默认）* | `Qwen3-ASR-0.6B-4bit` | ~713 MB | 轻量高速本地多语种语音识别 | Apache-2.0 |
-| **听写** *（可选）* | `Qwen3-ASR-1.7B-4bit` | ~1.61 GB | 更大参数量的语音识别备选 | Apache-2.0 |
-| **翻译** *（默认）* | `Qwen2.5-1.5B-Instruct-4bit` | ~880 MB | 轻量快速的本地字幕与文本翻译 | Apache-2.0 |
-| **翻译** *（可选）* | `Qwen2.5-3B-Instruct-4bit` | ~1.75 GB | 更大参数量的翻译备选 | Qwen Research *（非商业）* |
-| **说话人区分** *（可选）* | `diar_streaming_sortformer_4spk-v2.1-fp16` | ~236 MB | 最多区分 4 位说话人并标记重叠 | NVIDIA Open Model |
+| 用途 | 模型系列 | 可选量化与大小 | 说明 | 上游模型协议 |
+| :--- | :--- | :--- | :--- | :--- |
+| **听写** *（轻量极速）* | `Qwen3-ASR-0.6B` | `4-bit` (~713 MB) · `8-bit` (~1.01 GB) | 轻量高速本地多语种语音识别 | Apache-2.0 |
+| **听写** *（高精度）* | `Qwen3-ASR-1.7B` | `4-bit` (~1.61 GB) · `8-bit` (~2.47 GB) | 更大参数量语音识别，对口音与混说更稳健 | Apache-2.0 |
+| **翻译** *（首选推荐）* | `Hy-MT3-1.8B` | `4-bit` (~1.04 GB) · `8-bit` (~1.91 GB) | 专为翻译优化的 102 语种模型，内置编译期 MLX 算子与批量解码加速 | Apache-2.0 |
+| **翻译** *（高精度推荐）* | `Hy-MT3-7B` | `4-bit` (~4.36 GB) · `8-bit` (~7.99 GB) | 旗舰 102 语种专用翻译（≥24 GB Mac 自动搭配 1.8B 实时草稿） | Apache-2.0 |
+| **翻译** *（Qwen3 通用）* | `Qwen3-1.7B` | `4-bit` (~984 MB) · `8-bit` (~1.84 GB) | 轻量 Qwen3 通用模型备选（自动关闭思考模式） | Apache-2.0 |
+| **翻译** *（Qwen3 通用）* | `Qwen3-4B-Instruct-2507` | `4-bit` (~2.28 GB) · `8-bit` (~4.29 GB) | 更高容量 Qwen3 通用模型备选 | Apache-2.0 |
+| **说话人区分** *（可选）* | `diar_streaming_sortformer_4spk-v2.1-fp16` | `FP16` (~236 MB) | 最多区分 4 位说话人并标记重叠 | NVIDIA Open Model |
+| **重叠语音分离** *（可选）* | `MossFormer2-SS-16K` / `MossFormer2-SS-3SPK-8K` | `FP32` (~223 / 224 MB) | 2–4 人同时叠声语音分离 | Apache-2.0 |
+| **声纹精分** *（可选）* | `CAM++-ZH-EN-16K` | `FP16` (~14 MB) | 中英声纹拆分与长会话稳定说话人编号 | Apache-2.0 |
 | **语音检测** *（可选）* | `Silero VAD` | ~2.2 MB | 在听写前过滤非语音片段 | MIT |
 
 ### 导入 Hugging Face 自定义模型
 
-在「设置 → 模型」中输入仓库名、模型页链接、带版本的 `owner/model@revision` 或 `/tree/` 链接。应用会自动核对架构、权重分片、分词器与文件摘要，并在独立 MLX 进程中试加载通过后纳入模型库。受限或私有仓库可填写读取令牌，令牌仅保留在当次内存操作中。已验证支持导入专用翻译模型（如 **HY-MT1.5**）。
+在「设置 → 模型」中输入仓库名、模型页链接、带版本的 `owner/model@revision` 或 `/tree/` 链接。应用会自动核对架构、权重分片、分词器与文件摘要，并在独立 MLX 进程中试加载通过后纳入模型库。受限或私有仓库可填写读取令牌，令牌仅保留在当次内存操作中。翻译任务优先推荐 **Hy-MT3** 等专用翻译模型；若使用通用模型，建议最低选用 **Qwen3** 系列（应用会自动关闭思考输出）。
 
 ---
 
@@ -180,15 +191,15 @@ flowchart LR
 
 | 路径 | 技术栈 | 职责 |
 | :--- | :--- | :--- |
-| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | 菜单栏与快捷面板、悬浮字幕 `NSPanel`、设置、长稿、屏幕 OCR 与划词翻译 |
-| [`packages/CaptureKit`](packages/CaptureKit) | Swift + Core Audio | 音频进程枚举、私有 Core Audio tap、有界环形缓冲 |
+| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | 按职责分模块组织（`App`、`Captions`、`Inference`、`Models`、`Screen`、`Browser`、`Transcript`、`Settings`、`Benchmarks`） |
+| [`packages/CaptureKit`](packages/CaptureKit) | Swift + Core Audio | 音频进程枚举、硬件/虚拟音频输入、私有 Core Audio tap 与有界环形缓冲 |
 | [`packages/LanguageKit`](packages/LanguageKit) | Swift | 目标语种规范化、简繁字形转换、已懂语种跳译决策 |
-| [`packages/MLXRuntime`](packages/MLXRuntime) | Swift + MLX | 独立 `patter-mlx-worker`，执行 ASR、翻译、Sortformer 与 Silero VAD |
+| [`packages/MLXRuntime`](packages/MLXRuntime) | Swift + MLX | 独立 `patter-mlx-worker`（`Core`、`ASR`、`Translation`、`Audio`）、`models.json` 与构建/安装脚本 |
 | [`crates/patter-core`](crates/patter-core) | Rust | C ABI 核心引擎：会话状态机、来源策略、分段与调度 |
 | [`crates/patter-host`](crates/patter-host) | Rust | 基于 TLS/HTTP 的局域网推理主机、一次性配对与 OpenAI 兼容接口 |
 | [`extensions/chrome`](extensions/chrome) | JavaScript (MV3) | Chrome 标签页音频捕获、网页正文分段与 Native Messaging 桥接 |
-| [`scripts`](scripts) | Shell / Swift | 应用打包脚本（`build-app`）与矢量图标渲染器（`render-icon`） |
-| [`bench`](bench) | Python / Swift | 回放冒烟测试、音频文件测试、屏幕 OCR 测试与长会话稳定性基准 |
+| [`scripts`](scripts) | Shell / Swift | 应用打包脚本（`build-app`）、开发版安装脚本（`build-dev`）、产物清理（`clean`）与图标渲染器（`render-icon`） |
+| [`bench`](bench) | Python / Swift | 分类基准与测试套件（`audio/`、`translation/`、`session/`、`ui/`、`lib/`） |
 
 ---
 
@@ -206,17 +217,18 @@ swift test -c release --package-path packages/CaptureKit
 swift test -c release -Xlinker "-L$PWD/target/release"
 
 # 端到端基准测试
-./bench/replay-smoke
-./bench/live-files
-./bench/screen-image
-./bench/long-session --smoke
+./bench/audio/replay-smoke
+./bench/audio/live-files
+./bench/ui/screen-image
+./bench/session/long-session --smoke
+./bench/translation/hy-mt3-bench
 ```
 
 进阶基准与探针：
 
-- **两小时长会话压测**：`./bench/long-session --hours 2 --output /tmp/patter-two-hour` 按真实 1× 播放时长验证双路隔离、静音卸载、内存趋势与单路独立停止。
-- **屏幕静帧缓存测量**：`./bench/screen-image dist/Patter.app --test-window 61`（macOS 14.4+）读取合成测试窗口以测量静止画面的重复翻译次数。
-- **系统音频受控探针**：参见 [`bench/CaptureProbe/README.md`](bench/CaptureProbe/README.md)。
+- **两小时长会话压测**：`./bench/session/long-session --hours 2 --output /tmp/patter-two-hour` 按真实 1× 播放时长验证双路隔离、静音卸载、内存趋势与单路独立停止。
+- **屏幕静帧缓存测量**：`./bench/ui/screen-image dist/Patter.app --test-window 61`（macOS 14.4+）读取合成测试窗口以测量静止画面的重复翻译次数。
+- **系统音频受控探针**：参见 [`bench/audio/CaptureProbe/README.md`](bench/audio/CaptureProbe/README.md)。
 
 ---
 
@@ -224,4 +236,4 @@ swift test -c release -Xlinker "-L$PWD/target/release"
 
 Patter 源代码采用 **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)** 协议开源。
 
-> **关于第三方模型权重：** 本仓库及应用安装包不包含任何模型权重。内置列表及自定义模型均由用户在运行时从 Hugging Face 单独下载，并继续受各自上游协议约束（例如 Qwen3-ASR 与 Qwen2.5-1.5B 为 Apache-2.0，Silero VAD 为 MIT，Sortformer 为 NVIDIA Open Model License，Qwen2.5-3B 为 Qwen Research License）。
+> **关于第三方模型权重：** 本仓库及应用安装包不包含任何模型权重。内置列表及自定义模型均由用户在运行时从 Hugging Face 单独下载，并继续受各自上游协议约束（例如 Qwen3-ASR、Hy-MT3、Qwen3、MossFormer2 与 CAM++ 为 Apache-2.0，Silero VAD 为 MIT，Sortformer 为 NVIDIA Open Model License）。
