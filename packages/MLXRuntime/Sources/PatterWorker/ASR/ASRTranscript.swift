@@ -32,6 +32,19 @@ struct ASRTranscript {
         return Self(text: text, languages: names, hasUnidentifiedSpeech: names.isEmpty)
     }
 
+    /// Builds an `ASRTranscript` for ASR engines that output plain text without a language-token header
+    /// (e.g. Voxtral Realtime, Microsoft VibeVoice-ASR), inferring languages via `LanguageDetection`.
+    static func fromPlainText(_ raw: String) -> Self {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return Self(text: "", languages: [], hasUnidentifiedSpeech: false) }
+        var names = Set(LanguageDetection.names(in: text, reported: nil))
+        if names.isEmpty, let fallback = LanguageDetection.confidentSingleLanguage(text) {
+            names.insert(fallback)
+        }
+        let hasUnidentified = names.isEmpty || LanguageDetection.hasUnaccountedScript(in: text, allowedLanguages: names)
+        return Self(text: text, languages: names, hasUnidentifiedSpeech: hasUnidentified)
+    }
+
     static func joined(_ segments: [Self]) -> Self {
         let speech = segments.filter { !$0.text.isEmpty }
         return Self(text: speech.map(\.text).joined(separator: " "),

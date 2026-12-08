@@ -157,9 +157,10 @@ enum HubModels {
         }
         let kind: String
         switch architecture {
-        case "qwen3_asr": kind = "asr"
+        case "qwen3_asr", "voxtral_realtime", "vibevoice", "vibevoice_asr": kind = "asr"
         case "sortformer": kind = "diarization"
         case "silero_vad": kind = "vad"
+        case "wespeaker-resnet34-lm", "wespeaker", "campplus": kind = "voiceprint"
         case "hunyuan_v1_dense", "qwen2", "qwen3", "llama", "mistral", "gemma", "gemma2", "gemma3_text": kind = "mt"
         default:
             guard try registeredText(config) else {
@@ -187,15 +188,22 @@ enum HubModels {
         }
         guard validWeights else { throw PatterError(l("Missing or incomplete safetensors weights.", "缺少 safetensors 权重或分片不完整。")) }
         if ["asr", "mt"].contains(kind) {
-            let tokenizer = names.contains("tokenizer.json") || (kind == "asr" && names.isSuperset(of: ["merges.txt", "vocab.json"]))
-            guard tokenizer, names.contains("tokenizer_config.json") else {
-                throw PatterError(l("A compatible tokenizer is missing.", "缺少兼容的分词器。"))
+            if architecture == "voxtral_realtime" {
+                guard names.contains("tekken.json") else {
+                    throw PatterError(l("A compatible tokenizer is missing.", "缺少兼容的分词器。"))
+                }
+            } else {
+                let tokenizer = names.contains("tokenizer.json") || (kind == "asr" && names.isSuperset(of: ["merges.txt", "vocab.json"]))
+                guard tokenizer, names.contains("tokenizer_config.json") else {
+                    throw PatterError(l("A compatible tokenizer is missing.", "缺少兼容的分词器。"))
+                }
             }
         }
         var allowed: Set<String> = ["config.json", "model.safetensors.index.json"]
         if ["asr", "mt"].contains(kind) {
             allowed.formUnion(["tokenizer.json", "tokenizer_config.json", "preprocessor_config.json", "generation_config.json",
-                               "merges.txt", "vocab.json", "added_tokens.json", "special_tokens_map.json", "chat_template.jinja", "chat_template.json"])
+                               "merges.txt", "vocab.json", "added_tokens.json", "special_tokens_map.json", "chat_template.jinja", "chat_template.json",
+                               "tekken.json"])
         }
         let files = try metadata.siblings.filter { weights.contains($0.rfilename) || allowed.contains($0.rfilename) }.map { file -> ModelPreset.Asset in
             guard let size = file.size, size > 0, size <= 512_000_000_000 else {

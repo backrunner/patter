@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 
 const FRAME: usize = 320; // 20 ms at 16 kHz
 const PRE_ROLL: usize = FRAME * 10;
-const RELEASE: usize = FRAME * 20;
+const RELEASE: usize = FRAME * 15; // 300 ms silence hangover for crisp short-phrase finalization
 // After two seconds, prefer a 200 ms phrase break over an eventual cut
 // through a word at four seconds. Short utterances retain the full hangover.
 const PHRASE_LENGTH: usize = FRAME * 100;
@@ -10,8 +10,8 @@ const PHRASE_BREAK: usize = FRAME * 10;
 const TAIL: usize = FRAME * 5;
 const MAX_UTTERANCE: usize = FRAME * 200;
 const MIN_VOICE: usize = FRAME * 2;
-const FIRST_DRAFT_VOICE: usize = FRAME * 40;
-const DRAFT_INTERVAL: usize = FRAME * 60;
+const FIRST_DRAFT_VOICE: usize = FRAME * 20; // 400 ms voiced (+ 200 ms pre-roll) for snappy first caption
+const DRAFT_INTERVAL: usize = FRAME * 18; // 360 ms live draft cadence matching <100 ms MLX inference
 const RMS_FLOOR: f64 = 0.003;
 const SAMPLE_NS: u64 = 62_500;
 const CLOCK_TOLERANCE_NS: u64 = 200_000_000;

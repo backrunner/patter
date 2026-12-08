@@ -29,6 +29,7 @@ struct LocalInferenceInput: Codable {
     var control: String?
     var pcm16Base64: String?
     var targetLanguage: String?
+    var alternateTargetLanguage: String?
     var nativeLanguage: String?
     var allowNativeCaptions: Bool?
     var sourceID: String?
@@ -111,13 +112,14 @@ final class InferenceWorker {
         catch { throw PatterError("MLX worker · " + error.localizedDescription) }
     }
 
-    func run(samples: [Float], target: String?, nativeLanguage: String? = nil, allowNativeCaptions: Bool? = nil,
-             sourceID: String? = nil, cacheScope: String? = nil, isDraft: Bool = false,
+    func run(samples: [Float], target: String?, alternateTarget: String? = nil, nativeLanguage: String? = nil,
+             allowNativeCaptions: Bool? = nil, sourceID: String? = nil, cacheScope: String? = nil, isDraft: Bool = false,
              skipLanguages: [String] = [], original: ((InferenceResult) -> Void)? = nil,
              completion: @escaping (Result<InferenceResult, Error>) -> Void) {
         let request = LocalInferenceInput(pcm16Base64: InferencePCM.encode(samples).base64EncodedString(),
-            targetLanguage: target, nativeLanguage: nativeLanguage, allowNativeCaptions: allowNativeCaptions,
-            sourceID: sourceID, cacheScope: cacheScope, isDraft: isDraft, skipLanguages: skipLanguages)
+            targetLanguage: target, alternateTargetLanguage: alternateTarget, nativeLanguage: nativeLanguage,
+            allowNativeCaptions: allowNativeCaptions, sourceID: sourceID, cacheScope: cacheScope,
+            isDraft: isDraft, skipLanguages: skipLanguages)
         submit(request, original: original, completion: completion)
     }
 

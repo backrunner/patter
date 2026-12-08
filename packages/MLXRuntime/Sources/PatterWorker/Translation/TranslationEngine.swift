@@ -25,6 +25,8 @@ final class TranslationEngine {
         var cache: [KVCache]
         var state: LMOutput.State?
         var peakOffset: Int
+        var draftRetainedTokens: [Int] = []
+        var draftOutputTokens: [Int] = []
 
         init(key: String, prefixTokens: [Int], suffixTokens: [Int]?, cache: [KVCache], state: LMOutput.State?) {
             self.key = key
@@ -71,6 +73,8 @@ final class TranslationEngine {
     private(set) var resultCacheHits = 0
     private(set) var prefixHits = 0
     private(set) var prefixMisses = 0
+    private(set) var draftPrefixReusedTokens = 0
+    private(set) var draftSpecVerifiedTokens = 0
     private(set) var decodeCalls = 0
     private(set) var batchedItems = 0
 
@@ -113,6 +117,7 @@ final class TranslationEngine {
         modelKey: String,
         hymtVariant: HYMTAdapter.Variant?,
         written: Bool,
+        isDraft: Bool = false,
         maxTokens: Int = 512,
         onPartial: (@Sendable (String) -> Void)? = nil
     ) async throws -> String {
@@ -144,6 +149,7 @@ final class TranslationEngine {
             additionalContext: prepared.additionalContext,
             extraEOS: extraEOS,
             isHYMT: hymtVariant != nil,
+            isDraft: isDraft,
             maxTokens: maxTokens,
             onPartial: onPartial
         )
@@ -334,6 +340,7 @@ final class TranslationEngine {
         additionalContext: [String: any Sendable]?,
         extraEOS: Set<Int>,
         isHYMT: Bool,
+        isDraft: Bool = false,
         maxTokens: Int,
         onPartial: (@Sendable (String) -> Void)?
     ) async throws -> String {
@@ -345,27 +352,58 @@ final class TranslationEngine {
         let box = SendableSlotBox(existingSlot)
         let existingFast = fastRunner
         let shouldInitFast = !fastRunnerInitialized
-        let (decoded, returnedSlot, hit, resolvedFast): (String, PrefixSlot?, Bool, (any FastTextTranslationRunner)?) = try await model.perform { context in
+        let (decoded, returnedSlot, hit, reusedDraftTokens, specVerifiedCount, resolvedFast): (String, PrefixSlot?, Bool, Int, Int, (any FastTextTranslationRunner)?) = try await model.perform { context in
             let fast = existingFast ?? (shouldInitFast ? FastTextRunnerFactory.make(wrapping: context.model) : nil)
             var slot = box.consume()
             var prefixHit = false
             var suffixTokens = [Int]()
+            var currentChunkTokens: [Int]?
+            var reusedTokens = 0
 
             // Fast path: when both prefix & trailing chat-template suffix are verified-safe,
-            // bypass Jinja chat-template rendering completely and tokenize ONLY the raw utterance text.
+            // bypass Jinja chat-template rendering completely, tokenize ONLY the raw utterance text,
+            // and reuse the longest common source-token prefix from any retained live draft KV cache!
             if let candidate = slot,
-               let tail = candidate.suffixTokens,
-               candidate.cache.allSatisfy({ $0.isTrimmable && $0.offset == candidate.prefixTokens.count }) {
-                let chunkTokens = context.tokenizer.encode(text: chunk, addSpecialTokens: false)
-                if !chunkTokens.isEmpty {
-                    suffixTokens = chunkTokens + tail
-                    prefixHit = true
+               let tail = candidate.suffixTokens {
+                let expectedOffset = candidate.prefixTokens.count + candidate.draftRetainedTokens.count
+                if candidate.cache.allSatisfy({ $0.isTrimmable && $0.offset == expectedOffset }) {
+                    let chunkTokens = context.tokenizer.encode(text: chunk, addSpecialTokens: false)
+                    if !chunkTokens.isEmpty {
+                        var common = 0
+                        let limit = min(chunkTokens.count, candidate.draftRetainedTokens.count)
+                        while common < limit && chunkTokens[common] == candidate.draftRetainedTokens[common] {
+                            common += 1
+                        }
+                        // Keep at least 1 chunk token (plus template tail) for prefill, or trim excess draft tokens.
+                        let keep = common > 0 ? min(common, max(0, chunkTokens.count - 1)) : 0
+                        let excessDraft = candidate.draftRetainedTokens.count - keep
+                        var trimOK = true
+                        if excessDraft > 0 {
+                            let trimmed = trimPromptCache(candidate.cache, numTokens: excessDraft)
+                            trimOK = trimmed == excessDraft
+                                && candidate.cache.allSatisfy({ $0.offset == candidate.prefixTokens.count + keep })
+                        }
+                        if trimOK {
+                            candidate.draftRetainedTokens = Array(candidate.draftRetainedTokens.prefix(keep))
+                            suffixTokens = Array(chunkTokens[keep...]) + tail
+                            currentChunkTokens = chunkTokens
+                            reusedTokens = keep
+                            prefixHit = true
+                        }
+                    }
                 }
             }
 
             if !prefixHit {
+                // Rewind any retained draft tokens back to base system prefix before fallback tokenization.
+                if let candidate = slot, !candidate.draftRetainedTokens.isEmpty {
+                    let excess = (candidate.cache.first?.offset ?? 0) - candidate.prefixTokens.count
+                    if excess > 0 { _ = trimPromptCache(candidate.cache, numTokens: excess) }
+                    candidate.draftRetainedTokens.removeAll(keepingCapacity: true)
+                }
+
                 let promptTokens = try Self.tokenizeMessages(messages, using: context.tokenizer, additionalContext: additionalContext)
-                guard !promptTokens.isEmpty else { return ("", slot, false, fast) }
+                guard !promptTokens.isEmpty else { return ("", slot, false, 0, 0, fast) }
 
                 if let candidate = slot,
                    promptTokens.count > candidate.prefixTokens.count,
@@ -386,6 +424,12 @@ final class TranslationEngine {
                     )
                     suffixTokens = slot.map { Array(promptTokens[$0.prefixTokens.count...]) } ?? promptTokens
                 }
+                if let activeSlot = slot,
+                   let tail = activeSlot.suffixTokens,
+                   suffixTokens.count > tail.count,
+                   suffixTokens.suffix(tail.count).elementsEqual(tail) {
+                    currentChunkTokens = Array(suffixTokens.dropLast(tail.count))
+                }
             }
 
             let activeCache: [KVCache]
@@ -401,104 +445,196 @@ final class TranslationEngine {
                 activeState = nil
             }
 
-            // Cap output tokens tightly relative to the source chunk length to prevent runaway stalls.
+            // Cap output tokens tightly relative to the full source chunk length to prevent runaway stalls.
             let minHeadroom = isHYMT ? 32 : 48
             let extraHeadroom = isHYMT ? 24 : 28
-            let dynamicMax = min(maxTokens, max(minHeadroom, suffixTokens.count * 3 + extraHeadroom))
+            let fullSourceLen = (currentChunkTokens?.count ?? 0) + (slot?.suffixTokens?.count ?? 0)
+            let effectivePromptTail = max(suffixTokens.count, fullSourceLen)
+            let dynamicMax = min(maxTokens, max(minHeadroom, effectivePromptTail * 3 + extraHeadroom))
             let eosTokens = Self.eosTokenIDs(for: context, extra: extraEOS)
 
-            // Direct zero-bubble GPU-pipelined greedy decode loop:
-            // Uses compiled static-shape FastHunyuanRunner / FastQwen3TextRunner when available
-            // and submits step t+1 BEFORE reading step t on CPU.
+            // Direct zero-bubble GPU-pipelined greedy decode loop with 100%-lossless self-speculative
+            // output verification on growing live drafts & finals sharing a source-token prefix.
             var currentState = activeState
-            let suffixArray = MLXArray(suffixTokens.map { Int32($0) })
-            var currentTokenArr: MLXArray
-            if let fast {
-                currentTokenArr = fast.prefillAndFirstToken(suffixArray, cache: activeCache)
-            } else {
-                let firstOut: LMOutput
-                switch try context.model.prepare(LMInput(tokens: suffixArray), cache: activeCache, state: currentState, prefill: .init()) {
-                case .tokens(let remaining):
-                    firstOut = context.model.nextTokenLogits(remaining[text: .newAxis], cache: activeCache, state: currentState)
-                case .logits(let out):
-                    firstOut = out
-                }
-                currentState = firstOut.state
-                currentTokenArr = firstOut.logits[0..., -1, 0...].argMax(axis: -1)
-            }
-            asyncEval(currentTokenArr)
-
             var generated = [Int]()
             generated.reserveCapacity(min(dynamicMax, 96))
             var emittedFirstPartial = false
             var lastPartialCount = 0
+            var pendingSpeculated: MLXArray?
+            var localSpecVerified = 0
+            var hitEOSDuringSpec = false
 
-            for step in 0..<dynamicMax {
-                let nextTokenArr: MLXArray?
-                if step + 1 < dynamicMax {
-                    let next: MLXArray
-                    if let fast {
-                        next = fast.decodeNextToken(currentTokenArr, cache: activeCache)
-                    } else {
-                        let nextInput = LMInput.Text(tokens: currentTokenArr.reshaped(1, 1))
-                        let out = context.model.nextTokenLogits(nextInput, cache: activeCache, state: currentState)
-                        currentState = out.state
-                        next = out.logits[0..., -1, 0...].argMax(axis: -1)
-                    }
-                    asyncEval(next)
-                    nextTokenArr = next
-                } else {
-                    nextTokenArr = nil
-                }
-
-                let token = currentTokenArr.item(Int.self)
-                if eosTokens.contains(token) { break }
-                generated.append(token)
-
-                // Zero-cost CPU n-gram repetition loop guard (catches 1..16 token phrase loops immediately).
-                if let trimTo = Self.detectRepetitionTrimLength(generated) {
-                    generated.removeSubrange(trimTo...)
-                    break
-                }
-
-                // True Token-1/2 streaming TTFT: emit the very first complete valid UTF-8 token
-                // immediately instead of waiting for token 4, then refresh every 4 tokens.
-                if let onPartial, (!emittedFirstPartial || generated.count - lastPartialCount >= 4) {
-                    let rawPartial = context.tokenizer.decode(tokenIds: generated, skipSpecialTokens: true)
-                    let cleaned = Self.cleanOutput(
-                        rawPartial.replacingOccurrences(of: "\u{FFFD}", with: ""),
-                        isHYMT: isHYMT
-                    )
-                    if !cleaned.isEmpty && (emittedFirstPartial || !rawPartial.contains("\u{FFFD}")) {
-                        emittedFirstPartial = true
-                        lastPartialCount = generated.count
-                        onPartial(cleaned)
-                    }
-                }
-
-                if let nextTokenArr { currentTokenArr = nextTokenArr }
+            let specCandidate: [Int]
+            if fast != nil,
+               reusedTokens >= 3,
+               let prevOut = slot?.draftOutputTokens,
+               prevOut.count >= 4 {
+                specCandidate = Array(prevOut.prefix(min(prevOut.count - 2, 48)))
+            } else {
+                specCandidate = []
             }
+
+            var currentTokenArr: MLXArray
+            if let fast, !specCandidate.isEmpty {
+                let combined = (suffixTokens + specCandidate).map(Int32.init)
+                let predsArr = fast.prefillAndSpeculate(MLXArray(combined), specCount: specCandidate.count, cache: activeCache)
+                eval(predsArr)
+                let preds = predsArr.asArray(Int32.self).map(Int.init)
+                let k = specCandidate.count
+                var matched = 0
+                var nextTok = preds.last ?? 0
+                for i in 0..<k {
+                    let p = preds[i]
+                    if eosTokens.contains(p) {
+                        hitEOSDuringSpec = true
+                        break
+                    }
+                    if p != specCandidate[i] {
+                        nextTok = p
+                        break
+                    }
+                    matched += 1
+                }
+                if !hitEOSDuringSpec && matched == k {
+                    let finalP = preds[k]
+                    if eosTokens.contains(finalP) {
+                        hitEOSDuringSpec = true
+                    } else {
+                        nextTok = finalP
+                    }
+                }
+                let trimCount = k - matched
+                if !hitEOSDuringSpec && trimCount > 0 {
+                    _ = trimPromptCache(activeCache, numTokens: trimCount)
+                }
+                localSpecVerified = matched
+                if matched > 0 {
+                    generated.append(contentsOf: specCandidate.prefix(matched))
+                    if let onPartial, !hitEOSDuringSpec {
+                        let rawPartial = context.tokenizer.decode(tokenIds: generated, skipSpecialTokens: true)
+                        let cleaned = Self.cleanOutput(
+                            rawPartial.replacingOccurrences(of: "\u{FFFD}", with: ""),
+                            isHYMT: isHYMT
+                        )
+                        if !cleaned.isEmpty {
+                            emittedFirstPartial = true
+                            lastPartialCount = generated.count
+                            onPartial(cleaned)
+                        }
+                    }
+                }
+                currentTokenArr = MLXArray([Int32(nextTok)])
+            } else {
+                let suffixArray = MLXArray(suffixTokens.map { Int32($0) })
+                if let fast {
+                    currentTokenArr = fast.prefillAndFirstToken(suffixArray, cache: activeCache)
+                } else {
+                    let firstOut: LMOutput
+                    switch try context.model.prepare(LMInput(tokens: suffixArray), cache: activeCache, state: currentState, prefill: .init()) {
+                    case .tokens(let remaining):
+                        firstOut = context.model.nextTokenLogits(remaining[text: .newAxis], cache: activeCache, state: currentState)
+                    case .logits(let out):
+                        firstOut = out
+                    }
+                    currentState = firstOut.state
+                    currentTokenArr = firstOut.logits[0..., -1, 0...].argMax(axis: -1)
+                }
+                asyncEval(currentTokenArr)
+            }
+
+            if !hitEOSDuringSpec {
+                for step in generated.count..<dynamicMax {
+                    let nextTokenArr: MLXArray?
+                    if step + 1 < dynamicMax {
+                        let next: MLXArray
+                        if let fast {
+                            next = fast.decodeNextToken(currentTokenArr, cache: activeCache)
+                        } else {
+                            let nextInput = LMInput.Text(tokens: currentTokenArr.reshaped(1, 1))
+                            let out = context.model.nextTokenLogits(nextInput, cache: activeCache, state: currentState)
+                            currentState = out.state
+                            next = out.logits[0..., -1, 0...].argMax(axis: -1)
+                        }
+                        asyncEval(next)
+                        nextTokenArr = next
+                    } else {
+                        nextTokenArr = nil
+                    }
+
+                    let token = currentTokenArr.item(Int.self)
+                    if eosTokens.contains(token) {
+                        pendingSpeculated = nextTokenArr
+                        break
+                    }
+                    generated.append(token)
+
+                    // Zero-cost CPU n-gram repetition loop guard (catches 1..16 token phrase loops immediately).
+                    if let trimTo = Self.detectRepetitionTrimLength(generated) {
+                        generated.removeSubrange(trimTo...)
+                        pendingSpeculated = nextTokenArr
+                        break
+                    }
+
+                    // True Token-1 streaming TTFT: emit the very first complete valid UTF-8 token
+                    // immediately, then refresh smoothly every 2 tokens (~6 ms).
+                    if let onPartial, (!emittedFirstPartial || generated.count - lastPartialCount >= 2) {
+                        let rawPartial = context.tokenizer.decode(tokenIds: generated, skipSpecialTokens: true)
+                        let cleaned = Self.cleanOutput(
+                            rawPartial.replacingOccurrences(of: "\u{FFFD}", with: ""),
+                            isHYMT: isHYMT
+                        )
+                        if !cleaned.isEmpty && (emittedFirstPartial || !rawPartial.contains("\u{FFFD}")) {
+                            emittedFirstPartial = true
+                            lastPartialCount = generated.count
+                            onPartial(cleaned)
+                        }
+                    }
+
+                    if let nextTokenArr { currentTokenArr = nextTokenArr }
+                }
+            }
+
+            // Ensure any in-flight speculative GPU step finishes before trimming KV cache.
+            if let pendingSpeculated { eval(pendingSpeculated) }
 
             let text = context.tokenizer.decode(tokenIds: generated, skipSpecialTokens: true)
 
-            // Rewind the reusable KV cache back to the cached prefix boundary in O(1) without reallocating.
+            // Rewind the reusable KV cache in O(1):
+            // - For growing live drafts, retain `[systemPrefix | currentChunkTokens]` AND `generated`
+            //   so the next draft or final reuses both source KV and self-speculative output tokens!
+            // - For finals, rewind cleanly back to `slot.prefixTokens.count` and clear draft state.
             var preservedSlot: PrefixSlot?
             if let slot {
                 let currentOffset = slot.cache.first?.offset ?? 0
                 slot.peakOffset = max(slot.peakOffset, currentOffset)
-                let extra = currentOffset - slot.prefixTokens.count
+                let retainChunk = (isDraft && slot.suffixTokens != nil) ? currentChunkTokens : nil
+                let targetRetained: [Int]
+                if let chunkToks = retainChunk,
+                   chunkToks.count <= 192,
+                   slot.prefixTokens.count + chunkToks.count <= currentOffset {
+                    targetRetained = chunkToks
+                } else {
+                    targetRetained = []
+                }
+                let targetOutput = targetRetained.isEmpty ? [] : generated
+                let targetOffset = slot.prefixTokens.count + targetRetained.count
+                let extra = currentOffset - targetOffset
                 if extra >= 0 && slot.peakOffset <= Self.compactCacheThreshold {
                     if extra > 0 {
                         let trimmed = trimPromptCache(slot.cache, numTokens: extra)
-                        if trimmed == extra && slot.cache.allSatisfy({ $0.offset == slot.prefixTokens.count }) {
+                        if trimmed == extra && slot.cache.allSatisfy({ $0.offset == targetOffset }) {
+                            slot.draftRetainedTokens = targetRetained
+                            slot.draftOutputTokens = targetOutput
                             preservedSlot = slot
                         }
-                    } else if slot.cache.allSatisfy({ $0.offset == slot.prefixTokens.count }) {
+                    } else if slot.cache.allSatisfy({ $0.offset == targetOffset }) {
+                        slot.draftRetainedTokens = targetRetained
+                        slot.draftOutputTokens = targetOutput
                         preservedSlot = slot
                     }
                 }
             }
-            return (text, preservedSlot, prefixHit, fast)
+            return (text, preservedSlot, prefixHit, reusedTokens, localSpecVerified, fast)
         }
 
         if shouldInitFast {
@@ -506,6 +642,8 @@ final class TranslationEngine {
             fastRunnerInitialized = true
         }
         if hit { prefixHits += 1 } else { prefixMisses += 1 }
+        draftPrefixReusedTokens += reusedDraftTokens
+        draftSpecVerifiedTokens += specVerifiedCount
         if let slot = returnedSlot {
             storePrefixSlot(slot, for: modeKey)
         }
@@ -542,6 +680,14 @@ final class TranslationEngine {
 
             var localHits = 0
             var localMisses = 0
+
+            // Trim any retained live-draft source tokens back to base system prefix before batching.
+            if let existing = slot, !existing.draftRetainedTokens.isEmpty {
+                let excess = (existing.cache.first?.offset ?? 0) - existing.prefixTokens.count
+                if excess > 0 { _ = trimPromptCache(existing.cache, numTokens: excess) }
+                existing.draftRetainedTokens.removeAll(keepingCapacity: true)
+                existing.draftOutputTokens.removeAll(keepingCapacity: true)
+            }
 
             // Warm the shared prefix KV cache once if absent.
             if slot == nil || !slot!.cache.allSatisfy({ $0 is KVCacheSimple && $0.offset == slot!.prefixTokens.count }) {

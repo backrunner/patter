@@ -189,24 +189,24 @@ fn draft_updates_are_latest_voiced_prefixes_with_final_identity() {
     let r = Replay::new();
     let epoch = unsafe { patter_core_start(r.0, 5) };
     assert!(r.push(5, epoch, 0, &vec![0.; 6400]));
-    assert!(r.push(5, epoch, 6400, &vec![0.1; 12_480]));
+    assert!(r.push(5, epoch, 6400, &vec![0.1; 6_080]));
     assert!(r.draft().is_none()); // pre-roll does not count as voiced input
-    assert!(r.push(5, epoch, 18_880, &[0.1; 320]));
+    assert!(r.push(5, epoch, 12_480, &[0.1; 320]));
     let (source, generation, id, start, first) = r.draft().unwrap();
     assert_eq!(
         (source, generation, id, start, first.len()),
-        (5, epoch, 0, 3200, 16_000)
+        (5, epoch, 0, 3200, 9_600)
     );
     assert!(r.draft().is_none());
-    assert!(r.push(5, epoch, 19_200, &vec![0.; 3200]));
+    assert!(r.push(5, epoch, 12_800, &vec![0.; 3200]));
     assert!(r.draft().is_none()); // a short pause never republishes old words
-    assert!(r.push(5, epoch, 22_400, &vec![0.2; 16_320]));
-    assert!(r.push(5, epoch, 38_720, &[0.; 960]));
+    assert!(r.push(5, epoch, 16_000, &vec![0.2; 6_400]));
+    assert!(r.push(5, epoch, 22_400, &[0.; 960]));
     let second = r.draft().unwrap();
     assert_eq!(second.2, id);
     assert_eq!(&second.4[..first.len()], first);
-    assert_eq!(second.3 + second.4.len() as u64, 38_720); // trims trailing quiet
-    assert!(r.push(5, epoch, 39_680, &vec![0.; 6400]));
+    assert_eq!(second.3 + second.4.len() as u64, 22_400); // trims trailing quiet
+    assert!(r.push(5, epoch, 23_360, &vec![0.; 6400]));
     assert!(r.draft().is_none());
     let final_segment = r.next().unwrap();
     assert_eq!(final_segment.2, id);

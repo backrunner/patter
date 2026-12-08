@@ -1,3 +1,4 @@
+import PatterLanguageKit
 import SwiftUI
 
 /// Where translations go for live captions and for screen or selected text.
@@ -20,6 +21,20 @@ struct LanguageSettingsView: View {
                     )
                 }
                 TranslationLanguagePicker(target: $state.target)
+                if !state.target.isEmpty {
+                    ReverseTranslationLanguagePicker(primaryTarget: state.target, alternateTarget: $state.alternateTarget)
+                    if let alt = state.effectiveAlternateTarget {
+                        let primaryTitle = PatterLanguages.title(for: state.target)
+                        let altTitle = PatterLanguages.title(for: alt)
+                        Text(l(
+                            "Bidirectional mode: speech in \(primaryTitle) translates to \(altTitle); other languages translate to \(primaryTitle).",
+                            "已开启双向互译：说「\(primaryTitle)」时译为「\(altTitle)」，说其他语言时译为「\(primaryTitle)」。"
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 LabeledContent {
                     Button(summary) { choosing = true }.lineLimit(1)
                         .accessibilityValue(ListFormatter.localizedString(byJoining: names))
@@ -27,8 +42,24 @@ struct LanguageSettingsView: View {
                     SettingsLabel(title: l("Languages I understand", "我能听懂的语言"),
                                   detail: l("Speech in these languages is left untranslated.", "这些语言的语音不再翻译。"))
                 }
+                if !asrUnsupportedSelected.isEmpty {
+                    let profile = activeASRProfile
+                    let unsupportedList = ListFormatter.localizedString(byJoining: asrUnsupportedSelected)
+                    Text(l(
+                        "Local speech recognition (\(profile.modelName)) supports \(profile.languageCountLabel) languages and does not cover \(unsupportedList) yet; screen and text translation (Hy-MT3) still supports 102 languages.",
+                        "本地听写（\(profile.modelName)）支持 \(profile.languageCountLabel) 种语言，暂未覆盖 \(unsupportedList)；屏幕与文本翻译（Hy-MT3）仍完整支持 102 种语言。"
+                    ))
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
             } header: { Text(l("Live captions", "实时字幕")) }
-              footer: { if state.running { RunningNotice() } }
+              footer: {
+                VStack(alignment: .leading, spacing: 4) {
+                    if state.running { RunningNotice() }
+                    SettingsFooter(l(activeASRProfile.summaryEn, activeASRProfile.summaryZh))
+                }
+              }
             .disabled(state.running)
             Section {
                 TranslationLanguagePicker(target: $screenTarget, allowOriginal: false)
@@ -41,6 +72,31 @@ struct LanguageSettingsView: View {
             UnderstoodLanguagesSheet(selection: $understood)
         }
         .onChange(of: understood) { _, value in UserDefaults.standard.set(value, forKey: "understoodLanguages") }
+        .onChange(of: state.target) { _, newTarget in
+            if newTarget.isEmpty || (!state.alternateTarget.isEmpty
+                && LanguageDetection.languageName(newTarget) == LanguageDetection.languageName(state.alternateTarget)) {
+                state.alternateTarget = ""
+            }
+        }
+    }
+
+    private var activeASRProfile: PatterLanguages.ASRLanguageProfile {
+        let selected = ModelLibrary.selectedURL(for: "asr").lastPathComponent
+        return PatterLanguages.asrProfile(forSelectedStorage: selected)
+    }
+
+    private var asrUnsupportedSelected: [String] {
+        let profile = activeASRProfile
+        var keys = understood
+        if !state.nativeLanguage.isEmpty { keys.append(state.nativeLanguage) }
+        var seen = Set<String>()
+        var unsupported = [String]()
+        for key in keys {
+            let canonical = LanguageDetection.languageName(key)
+            guard !PatterLanguages.isASRSupported(key, profile: profile), seen.insert(canonical).inserted else { continue }
+            unsupported.append(PatterLanguages.title(for: key))
+        }
+        return unsupported
     }
 
     private var names: [String] { PatterLanguages.choices.filter { understood.contains($0.key) }.map(\.title) }

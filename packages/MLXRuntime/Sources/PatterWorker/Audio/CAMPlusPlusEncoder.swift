@@ -10,7 +10,10 @@ import MLX
 /// - Accelerate `vDSP` Kaldi-exact 80-dim log-mel filterbank (25 ms / 10 ms, Povey window, preemphasis 0.97, CMN)
 /// - Load-time BatchNorm folding (`scale * x + shift`) across all 2D ResNet + 52 Dense-TDNN layers
 /// - Exact `ceil_mode=true` multi-granularity segment pooling (`seg_len = 100`) & unbiased `StatsPool`
-final class CAMPlusPlusEncoder {
+final class CAMPlusPlusEncoder: VoiceprintEncoder {
+    let embeddingDimension = 192
+    let recommendedMatchThreshold: Float = 0.66
+    let recommendedSplitThreshold: Float = 0.65
     enum EncoderError: LocalizedError {
         case missingWeight(String)
         case invalidAudio(String)
@@ -218,23 +221,24 @@ final class CAMPlusPlusEncoder {
         Memory.clearCache()
     }
 
-    /// Exact PyTorch `F.avg_pool1d(x, seg_len, stride=seg_len, ceil_mode=True)` broadcast back to `[1, T, C]`.
+    /// Exact PyTorch `F.avg_pool1d(x, seg_len, stride=seg_len, ceil_mode=True)` broadcast back to `[B, T, C]`.
     private static func segmentAveragePool(_ x: MLXArray, segLen: Int) -> MLXArray {
+        let b = x.dim(0)
         let t = x.dim(1)
         let c = x.dim(2)
         let fullCount = t / segLen
         let rem = t % segLen
         if fullCount == 0 {
-            return MLX.broadcast(x.mean(axis: 1, keepDims: true), to: [1, t, c])
+            return MLX.broadcast(x.mean(axis: 1, keepDims: true), to: [b, t, c])
         }
         let fullLen = fullCount * segLen
-        let fullPart = x[0..., 0..<fullLen, 0...].reshaped(1, fullCount, segLen, c)
-        let fullMean = MLX.broadcast(fullPart.mean(axis: 2, keepDims: true), to: [1, fullCount, segLen, c])
-            .reshaped(1, fullLen, c)
+        let fullPart = x[0..., 0..<fullLen, 0...].reshaped(b, fullCount, segLen, c)
+        let fullMean = MLX.broadcast(fullPart.mean(axis: 2, keepDims: true), to: [b, fullCount, segLen, c])
+            .reshaped(b, fullLen, c)
         if rem == 0 {
             return fullMean
         }
-        let tailMean = MLX.broadcast(x[0..., fullLen..<t, 0...].mean(axis: 1, keepDims: true), to: [1, rem, c])
+        let tailMean = MLX.broadcast(x[0..., fullLen..<t, 0...].mean(axis: 1, keepDims: true), to: [b, rem, c])
         return MLX.concatenated([fullMean, tailMean], axis: 1)
     }
 
@@ -400,6 +404,116 @@ final class CAMPlusPlusEncoder {
         return l2[0].asArray(Float.self)
     }
 
+    /// Batched GPU voiceprint extraction for CAM++ with length bucketing & exact masked unbiased StatsPool.
+    func embedBatch(_ clips: [[Float]]) -> [[Float]?] {
+        guard !clips.isEmpty else { return [] }
+        if clips.count == 1 { return [embed(clips[0])] }
+
+        var results = [[Float]?](repeating: nil, count: clips.count)
+        struct Prepared {
+            let index: Int
+            let feats: [Float]
+            let frames: Int
+        }
+        var valid = [Prepared]()
+        valid.reserveCapacity(clips.count)
+        for (idx, clip) in clips.enumerated() {
+            guard clip.count >= 4_000 else { continue }
+            let capped = clip.count > 240_000 ? Array(clip.prefix(240_000)) : clip
+            let (feats, numFrames) = Self.kaldiFBank(capped)
+            guard numFrames >= 10 else { continue }
+            valid.append(Prepared(index: idx, feats: feats, frames: numFrames))
+        }
+        guard !valid.isEmpty else { return results }
+        if valid.count == 1 {
+            results[valid[0].index] = embed(clips[valid[0].index])
+            return results
+        }
+
+        let sorted = valid.sorted { $0.frames < $1.frames }
+        var buckets = [[Prepared]]()
+        var currentBucket = [sorted[0]]
+        for item in sorted.dropFirst() {
+            if Double(item.frames) <= Double(currentBucket[0].frames) * 1.5 && currentBucket.count < 8 {
+                currentBucket.append(item)
+            } else {
+                buckets.append(currentBucket)
+                currentBucket = [item]
+            }
+        }
+        buckets.append(currentBucket)
+
+        for bucket in buckets {
+            if bucket.count == 1 {
+                results[bucket[0].index] = embed(clips[bucket[0].index])
+                continue
+            }
+            let b = bucket.count
+            let maxFrames = bucket.map(\.frames).max()!
+            var paddedBatch = [Float](repeating: 0, count: b * maxFrames * 80)
+            paddedBatch.withUnsafeMutableBufferPointer { dst in
+                guard let dstBase = dst.baseAddress else { return }
+                for (row, item) in bucket.enumerated() {
+                    let count = item.frames * 80
+                    item.feats.withUnsafeBufferPointer { src in
+                        guard let srcBase = src.baseAddress else { return }
+                        dstBase.advanced(by: row * maxFrames * 80).update(from: srcBase, count: count)
+                    }
+                }
+            }
+            var x = MLXArray(paddedBatch, [b, maxFrames, 80]).transposed(0, 2, 1).reshaped(b, 80, maxFrames, 1).asType(.float16)
+            x = MLX.maximum(headBN1(MLX.conv2d(x, headConv1W, stride: IntOrPair((1, 1)), padding: IntOrPair((1, 1)))), Float(0))
+            x = headLayer1_0(x)
+            x = headLayer1_1(x)
+            x = headLayer2_0(x)
+            x = headLayer2_1(x)
+            x = MLX.maximum(headBN2(MLX.conv2d(x, headConv2W, stride: IntOrPair((2, 1)), padding: IntOrPair((1, 1)))), Float(0))
+
+            let fDim = x.dim(1), tDim = x.dim(2), cDim = x.dim(3)
+            x = x.transposed(0, 2, 3, 1).reshaped(b, tDim, cDim * fDim)
+            x = MLX.maximum(tdnnBN(MLX.conv1d(x, tdnnW, stride: 2, padding: 2)), Float(0))
+
+            for bIdx in 0..<blocks.count {
+                for layer in blocks[bIdx] {
+                    x = layer(x)
+                }
+                x = transits[bIdx](x)
+                asyncEval(x)
+            }
+
+            let outF32 = MLX.maximum(outBN(x), Float(0)).asType(.float32) // [B, tOutMax, 512]
+            let tOutMax = max(1, outF32.dim(1))
+            var maskData = [Float](repeating: 0, count: b * tOutMax)
+            var countsData = [Float](repeating: 1, count: b)
+            var unbiasedData = [Float](repeating: 1, count: b)
+            for (row, item) in bucket.enumerated() {
+                let validT = max(1, min(tOutMax, (item.frames + 1) / 2))
+                countsData[row] = Float(validT)
+                unbiasedData[row] = Float(max(1, validT - 1))
+                for t in 0..<validT { maskData[row * tOutMax + t] = 1.0 }
+            }
+            let mask = MLXArray(maskData, [b, tOutMax, 1])
+            let counts = MLXArray(countsData, [b, 1])
+            let denoms = MLXArray(unbiasedData, [b, 1])
+
+            let mean = (outF32 * mask).sum(axis: 1) / counts
+            let diff = (outF32 - mean.expandedDimensions(axis: 1)) * mask
+            let std = MLX.sqrt(MLX.maximum((diff * diff).sum(axis: 1) / denoms, Float(1e-12)))
+            let stats = MLX.concatenated([mean, std], axis: -1).asType(.float16)
+
+            let rawEmb = MLX.matmul(stats, denseWT).asType(.float32)
+            let normed = denseBN(rawEmb)
+            let l2 = normed / MLX.maximum(MLX.sqrt((normed * normed).sum(axis: -1, keepDims: true)), Float(1e-12))
+            eval(l2)
+            let flat = l2.asArray(Float.self)
+            for (row, item) in bucket.enumerated() {
+                let start = row * 192
+                results[item.index] = Array(flat[start..<(start + 192)])
+            }
+        }
+        return results
+    }
+
     static func cosine(_ a: [Float], _ b: [Float]) -> Float {
         guard a.count == b.count, !a.isEmpty else { return 0 }
         var dot: Float = 0
@@ -435,12 +549,22 @@ final class SpeakerIdentityResolver {
     private let maxSources = 16
     private let maxProfilesPerSource = 32
 
-    let matchThreshold: Float
-    let splitThreshold: Float
+    var matchThreshold: Float
+    var splitThreshold: Float
+    private var activeDimension: Int?
 
     init(matchThreshold: Float = 0.66, splitThreshold: Float = 0.65) {
         self.matchThreshold = matchThreshold
         self.splitThreshold = splitThreshold
+    }
+
+    func configure(for encoder: any VoiceprintEncoder) {
+        matchThreshold = encoder.recommendedMatchThreshold
+        splitThreshold = encoder.recommendedSplitThreshold
+        if let prev = activeDimension, prev != encoder.embeddingDimension {
+            reset()
+        }
+        activeDimension = encoder.embeddingDimension
     }
 
     func reset() {
@@ -474,7 +598,8 @@ final class SpeakerIdentityResolver {
     func splitCollapsedTrack(
         _ track: MossFormer2Separator.SeparatedTrack,
         sampleRate: Int = 16_000,
-        embed: ([Float]) -> [Float]?
+        embed: ([Float]) -> [Float]?,
+        embedBatch: (([[Float]]) -> [[Float]?])? = nil
     ) -> [MossFormer2Separator.SeparatedTrack] {
         let samples = track.samples
         let minTrackLen = Int(4.8 * Double(sampleRate))
@@ -548,14 +673,41 @@ final class SpeakerIdentityResolver {
             return CAMPlusPlusEncoder.cosine(embL, embR)
         }
 
-        // Stage 1: coarse evaluation
+        // Stage 1: coarse evaluation (batched on GPU when `embedBatch` is provided!)
         var bestCut: Int?
         var lowestSim: Float = 2.0
-        for cut in candidates {
-            guard let sim = similarity(at: cut) else { continue }
-            if sim < lowestSim {
-                lowestSim = sim
-                bestCut = cut
+        if let embedBatch, candidates.count >= 2 {
+            var validCuts = [Int]()
+            var batchClips = [[Float]]()
+            batchClips.reserveCapacity(candidates.count * 2)
+            for cut in candidates {
+                guard cut >= minBurst, samples.count - cut >= minBurst else { continue }
+                let leftStart = max(0, cut - sampleRate * 4)
+                let rightEnd = min(samples.count, cut + sampleRate * 4)
+                guard Self.sliceRMS(samples, range: leftStart..<cut) >= 0.015,
+                      Self.sliceRMS(samples, range: cut..<rightEnd) >= 0.015 else { continue }
+                validCuts.append(cut)
+                batchClips.append(Array(samples[leftStart..<cut]))
+                batchClips.append(Array(samples[cut..<rightEnd]))
+            }
+            if !batchClips.isEmpty {
+                let embs = embedBatch(batchClips)
+                for (i, cut) in validCuts.enumerated() {
+                    guard let embL = embs[i * 2], let embR = embs[i * 2 + 1] else { continue }
+                    let sim = CAMPlusPlusEncoder.cosine(embL, embR)
+                    if sim < lowestSim {
+                        lowestSim = sim
+                        bestCut = cut
+                    }
+                }
+            }
+        } else {
+            for cut in candidates {
+                guard let sim = similarity(at: cut) else { continue }
+                if sim < lowestSim {
+                    lowestSim = sim
+                    bestCut = cut
+                }
             }
         }
 
@@ -594,8 +746,8 @@ final class SpeakerIdentityResolver {
             speaker: -1, start: splitTime, end: track.end,
             audio: MLXArray(rightSamples), samples: rightSamples
         )
-        return splitCollapsedTrack(leftTrack, sampleRate: sampleRate, embed: embed)
-            + splitCollapsedTrack(rightTrack, sampleRate: sampleRate, embed: embed)
+        return splitCollapsedTrack(leftTrack, sampleRate: sampleRate, embed: embed, embedBatch: embedBatch)
+            + splitCollapsedTrack(rightTrack, sampleRate: sampleRate, embed: embed, embedBatch: embedBatch)
     }
 
     /// Maps an utterance's voiceprint to a persistent global speaker ID for `source`, registering
@@ -666,13 +818,15 @@ final class SpeakerIdentityResolver {
         source: String,
         stems: [[Float]],
         candidateSpeakers: [Int],
-        embed: ([Float]) -> [Float]?
+        embed: ([Float]) -> [Float]?,
+        embedBatch: (([[Float]]) -> [[Float]?])? = nil
     ) -> [Int]? {
         guard let state = sources[source], !state.profiles.isEmpty else { return nil }
         let k = min(stems.count, candidateSpeakers.count)
         guard k >= 2 else { return nil }
 
-        let stemEmbs = stems.prefix(k).map { embed($0) }
+        let stemClips = Array(stems.prefix(k))
+        let stemEmbs = embedBatch?(stemClips) ?? stemClips.map { embed($0) }
         guard stemEmbs.allSatisfy({ $0 != nil }) else { return nil }
 
         var scores = Array(repeating: Array(repeating: 0.0, count: k), count: k)

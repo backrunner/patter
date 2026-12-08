@@ -25,6 +25,25 @@ final class HubModelTests: XCTestCase {
         XCTAssertThrowsError(try inspect("unsupported", required))
         XCTAssertThrowsError(try inspect("qwen3", required.filter { $0 != "tokenizer.json" }))
         XCTAssertThrowsError(try inspect("llama", Array(required.dropFirst()) + ["model-00001-of-00002.safetensors", "model.safetensors.index.json"]))
+
+        // Voxtral Realtime uses tekken.json without tokenizer_config.json.
+        let voxtral = try inspect("voxtral_realtime", ["model.safetensors", "config.json", "tekken.json"])
+        XCTAssertEqual(voxtral.kind, "asr")
+        XCTAssertEqual(Set(voxtral.files.map(\.path)), ["model.safetensors", "config.json", "tekken.json"])
+        XCTAssertThrowsError(try inspect("voxtral_realtime", ["model.safetensors", "config.json"]))
+
+        // Microsoft VibeVoice-ASR (streaming & long-form) maps to kind="asr" and accepts sharded weights.
+        let vibeSharded = [
+            "config.json", "preprocessor_config.json", "tokenizer.json", "tokenizer_config.json",
+            "model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
+        ]
+        XCTAssertEqual(try inspect("vibevoice", vibeSharded).kind, "asr")
+        XCTAssertEqual(try inspect("vibevoice_asr", vibeSharded).kind, "asr")
+
+        // Multilingual WeSpeaker voiceprint maps to kind="voiceprint" without requiring tokenizer files.
+        let wespeaker = try inspect("wespeaker-resnet34-lm", ["config.json", "model.safetensors"])
+        XCTAssertEqual(wespeaker.kind, "voiceprint")
+        XCTAssertEqual(Set(wespeaker.files.map(\.path)), ["config.json", "model.safetensors"])
     }
 
     func testHYMTProvenanceDoesNotClassifyOtherHunyuanModelsAsSpecialists() throws {

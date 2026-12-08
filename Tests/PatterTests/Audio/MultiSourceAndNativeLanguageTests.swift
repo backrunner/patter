@@ -203,4 +203,36 @@ final class MultiSourceAndNativeLanguageTests: XCTestCase {
         state.allowNativeLanguageCaptions = false
         XCTAssertFalse(PatterLanguages.allowNativeLanguageCaptions)
     }
+
+    func testMultilingualSwitchingGuardsAndBidirectionalRouting() {
+        // Mixed same-script Latin must NOT be classified as pure English or suppressed.
+        let enEs = InferenceResult(id: "m1", text: "I think maybe podemos hacerlo mañana", language: "English", languages: ["English"])
+        XCTAssertFalse(RoutedInferenceWorker.isPurelyLanguage("English", in: enEs))
+        XCTAssertNil(RoutedInferenceWorker.applyNativePolicy(enEs, native: "English", allowNativeCaptions: false, target: "English"))
+
+        // Chinese + short Japanese kana must NOT skip translation when only Chinese is understood.
+        let zhJa = InferenceResult(id: "m2", text: "我们明天下午三点在会议室见，はい。", language: "Chinese", languages: ["Chinese"])
+        XCTAssertFalse(RoutedInferenceWorker.shouldSkip(zhJa, target: "zh-Hans", understood: ["Chinese"]))
+
+        // Short phrases in understood languages skip translation cleanly.
+        let shortEn = InferenceResult(id: "m3", text: "Okay!", language: "English", languages: ["English"])
+        XCTAssertTrue(RoutedInferenceWorker.shouldSkip(shortEn, target: "zh-Hans", understood: ["English"]))
+        XCTAssertFalse(RoutedInferenceWorker.shouldSkip(shortEn, target: "zh-Hans", understood: []))
+
+        // Bidirectional routing flips target -> alternateTarget only for speech purely in target.
+        let pureZh = InferenceResult(id: "b1", text: "今天下午三点我们开个短会。", language: "Chinese", languages: ["Chinese"])
+        XCTAssertEqual(RoutedInferenceWorker.resolveTarget(for: pureZh, target: "zh-Hans", alternateTarget: "English"), "English")
+        XCTAssertEqual(RoutedInferenceWorker.resolveTarget(for: shortEn, target: "zh-Hans", alternateTarget: "English"), "zh-Hans")
+        let pureJa = InferenceResult(id: "b2", text: "明日の十時に会議室で会いましょう。", language: "Japanese", languages: ["Japanese"])
+        XCTAssertEqual(RoutedInferenceWorker.resolveTarget(for: pureJa, target: "zh-Hans", alternateTarget: "English"), "zh-Hans")
+        // Same-language alternate (e.g. zh-Hans -> zh-Hant) is ignored.
+        XCTAssertEqual(RoutedInferenceWorker.resolveTarget(for: pureZh, target: "zh-Hans", alternateTarget: "zh-Hant"), "zh-Hans")
+
+        // ASR coverage helper distinguishes Qwen3-ASR 30-language support from MT-only languages.
+        XCTAssertTrue(PatterLanguages.isASRSupported("zh-Hans"))
+        XCTAssertTrue(PatterLanguages.isASRSupported("English"))
+        XCTAssertTrue(PatterLanguages.isASRSupported("Japanese"))
+        XCTAssertFalse(PatterLanguages.isASRSupported("Ukrainian"))
+        XCTAssertFalse(PatterLanguages.isASRSupported("Hebrew"))
+    }
 }

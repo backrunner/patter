@@ -6,6 +6,7 @@ import MLXFast
 import MLXLLM
 import MLXLMCommon
 import MLXNN
+import Tokenizers
 
 // MARK: - Shared Fused Operator Helpers
 
@@ -32,6 +33,13 @@ enum FusedOps {
         MLX.compile(shapeless: true) { residual, delta, weight in
             let sum = residual + delta
             return (sum, MLXFast.rmsNorm(sum, weight: weight, eps: eps))
+        }
+    }
+
+    static func makeAddLayerNorm(eps: Float) -> @Sendable (MLXArray, MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray) {
+        MLX.compile(shapeless: true) { residual, delta, weight, bias in
+            let sum = residual + delta
+            return (sum, MLXFast.layerNorm(sum, weight: weight, bias: bias, eps: eps))
         }
     }
 
@@ -126,6 +134,9 @@ protocol FastTextTranslationRunner: AnyObject, Sendable {
     func prefillOnly(_ tokens: MLXArray, cache: [any MLXLMCommon.KVCache])
     /// Prefills suffix tokens and projects ONLY the final token through `lm_head` -> greedy token `[1]`.
     func prefillAndFirstToken(_ tokens: MLXArray, cache: [any MLXLMCommon.KVCache]) -> MLXArray
+    /// Prefills `[promptDelta | specTokens]` in one parallel pass and projects the last `specCount + 1`
+    /// positions through `lm_head` -> greedy tokens `[specCount + 1]` for 100%-lossless self-speculative verification.
+    func prefillAndSpeculate(_ tokens: MLXArray, specCount: Int, cache: [any MLXLMCommon.KVCache]) -> MLXArray
     /// Single-token compiled autoregressive decode step -> greedy next token `[1]`.
     func decodeNextToken(_ tokenArr: MLXArray, cache: [any MLXLMCommon.KVCache]) -> MLXArray
     /// Batched prefill over left-padded suffix tokens `[B, L]` with shared prefix KV -> greedy tokens `[B]`.
@@ -191,6 +202,27 @@ private func extractPrivateMLXArray(_ object: Any, named target: String) -> MLXA
     return nil
 }
 
+/// Extracts `(base, scale)` from a standard non-traditional full-headDim `MLXNN.RoPE`
+/// and precomputes its `[headDim/2]` float32 inverse frequency vector for `FusedMetalKernels.qkNormRoPE`.
+private func extractStandardRoPEInvFreq(from rope: Any, headDim: Int) -> MLXArray? {
+    guard headDim == 64 || headDim == 128 || headDim == 256 else { return nil }
+    var dims: Int?
+    var traditional: Bool?
+    var base: Float?
+    var scale: Float?
+    for child in Mirror(reflecting: rope).children {
+        switch child.label {
+        case "dimensions": dims = child.value as? Int
+        case "traditional": traditional = child.value as? Bool
+        case "base": base = child.value as? Float
+        case "scale": scale = child.value as? Float
+        default: break
+        }
+    }
+    guard dims == headDim, traditional == false, let base, let scale else { return nil }
+    return FusedMetalKernels.makeInvFreq(headDim: headDim, base: base, scale: scale)
+}
+
 // MARK: - Fast Fused Hunyuan (Hy-MT3) Runner
 
 /// Zero-extra-RAM fused inference runner tailored for `HunyuanModel` (`Hy-MT3-1.8B` / `Hy-MT3-7B`):
@@ -222,6 +254,7 @@ final class FastHunyuanRunner: FastTextTranslationRunner, @unchecked Sendable {
     private let finalNormW: MLXArray
     private let eps: Float
     private let sharedRopeFreqs: MLXArray?
+    private let sharedRopeInvFreq: MLXArray?
     private let addRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray)
     private let layers: [Layer]
 
@@ -304,8 +337,12 @@ final class FastHunyuanRunner: FastTextTranslationRunner, @unchecked Sendable {
 
         // Evaluate shared Dynamic-NTK RoPE frequencies once across all 32 layers.
         let extractedFreqs = extractPrivateMLXArray(built[0].rope, named: "_freqs")
+        let extractedInvFreq: MLXArray?
         if let extractedFreqs {
             eval(extractedFreqs)
+            extractedInvFreq = FusedMetalKernels.invFreq(fromRoPEPeriods: extractedFreqs)
+        } else {
+            extractedInvFreq = nil
         }
 
         // All layers succeeded: release replaced unfused buffers to keep active memory unchanged.
@@ -317,6 +354,7 @@ final class FastHunyuanRunner: FastTextTranslationRunner, @unchecked Sendable {
         self.finalNormW = finalNorm.weight
         self.eps = epsVal
         self.sharedRopeFreqs = extractedFreqs
+        self.sharedRopeInvFreq = extractedInvFreq
         self.addRMSNorm = FusedOps.makeAddRMSNorm(eps: epsVal)
         self.layers = built
     }
@@ -372,12 +410,37 @@ final class FastHunyuanRunner: FastTextTranslationRunner, @unchecked Sendable {
             } else {
                 offset = explicitRoPEOffset ?? layerCache.ropeOffset
             }
-            q = applyRoPE(q, layer: layer, offset: offset)
-            k = applyRoPE(k, layer: layer, offset: offset)
-
-            if let qW = layer.queryNormW, let kW = layer.keyNormW {
-                q = MLXFast.rmsNorm(q, weight: qW, eps: eps)
-                k = MLXFast.rmsNorm(k, weight: kW, eps: eps)
+            if let qW = layer.queryNormW, let kW = layer.keyNormW, let invFreq = sharedRopeInvFreq {
+                switch offset {
+                case .scalar(let s) where b == 1:
+                    if let fq = FusedMetalKernels.qkNormRoPE(q, weight: qW, invFreq: invFreq, offset: s, eps: eps, normFirst: false),
+                       let fk = FusedMetalKernels.qkNormRoPE(k, weight: kW, invFreq: invFreq, offset: s, eps: eps, normFirst: false) {
+                        q = fq
+                        k = fk
+                    } else {
+                        q = MLXFast.rmsNorm(applyRoPE(q, layer: layer, offset: offset), weight: qW, eps: eps)
+                        k = MLXFast.rmsNorm(applyRoPE(k, layer: layer, offset: offset), weight: kW, eps: eps)
+                    }
+                case .batch(let arr):
+                    if let fq = FusedMetalKernels.qkNormRoPE(q, weight: qW, invFreq: invFreq, batchOffsets: arr, eps: eps, normFirst: false),
+                       let fk = FusedMetalKernels.qkNormRoPE(k, weight: kW, invFreq: invFreq, batchOffsets: arr, eps: eps, normFirst: false) {
+                        q = fq
+                        k = fk
+                    } else {
+                        q = MLXFast.rmsNorm(applyRoPE(q, layer: layer, offset: offset), weight: qW, eps: eps)
+                        k = MLXFast.rmsNorm(applyRoPE(k, layer: layer, offset: offset), weight: kW, eps: eps)
+                    }
+                default:
+                    q = MLXFast.rmsNorm(applyRoPE(q, layer: layer, offset: offset), weight: qW, eps: eps)
+                    k = MLXFast.rmsNorm(applyRoPE(k, layer: layer, offset: offset), weight: kW, eps: eps)
+                }
+            } else {
+                q = applyRoPE(q, layer: layer, offset: offset)
+                k = applyRoPE(k, layer: layer, offset: offset)
+                if let qW = layer.queryNormW, let kW = layer.keyNormW {
+                    q = MLXFast.rmsNorm(q, weight: qW, eps: eps)
+                    k = MLXFast.rmsNorm(k, weight: kW, eps: eps)
+                }
             }
 
             let rawAttn: MLXArray
@@ -423,6 +486,19 @@ final class FastHunyuanRunner: FastTextTranslationRunner, @unchecked Sendable {
         return logits[0..., -1, 0...].argMax(axis: -1)
     }
 
+    private func projectLastTokens(_ hidden: MLXArray, count: Int) -> MLXArray {
+        let l = hidden.dim(1)
+        let k = min(l, max(1, count))
+        let tail = k == l ? hidden : hidden[0..., (l - k)..., 0...]
+        let logits: MLXArray
+        if let lmHead {
+            logits = lmHead(tail)
+        } else {
+            logits = embedTokens.asLinear(tail)
+        }
+        return logits[0, 0..., 0...].argMax(axis: -1).asType(.int32)
+    }
+
     /// Populates KV cache for a static prompt prefix WITHOUT running the 128k-vocab `lm_head`.
     func prefillOnly(_ tokens: MLXArray, cache: [any MLXLMCommon.KVCache]) {
         _ = backbone(tokens.expandedDimensions(axis: 0), cache: cache)
@@ -432,6 +508,12 @@ final class FastHunyuanRunner: FastTextTranslationRunner, @unchecked Sendable {
     func prefillAndFirstToken(_ tokens: MLXArray, cache: [any MLXLMCommon.KVCache]) -> MLXArray {
         let hidden = backbone(tokens.expandedDimensions(axis: 0), cache: cache)
         return projectLastToken(hidden)
+    }
+
+    /// Prefills `[promptDelta | specTokens]` in one pass and returns greedy predictions `[specCount + 1]`.
+    func prefillAndSpeculate(_ tokens: MLXArray, specCount: Int, cache: [any MLXLMCommon.KVCache]) -> MLXArray {
+        let hidden = backbone(tokens.expandedDimensions(axis: 0), cache: cache)
+        return projectLastTokens(hidden, count: specCount + 1)
     }
 
     /// Single-token autoregressive decode step -> returns greedy next token `[1]`.
@@ -496,6 +578,7 @@ final class FastQwen3TextRunner: FastTextTranslationRunner, @unchecked Sendable 
     private let lmHead: Linear?
     private let finalNormW: MLXArray
     private let eps: Float
+    private let sharedRopeInvFreq: MLXArray?
     private let addRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray)
     private let layers: [Layer]
 
@@ -584,6 +667,8 @@ final class FastQwen3TextRunner: FastTextTranslationRunner, @unchecked Sendable 
             ))
         }
 
+        let sharedInvFreq = extractStandardRoPEInvFreq(from: built[0].rope, headDim: built[0].headDim)
+
         FusedOps.releaseReplaced(replaced)
         Memory.clearCache()
 
@@ -591,6 +676,7 @@ final class FastQwen3TextRunner: FastTextTranslationRunner, @unchecked Sendable 
         self.lmHead = head
         self.finalNormW = finalNorm.weight
         self.eps = epsVal
+        self.sharedRopeInvFreq = sharedInvFreq
         self.addRMSNorm = FusedOps.makeAddRMSNorm(eps: epsVal)
         self.layers = built
     }
@@ -612,27 +698,50 @@ final class FastQwen3TextRunner: FastTextTranslationRunner, @unchecked Sendable 
             let layer = layers[i]
             let layerCache = cache[i]
             let (qRaw, kRaw, vRaw) = layer.qkv.project(normed)
-            var q: MLXArray
-            var k: MLXArray
-            let v: MLXArray
-            if l == 1 {
-                q = MLXFast.rmsNorm(qRaw.reshaped(b, layer.numHeads, 1, layer.headDim), weight: layer.qNormW, eps: eps)
-                k = MLXFast.rmsNorm(kRaw.reshaped(b, layer.numKvHeads, 1, layer.headDim), weight: layer.kNormW, eps: eps)
-                v = vRaw.reshaped(b, layer.numKvHeads, 1, layer.headDim)
-            } else {
-                q = MLXFast.rmsNorm(qRaw.reshaped(b, l, layer.numHeads, layer.headDim), weight: layer.qNormW, eps: eps).transposed(0, 2, 1, 3)
-                k = MLXFast.rmsNorm(kRaw.reshaped(b, l, layer.numKvHeads, layer.headDim), weight: layer.kNormW, eps: eps).transposed(0, 2, 1, 3)
-                v = vRaw.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
-            }
-
             let offset: MLXLMCommon.RoPEOffset
             if let scalar = sharedScalarOffset {
                 offset = .scalar(scalar)
             } else {
                 offset = explicitRoPEOffset ?? layerCache.ropeOffset
             }
-            q = applyRotaryPosition(layer.rope, to: q, offset: offset)
-            k = applyRotaryPosition(layer.rope, to: k, offset: offset)
+            var q: MLXArray
+            var k: MLXArray
+            let v: MLXArray
+            if l == 1 {
+                let q4 = qRaw.reshaped(b, layer.numHeads, 1, layer.headDim)
+                let k4 = kRaw.reshaped(b, layer.numKvHeads, 1, layer.headDim)
+                v = vRaw.reshaped(b, layer.numKvHeads, 1, layer.headDim)
+                if let invFreq = sharedRopeInvFreq,
+                   case .scalar(let s) = offset, b == 1,
+                   let fq = FusedMetalKernels.qkNormRoPE(q4, weight: layer.qNormW, invFreq: invFreq, offset: s, eps: eps, normFirst: true),
+                   let fk = FusedMetalKernels.qkNormRoPE(k4, weight: layer.kNormW, invFreq: invFreq, offset: s, eps: eps, normFirst: true) {
+                    q = fq
+                    k = fk
+                } else if let invFreq = sharedRopeInvFreq,
+                          case .batch(let arr) = offset,
+                          let fq = FusedMetalKernels.qkNormRoPE(q4, weight: layer.qNormW, invFreq: invFreq, batchOffsets: arr, eps: eps, normFirst: true),
+                          let fk = FusedMetalKernels.qkNormRoPE(k4, weight: layer.kNormW, invFreq: invFreq, batchOffsets: arr, eps: eps, normFirst: true) {
+                    q = fq
+                    k = fk
+                } else {
+                    q = applyRotaryPosition(layer.rope, to: MLXFast.rmsNorm(q4, weight: layer.qNormW, eps: eps), offset: offset)
+                    k = applyRotaryPosition(layer.rope, to: MLXFast.rmsNorm(k4, weight: layer.kNormW, eps: eps), offset: offset)
+                }
+            } else {
+                let q4 = qRaw.reshaped(b, l, layer.numHeads, layer.headDim).transposed(0, 2, 1, 3)
+                let k4 = kRaw.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
+                v = vRaw.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
+                if let invFreq = sharedRopeInvFreq,
+                   case .scalar(let s) = offset, b == 1,
+                   let fq = FusedMetalKernels.qkNormRoPE(q4, weight: layer.qNormW, invFreq: invFreq, offset: s, eps: eps, normFirst: true),
+                   let fk = FusedMetalKernels.qkNormRoPE(k4, weight: layer.kNormW, invFreq: invFreq, offset: s, eps: eps, normFirst: true) {
+                    q = fq
+                    k = fk
+                } else {
+                    q = applyRotaryPosition(layer.rope, to: MLXFast.rmsNorm(q4, weight: layer.qNormW, eps: eps), offset: offset)
+                    k = applyRotaryPosition(layer.rope, to: MLXFast.rmsNorm(k4, weight: layer.kNormW, eps: eps), offset: offset)
+                }
+            }
 
             let rawAttn: MLXArray
             if let simple = layerCache as? MLXLMCommon.KVCacheSimple {
@@ -677,6 +786,19 @@ final class FastQwen3TextRunner: FastTextTranslationRunner, @unchecked Sendable 
         return logits[0..., -1, 0...].argMax(axis: -1)
     }
 
+    private func projectLastTokens(_ hidden: MLXArray, count: Int) -> MLXArray {
+        let l = hidden.dim(1)
+        let k = min(l, max(1, count))
+        let tail = k == l ? hidden : hidden[0..., (l - k)..., 0...]
+        let logits: MLXArray
+        if let lmHead {
+            logits = lmHead(tail)
+        } else {
+            logits = embedTokens.asLinear(tail)
+        }
+        return logits[0, 0..., 0...].argMax(axis: -1).asType(.int32)
+    }
+
     func prefillOnly(_ tokens: MLXArray, cache: [any MLXLMCommon.KVCache]) {
         _ = backbone(tokens.expandedDimensions(axis: 0), cache: cache)
     }
@@ -684,6 +806,11 @@ final class FastQwen3TextRunner: FastTextTranslationRunner, @unchecked Sendable 
     func prefillAndFirstToken(_ tokens: MLXArray, cache: [any MLXLMCommon.KVCache]) -> MLXArray {
         let hidden = backbone(tokens.expandedDimensions(axis: 0), cache: cache)
         return projectLastToken(hidden)
+    }
+
+    func prefillAndSpeculate(_ tokens: MLXArray, specCount: Int, cache: [any MLXLMCommon.KVCache]) -> MLXArray {
+        let hidden = backbone(tokens.expandedDimensions(axis: 0), cache: cache)
+        return projectLastTokens(hidden, count: specCount + 1)
     }
 
     func decodeNextToken(_ tokenArr: MLXArray, cache: [any MLXLMCommon.KVCache]) -> MLXArray {
@@ -753,15 +880,34 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
     }
 
     private struct EncoderLayer {
+        let attnNormW: MLXArray?
+        let attnNormB: MLXArray?
         let attnNorm: LayerNorm
         let qkv: Linear
         let outProj: Linear
+        let finalNormW: MLXArray?
+        let finalNormB: MLXArray?
         let finalNorm: LayerNorm
         let fc1: Linear
         let fc2: Linear
         let numHeads: Int
         let headDim: Int
         let scale: Float
+    }
+
+    /// Per-scope incremental audio encoder & self-speculative decoder cache for growing live drafts:
+    /// - caches completed 100-frame (1.0 s) Conv2d blocks and completed 800-frame (8.0 s) ViT windows;
+    /// - retains `lastDecodedTokens` so subsequent growing drafts / finals verify the stable text prefix
+    ///   in ONE parallel prefill pass (100% lossless greedy speculative verification).
+    final class IncrementalAudioCache {
+        var sampleCount: Int = 0
+        var prefixSignature: Data = Data()
+        var gain: Float = 1.0
+        var lastMaxLogMel: Float = -.infinity
+        var completedWindows: [MLXArray] = [] // full nWindowInfer (8.0 s) ViT outputs
+        var activeWindowIndex: Int = 0
+        var activeWindowConvChunks: [MLXArray] = [] // full chunkSize (1.0 s) Conv2d+posEmb outputs
+        var lastDecodedTokens: [Int] = []
     }
 
     private struct FusedAudioEncoder {
@@ -772,6 +918,9 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
         let posEmb: MLXArray
         let layers: [EncoderLayer]
         let lnPost: LayerNorm
+        let lnPostW: MLXArray?
+        let lnPostB: MLXArray?
+        let addLayerNorm: (@Sendable (MLXArray, MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray))?
         let proj1: Linear
         let proj2: Linear
         let chunkSize: Int
@@ -782,58 +931,166 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
             (0..<3).reduce(inputLength) { length, _ in (length + 1) / 2 }
         }
 
+        private static let compiledGelu: @Sendable (MLXArray) -> MLXArray = MLX.compile(shapeless: true) { x in
+            gelu(x)
+        }
+
         /// Zero-sync audio encoder: runs Conv2d -> 24-layer fused-QKV ViT -> projection
         /// in one unbroken Metal graph with ZERO intermediate CPU/GPU sync barriers.
-        func encode(_ melSpec: MLXArray) -> MLXArray {
+        /// When `incremental` is provided and `maxLogMel` matches, reuses previously computed
+        /// 1.0 s Conv2d chunks and 8.0 s ViT windows across growing live drafts.
+        func encode(_ melSpec: MLXArray, incremental: IncrementalAudioCache? = nil, maxLogMel: Float? = nil) -> MLXArray {
             let totalFrames = melSpec.dim(0)
+            let canReuse: Bool
+            if let inc = incremental, let curMax = maxLogMel,
+               abs(curMax - inc.lastMaxLogMel) < 1e-4 {
+                canReuse = true
+            } else {
+                canReuse = false
+                if let inc = incremental {
+                    inc.completedWindows.removeAll(keepingCapacity: true)
+                    inc.activeWindowIndex = 0
+                    inc.activeWindowConvChunks.removeAll(keepingCapacity: true)
+                    if let curMax = maxLogMel { inc.lastMaxLogMel = curMax }
+                }
+            }
+
             var windows = [MLXArray]()
+            var windowIdx = 0
             var startFrame = 0
             while startFrame < totalFrames {
                 let endFrame = min(startFrame + nWindowInfer, totalFrames)
-                windows.append(encodeWindow(melSpec[startFrame..<endFrame]))
+                let isFullWindow = (endFrame - startFrame) == nWindowInfer
+                if canReuse, let inc = incremental, isFullWindow, windowIdx < inc.completedWindows.count {
+                    windows.append(inc.completedWindows[windowIdx])
+                } else {
+                    let cachedChunks: [MLXArray]? = (canReuse && incremental?.activeWindowIndex == windowIdx)
+                        ? incremental?.activeWindowConvChunks
+                        : nil
+                    let (winOut, updatedFullChunks) = encodeWindow(
+                        melSpec[startFrame..<endFrame],
+                        cachedFullConvChunks: cachedChunks
+                    )
+                    windows.append(winOut)
+                    if let inc = incremental {
+                        if isFullWindow {
+                            if windowIdx == inc.completedWindows.count {
+                                asyncEval(winOut)
+                                inc.completedWindows.append(winOut)
+                            }
+                            if inc.activeWindowIndex == windowIdx {
+                                inc.activeWindowIndex = windowIdx + 1
+                                inc.activeWindowConvChunks.removeAll(keepingCapacity: true)
+                            }
+                        } else if !updatedFullChunks.isEmpty {
+                            asyncEval(updatedFullChunks)
+                            inc.activeWindowIndex = windowIdx
+                            inc.activeWindowConvChunks = updatedFullChunks
+                        }
+                    }
+                }
                 startFrame = endFrame
+                windowIdx += 1
             }
             return windows.count == 1 ? windows[0] : MLX.concatenated(windows, axis: 0)
         }
 
-        private func encodeWindow(_ melFrames: MLXArray) -> MLXArray {
+        private func encodeWindow(
+            _ melFrames: MLXArray,
+            cachedFullConvChunks: [MLXArray]? = nil
+        ) -> (output: MLXArray, fullConvChunks: [MLXArray]) {
             let numFrames = melFrames.dim(0)
             let numChunks = (numFrames + chunkSize - 1) / chunkSize
-            var paddedChunks = [MLXArray]()
-            var chunkLengths = [Int]()
-            paddedChunks.reserveCapacity(numChunks)
-            chunkLengths.reserveCapacity(numChunks)
-
-            for j in 0..<numChunks {
-                let start = j * chunkSize
-                let end = min(start + chunkSize, numFrames)
-                let clen = end - start
-                let transposed = melFrames[start..<end].transposed(1, 0) // [nMels, clen]
-                if clen < chunkSize {
-                    paddedChunks.append(MLX.padded(transposed, widths: [IntOrPair((0, 0)), IntOrPair((0, chunkSize - clen))]))
-                } else {
-                    paddedChunks.append(transposed)
-                }
-                chunkLengths.append(clen)
-            }
-
-            var x = MLX.stacked(paddedChunks, axis: 0).expandedDimensions(axis: -1)
-            x = gelu(conv2d1(x))
-            x = gelu(conv2d2(x))
-            x = gelu(conv2d3(x))
-
-            let f = x.dim(1), t = x.dim(2), c = x.dim(3)
-            x = x.transposed(0, 2, 3, 1).reshaped(numChunks, t, c * f)
-            x = convOut(x) + posEmb[0..<t].expandedDimensions(axis: 0)
+            let fullChunkCount = numFrames / chunkSize
+            let reuseCount = min(cachedFullConvChunks?.count ?? 0, fullChunkCount)
 
             var hiddenParts = [MLXArray]()
             hiddenParts.reserveCapacity(numChunks)
-            for i in 0..<numChunks {
-                let validLen = Self.lengthAfterConv(chunkLengths[i])
-                hiddenParts.append(x[i, 0..<validLen])
+            var fullChunksOut = [MLXArray]()
+            fullChunksOut.reserveCapacity(fullChunkCount)
+
+            if let cached = cachedFullConvChunks, reuseCount > 0 {
+                for i in 0..<reuseCount {
+                    hiddenParts.append(cached[i])
+                    fullChunksOut.append(cached[i])
+                }
             }
+
+            let computeCount = numChunks - reuseCount
+            if computeCount > 0 {
+                var paddedChunks = [MLXArray]()
+                var chunkLengths = [Int]()
+                paddedChunks.reserveCapacity(computeCount)
+                chunkLengths.reserveCapacity(computeCount)
+
+                for j in reuseCount..<numChunks {
+                    let start = j * chunkSize
+                    let end = min(start + chunkSize, numFrames)
+                    let clen = end - start
+                    let transposed = melFrames[start..<end].transposed(1, 0) // [nMels, clen]
+                    if clen < chunkSize {
+                        paddedChunks.append(MLX.padded(transposed, widths: [IntOrPair((0, 0)), IntOrPair((0, chunkSize - clen))]))
+                    } else {
+                        paddedChunks.append(transposed)
+                    }
+                    chunkLengths.append(clen)
+                }
+
+                var x = MLX.stacked(paddedChunks, axis: 0).expandedDimensions(axis: -1)
+                x = Self.compiledGelu(conv2d1(x))
+                x = Self.compiledGelu(conv2d2(x))
+                x = Self.compiledGelu(conv2d3(x))
+
+                let f = x.dim(1), t = x.dim(2), c = x.dim(3)
+                x = x.transposed(0, 2, 3, 1).reshaped(computeCount, t, c * f)
+                x = convOut(x) + posEmb[0..<t].expandedDimensions(axis: 0)
+
+                for localIdx in 0..<computeCount {
+                    let clen = chunkLengths[localIdx]
+                    let validLen = Self.lengthAfterConv(clen)
+                    let part = x[localIdx, 0..<validLen]
+                    hiddenParts.append(part)
+                    if clen == chunkSize {
+                        fullChunksOut.append(part)
+                    }
+                }
+            }
+
             var h = MLX.concatenated(hiddenParts, axis: 0).expandedDimensions(axis: 0) // [1, L, dModel]
             let seqLen = h.dim(1)
+
+            if let addLN = addLayerNorm,
+               let firstW = layers[0].attnNormW, let firstB = layers[0].attnNormB,
+               let postW = lnPostW, let postB = lnPostB {
+                var normed = MLXFast.layerNorm(h, weight: firstW, bias: firstB, eps: lnPost.eps)
+                for i in 0..<layers.count {
+                    let layer = layers[i]
+                    let qkvOut = layer.qkv(normed)
+                    let q = qkvOut[.ellipsis, 0..<dModel]
+                        .reshaped(1, seqLen, layer.numHeads, layer.headDim).transposed(0, 2, 1, 3)
+                    let k = qkvOut[.ellipsis, dModel..<(2 * dModel)]
+                        .reshaped(1, seqLen, layer.numHeads, layer.headDim).transposed(0, 2, 1, 3)
+                    let v = qkvOut[.ellipsis, (2 * dModel)...]
+                        .reshaped(1, seqLen, layer.numHeads, layer.headDim).transposed(0, 2, 1, 3)
+                    let attn = MLXFast.scaledDotProductAttention(
+                        queries: q, keys: k, values: v, scale: layer.scale, mask: .none
+                    ).transposed(0, 2, 1, 3).reshaped(1, seqLen, dModel)
+                    let (hAfterAttn, ffnNormed) = addLN(h, layer.outProj(attn), layer.finalNormW!, layer.finalNormB!)
+                    let mlpOut = layer.fc2(Self.compiledGelu(layer.fc1(ffnNormed)))
+                    if i + 1 < layers.count {
+                        let next = layers[i + 1]
+                        let (hNext, nextNormed) = addLN(hAfterAttn, mlpOut, next.attnNormW!, next.attnNormB!)
+                        h = hNext
+                        normed = nextNormed
+                    } else {
+                        let (hFinal, finalNormed) = addLN(hAfterAttn, mlpOut, postW, postB)
+                        h = hFinal
+                        normed = finalNormed
+                    }
+                }
+                let flat = normed.squeezed(axis: 0)
+                return (proj2(Self.compiledGelu(proj1(flat))), fullChunksOut)
+            }
 
             for layer in layers {
                 let normed = layer.attnNorm(h)
@@ -848,11 +1105,11 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
                     queries: q, keys: k, values: v, scale: layer.scale, mask: .none
                 ).transposed(0, 2, 1, 3).reshaped(1, seqLen, dModel)
                 h = h + layer.outProj(attn)
-                h = h + layer.fc2(gelu(layer.fc1(layer.finalNorm(h))))
+                h = h + layer.fc2(Self.compiledGelu(layer.fc1(layer.finalNorm(h))))
             }
 
             let flat = h.squeezed(axis: 0)
-            return proj2(gelu(proj1(lnPost(flat))))
+            return (proj2(Self.compiledGelu(proj1(lnPost(flat)))), fullChunksOut)
         }
     }
 
@@ -862,6 +1119,7 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
     private let lmHead: Linear?
     private let finalNormW: MLXArray
     private let eps: Float
+    private let sharedRopeInvFreq: MLXArray?
     private let addRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray)
     private let layers: [Layer]
     private let nWindowInfer: Int
@@ -963,6 +1221,7 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
             var eLayers = [EncoderLayer]()
             eLayers.reserveCapacity(rawEncLayers.count)
             var ok = true
+            var allFusableNorms = (lnPost.weight != nil && lnPost.bias != nil)
             for eBlk in rawEncLayers {
                 guard let aNorm = FusedOps.childModule(eBlk, key: "self_attn_layer_norm") as? LayerNorm,
                       let fNorm = FusedOps.childModule(eBlk, key: "final_layer_norm") as? LayerNorm,
@@ -978,9 +1237,15 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
                     ok = false
                     break
                 }
+                if aNorm.weight == nil || aNorm.bias == nil || fNorm.weight == nil || fNorm.bias == nil
+                    || abs(aNorm.eps - lnPost.eps) >= 1e-12 || abs(fNorm.eps - lnPost.eps) >= 1e-12 {
+                    allFusableNorms = false
+                }
                 encoderReplaced.append(contentsOf: [eq, ek, ev])
                 eLayers.append(EncoderLayer(
-                    attnNorm: aNorm, qkv: qkv, outProj: eo, finalNorm: fNorm,
+                    attnNormW: aNorm.weight, attnNormB: aNorm.bias, attnNorm: aNorm,
+                    qkv: qkv, outProj: eo,
+                    finalNormW: fNorm.weight, finalNormB: fNorm.bias, finalNorm: fNorm,
                     fc1: fc1, fc2: fc2, numHeads: eHeads, headDim: eHeadDim, scale: eScale
                 ))
             }
@@ -994,7 +1259,10 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
                 eval(pe)
                 builtEncoder = FusedAudioEncoder(
                     conv2d1: c1, conv2d2: c2, conv2d3: c3, convOut: cOut, posEmb: pe,
-                    layers: eLayers, lnPost: lnPost, proj1: p1, proj2: p2,
+                    layers: eLayers, lnPost: lnPost,
+                    lnPostW: lnPost.weight, lnPostB: lnPost.bias,
+                    addLayerNorm: allFusableNorms ? FusedOps.makeAddLayerNorm(eps: lnPost.eps) : nil,
+                    proj1: p1, proj2: p2,
                     chunkSize: audioCfg.nWindow * 2, nWindowInfer: audioCfg.nWindowInfer, dModel: audioCfg.dModel
                 )
             }
@@ -1012,6 +1280,8 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
         let sEmb = embed(MLXArray(suffixTokens).expandedDimensions(axis: 0))
         eval(hann, filters, pEmb, sEmb)
 
+        let sharedInvFreq = extractStandardRoPEInvFreq(from: built[0].rope, headDim: textCfg.headDim)
+
         // All layers & precomputed buffers succeeded: release replaced unfused weights.
         FusedOps.releaseReplaced(replaced)
         if builtEncoder != nil { FusedOps.releaseReplaced(encoderReplaced) }
@@ -1023,6 +1293,7 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
         self.lmHead = head
         self.finalNormW = finalNorm.weight
         self.eps = epsVal
+        self.sharedRopeInvFreq = sharedInvFreq
         self.addRMSNorm = FusedOps.makeAddRMSNorm(eps: epsVal)
         self.layers = built
         self.nWindowInfer = model.config.audioConfig.nWindowInfer
@@ -1031,6 +1302,8 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
         self.prefixEmbeds = pEmb
         self.suffixEmbeds = sEmb
     }
+
+    var prefixTokenCount: Int { prefixEmbeds.dim(1) }
 
     /// Computes exact Whisper-style Slaney log-Mel spectrogram using cached window/filters and zero intermediate syncs.
     func computeMel(_ audio: MLXArray) -> MLXArray {
@@ -1042,62 +1315,103 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
         return FusedOps.whisperLogMel(mel)
     }
 
+    /// Computes log-Mel plus its scalar global peak (needed for bit-exact incremental audio-chunk cache validation).
+    func computeMelWithPeak(_ audio: MLXArray) -> (mel: MLXArray, maxLogMel: Float) {
+        let freqs = MLXAudioCore.stft(audio: audio, window: hannWindow, nFft: 400, hopLength: 160)
+        let numFrames = freqs.dim(0)
+        let kept = numFrames > 1 ? freqs[0..<(numFrames - 1)] : freqs
+        let magnitudes = MLX.abs(kept).square()
+        let mel = MLX.matmul(magnitudes, melFilterbank)
+        let clipped = MLX.log10(MLX.maximum(mel, Float(1e-10)))
+        let maxArr = clipped.max()
+        let normalized = (MLX.maximum(clipped, maxArr - Float(8.0)) + Float(4.0)) * Float(0.25)
+        eval(maxArr)
+        return (normalized, maxArr.item(Float.self))
+    }
+
     private func backbone(inputsEmbeds: MLXArray, cache: [any MLXAudioCore.KVCache]) -> MLXArray {
         var h = inputsEmbeds
         let b = h.dim(0)
         let l = h.dim(1)
-        let mask = MLXAudioCore.createAttentionMask(h: h, cache: cache.first)
+        let mask: MLXFast.ScaledDotProductAttentionMaskMode =
+            l == 1 ? .none : MLXAudioCore.createAttentionMask(h: h, cache: cache.first)
         var normed = MLXFast.rmsNorm(h, weight: layers[0].inputNormW, eps: eps)
 
         for i in 0..<layers.count {
             let layer = layers[i]
             let layerCache = cache[i]
 
-            var q: MLXArray
-            var k: MLXArray
-            var v: MLXArray
+            var qRaw: MLXArray
+            var kRaw: MLXArray
+            var vRaw: MLXArray
             switch layer.qkv {
             case .fusedQKV(let proj, let qDim, let kDim):
                 let qkv = proj(normed)
-                q = qkv[.ellipsis, 0..<qDim]
-                k = qkv[.ellipsis, qDim..<(qDim + kDim)]
-                v = qkv[.ellipsis, (qDim + kDim)...]
+                qRaw = qkv[.ellipsis, 0..<qDim]
+                kRaw = qkv[.ellipsis, qDim..<(qDim + kDim)]
+                vRaw = qkv[.ellipsis, (qDim + kDim)...]
             case .fusedQKAndV(let qkProj, let vProj, let qDim):
                 let qk = qkProj(normed)
-                q = qk[.ellipsis, 0..<qDim]
-                k = qk[.ellipsis, qDim...]
-                v = vProj(normed)
+                qRaw = qk[.ellipsis, 0..<qDim]
+                kRaw = qk[.ellipsis, qDim...]
+                vRaw = vProj(normed)
             case .separate(let wq, let wk, let wv):
-                q = wq(normed)
-                k = wk(normed)
-                v = wv(normed)
+                qRaw = wq(normed)
+                kRaw = wk(normed)
+                vRaw = wv(normed)
             }
 
-            // Match Qwen3ASRTextAttention exact order: reshape -> Q/K RMSNorm -> transpose -> RoPE.
-            q = MLXFast.rmsNorm(q.reshaped(b, l, layer.numHeads, layer.headDim), weight: layer.qNormW, eps: eps)
-                .transposed(0, 2, 1, 3)
-            k = MLXFast.rmsNorm(k.reshaped(b, l, layer.numKvHeads, layer.headDim), weight: layer.kNormW, eps: eps)
-                .transposed(0, 2, 1, 3)
-            v = v.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
-
             let offset = layerCache.offset
-            q = layer.rope(q, offset: offset)
-            k = layer.rope(k, offset: offset)
+            let q: MLXArray
+            let k: MLXArray
+            let v: MLXArray
+            if l == 1 {
+                // Zero-transpose fast layout + single-warp fused Metal QK-RMSNorm+RoPE kernel.
+                let q4 = qRaw.reshaped(b, layer.numHeads, 1, layer.headDim)
+                let k4 = kRaw.reshaped(b, layer.numKvHeads, 1, layer.headDim)
+                v = vRaw.reshaped(b, layer.numKvHeads, 1, layer.headDim)
+                if let invFreq = sharedRopeInvFreq, b == 1,
+                   let fq = FusedMetalKernels.qkNormRoPE(q4, weight: layer.qNormW, invFreq: invFreq, offset: offset, eps: eps, normFirst: true),
+                   let fk = FusedMetalKernels.qkNormRoPE(k4, weight: layer.kNormW, invFreq: invFreq, offset: offset, eps: eps, normFirst: true) {
+                    q = fq
+                    k = fk
+                } else {
+                    q = layer.rope(MLXFast.rmsNorm(q4, weight: layer.qNormW, eps: eps), offset: offset)
+                    k = layer.rope(MLXFast.rmsNorm(k4, weight: layer.kNormW, eps: eps), offset: offset)
+                }
+            } else {
+                let q4 = qRaw.reshaped(b, l, layer.numHeads, layer.headDim).transposed(0, 2, 1, 3)
+                let k4 = kRaw.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
+                v = vRaw.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
+                if let invFreq = sharedRopeInvFreq, b == 1,
+                   let fq = FusedMetalKernels.qkNormRoPE(q4, weight: layer.qNormW, invFreq: invFreq, offset: offset, eps: eps, normFirst: true),
+                   let fk = FusedMetalKernels.qkNormRoPE(k4, weight: layer.kNormW, invFreq: invFreq, offset: offset, eps: eps, normFirst: true) {
+                    q = fq
+                    k = fk
+                } else {
+                    q = layer.rope(MLXFast.rmsNorm(q4, weight: layer.qNormW, eps: eps), offset: offset)
+                    k = layer.rope(MLXFast.rmsNorm(k4, weight: layer.kNormW, eps: eps), offset: offset)
+                }
+            }
 
-            let attnOut = MLXAudioCore.attentionWithCacheUpdate(
-                queries: q,
-                keys: k,
-                values: v,
-                cache: layerCache,
-                scale: layer.scale,
-                mask: mask
-            ).transposed(0, 2, 1, 3).reshaped(b, l, -1)
+            let rawAttn: MLXArray
+            if let simple = layerCache as? MLXAudioCore.KVCacheSimple {
+                let (ck, cv) = simple.update(keys: k, values: v)
+                rawAttn = MLXFast.scaledDotProductAttention(
+                    queries: q, keys: ck, values: cv, scale: layer.scale, mask: mask
+                )
+            } else {
+                rawAttn = MLXAudioCore.attentionWithCacheUpdate(
+                    queries: q, keys: k, values: v, cache: layerCache, scale: layer.scale, mask: mask
+                )
+            }
+            let attnOut = l == 1
+                ? rawAttn.reshaped(b, 1, -1)
+                : rawAttn.transposed(0, 2, 1, 3).reshaped(b, l, -1)
 
             let rAttn = layer.wo(attnOut)
             let (hAfterAttn, postNormed) = addRMSNorm(h, rAttn, layer.postNormW)
-            let gateUpOut = layer.gateUp(postNormed)
-            let half = gateUpOut.dim(-1) / 2
-            let mlpOut = layer.down(FusedOps.swiglu(gateUpOut[.ellipsis, 0..<half], gateUpOut[.ellipsis, half...]))
+            let mlpOut = layer.down(FusedOps.gateUpSwiglu(layer.gateUp(postNormed)))
 
             if i + 1 < layers.count {
                 let (hNext, nextNormed) = addRMSNorm(hAfterAttn, mlpOut, layers[i + 1].inputNormW)
@@ -1123,22 +1437,694 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
         return logits[0..., -1, 0...].argMax(axis: -1)
     }
 
-    /// Encodes padded 16 kHz audio, splices pre-embedded prompt tensors directly on GPU (0 syncs),
-    /// prefills decoder KV cache, and projects ONLY the final token -> greedy first token `[1]`.
-    func prefillAudioAndFirstToken(_ paddedAudio: MLXArray, cache: [any MLXAudioCore.KVCache]) -> MLXArray {
-        let melSpec = computeMel(paddedAudio) // [numFrames, nMels]
-        let audioFeatures: MLXArray
-        if let fusedEncoder {
-            audioFeatures = fusedEncoder.encode(melSpec)
-        } else if melSpec.dim(0) <= nWindowInfer {
-            audioFeatures = audioTower.encodeSingleWindow(melSpec)
+    private func projectLastTokens(_ hidden: MLXArray, count: Int) -> MLXArray {
+        let l = hidden.dim(1)
+        let k = min(l, max(1, count))
+        let tail = k == l ? hidden : hidden[0..., (l - k)..., 0...]
+        let logits: MLXArray
+        if let lmHead {
+            logits = lmHead(tail)
         } else {
-            let inputFeatures = melSpec.transposed(1, 0).expandedDimensions(axis: 0)
-            audioFeatures = audioTower(inputFeatures, featureAttentionMask: nil)
+            logits = embedTokens.asLinear(tail)
         }
+        return logits[0, 0..., 0...].argMax(axis: -1).asType(.int32)
+    }
+
+    private func encodeAudioFeatures(
+        _ paddedAudio: MLXArray,
+        incrementalCache: IncrementalAudioCache?
+    ) -> MLXArray {
+        if let fusedEncoder {
+            if let incrementalCache {
+                let (melSpec, maxLogMel) = computeMelWithPeak(paddedAudio)
+                return fusedEncoder.encode(melSpec, incremental: incrementalCache, maxLogMel: maxLogMel)
+            } else {
+                let melSpec = computeMel(paddedAudio)
+                return fusedEncoder.encode(melSpec)
+            }
+        } else {
+            let melSpec = computeMel(paddedAudio)
+            if melSpec.dim(0) <= nWindowInfer {
+                return audioTower.encodeSingleWindow(melSpec)
+            } else {
+                let inputFeatures = melSpec.transposed(1, 0).expandedDimensions(axis: 0)
+                return audioTower(inputFeatures, featureAttentionMask: nil)
+            }
+        }
+    }
+
+    /// Pre-warms the static `<|im_start|>system...<|audio_start|>` KV prefix ONCE without running `lm_head`.
+    func prefillPrefixOnly(cache: [any MLXAudioCore.KVCache]) {
+        _ = backbone(inputsEmbeds: prefixEmbeds, cache: cache)
+    }
+
+    /// Encodes padded 16 kHz audio, splices pre-embedded prompt tensors directly on GPU,
+    /// prefills decoder KV cache, and projects ONLY the final token -> greedy first token `[1]`.
+    func prefillAudioAndFirstToken(
+        _ paddedAudio: MLXArray,
+        cache: [any MLXAudioCore.KVCache],
+        prefixCached: Bool = false,
+        incrementalCache: IncrementalAudioCache? = nil
+    ) -> MLXArray {
+        let audioFeatures = encodeAudioFeatures(paddedAudio, incrementalCache: incrementalCache)
         let alignedAudio = audioFeatures.asType(prefixEmbeds.dtype).expandedDimensions(axis: 0)
-        let inputsEmbeds = MLX.concatenated([prefixEmbeds, alignedAudio, suffixEmbeds], axis: 1)
+        let inputsEmbeds: MLXArray
+        if prefixCached {
+            inputsEmbeds = MLX.concatenated([alignedAudio, suffixEmbeds], axis: 1)
+        } else {
+            inputsEmbeds = MLX.concatenated([prefixEmbeds, alignedAudio, suffixEmbeds], axis: 1)
+        }
         let hidden = backbone(inputsEmbeds: inputsEmbeds, cache: cache)
+        return projectLastToken(hidden)
+    }
+
+    /// Encodes padded 16 kHz audio AND prefills `[audio | suffix | specTokens]` in ONE parallel pass,
+    /// returning greedy argMax predictions `[specTokens.count + 1]` for 100%-lossless self-speculative
+    /// prefix verification across growing live drafts & finals.
+    func prefillAudioAndSpeculate(
+        _ paddedAudio: MLXArray,
+        specTokens: [Int32],
+        cache: [any MLXAudioCore.KVCache],
+        prefixCached: Bool = false,
+        incrementalCache: IncrementalAudioCache? = nil
+    ) -> MLXArray {
+        let audioFeatures = encodeAudioFeatures(paddedAudio, incrementalCache: incrementalCache)
+        let alignedAudio = audioFeatures.asType(prefixEmbeds.dtype).expandedDimensions(axis: 0)
+        let specEmbeds = embedTokens(MLXArray(specTokens).expandedDimensions(axis: 0)).asType(prefixEmbeds.dtype)
+        let inputsEmbeds: MLXArray
+        if prefixCached {
+            inputsEmbeds = MLX.concatenated([alignedAudio, suffixEmbeds, specEmbeds], axis: 1)
+        } else {
+            inputsEmbeds = MLX.concatenated([prefixEmbeds, alignedAudio, suffixEmbeds, specEmbeds], axis: 1)
+        }
+        let hidden = backbone(inputsEmbeds: inputsEmbeds, cache: cache)
+        return projectLastTokens(hidden, count: specTokens.count + 1)
+    }
+
+    /// Single-token fused autoregressive decode step -> greedy next token `[1]`.
+    func decodeNextToken(_ tokenArr: MLXArray, cache: [any MLXAudioCore.KVCache]) -> MLXArray {
+        let embeds = embedTokens(tokenArr.reshaped(1, 1))
+        let hidden = backbone(inputsEmbeds: embeds, cache: cache)
+        return projectLastToken(hidden)
+    }
+}
+
+// MARK: - Fast Fused VibeVoice-ASR Runner
+
+/// Zero-extra-RAM fused inference runner for Microsoft `VibeVoiceASRModel` (both quantized 4-bit/8-bit
+/// and unquantized BF16, and both Streaming and Long-form checkpoints):
+/// 1. Fuses `q_proj + k_proj + v_proj` (preserving Qwen2's QKV biases) and `gate_proj + up_proj`
+///    across all 28 `Qwen2Model` decoder layers, releasing replaced buffers for 0 MiB extra RAM.
+/// 2. Compiles `gateUpSwiglu` + `addRMSNorm` and uses zero-transpose `L == 1` single-token decode.
+/// 3. Eliminates prefill `lm_head` waste (projects ONLY the final token through the 152k-vocab head;
+///    uses zero `lm_head` during static system-prompt prefix caching and `<|text_chunk_end|>` commits).
+/// 4. Pre-embeds static system prompts and speech delimiter tokens once at load time.
+final class FastVibeVoiceRunner: @unchecked Sendable {
+    private struct Layer {
+        let inputNormW: MLXArray
+        let postNormW: MLXArray
+        let qkv: SharedQKVProjection
+        let wo: Linear
+        let rope: RoPE
+        let numHeads: Int
+        let numKvHeads: Int
+        let headDim: Int
+        let scale: Float
+        let gateUp: Linear
+        let down: Linear
+    }
+
+    /// Zero-sync BF16/FP16 fused VibeVoice audio encoder eliminating all 68 per-block GPU->CPU `eval()`
+    /// barriers across both `acoustic_tokenizer` and `semantic_tokenizer`, pre-folding LayerScale `gamma`
+    /// & `ffn_gamma` directly into Conv1d / Linear weights, and running `acoustic + semantic` in one graph.
+    private struct FusedVibeVoiceAudioEncoder {
+        struct CausalConv {
+            let weight: MLXArray
+            let bias: MLXArray?
+            let kernelSize: Int
+            let stride: Int
+            let groups: Int
+
+            func callAsFunction(_ input: MLXArray) -> MLXArray {
+                let extra = (stride - input.dim(1) % stride) % stride
+                let x = MLX.padded(
+                    input,
+                    widths: [.init((0, 0)), .init((kernelSize - stride, extra)), .init((0, 0))]
+                )
+                var y = MLX.conv1d(x, weight, stride: stride, padding: 0, dilation: 1, groups: groups)
+                if let bias { y = y + bias }
+                return y
+            }
+        }
+
+        enum NormKind {
+            case rms(weight: MLXArray, eps: Float)
+            case layer(weight: MLXArray?, bias: MLXArray?, eps: Float)
+
+            func apply(_ x: MLXArray) -> MLXArray {
+                switch self {
+                case .rms(let w, let eps):
+                    return MLXFast.rmsNorm(x, weight: w, eps: eps)
+                case .layer(let w, let b, let eps):
+                    return MLXFast.layerNorm(x, weight: w, bias: b, eps: eps)
+                }
+            }
+        }
+
+        struct Block {
+            let norm: NormKind
+            let ffnNorm: NormKind
+            let depthwiseConv: CausalConv // gamma pre-folded into weight & bias!
+            let ffnLinear1: Linear
+            let ffnLinear2: Linear        // ffnGamma pre-folded when unquantized!
+            let residualFFNGamma: MLXArray? // non-nil only if ffnLinear2 is QuantizedLinear
+
+            func callAsFunction(_ input: MLXArray) -> MLXArray {
+                let h = input + depthwiseConv(norm.apply(input))
+                var out = ffnLinear2(FusedVibeVoiceAudioEncoder.compiledGelu(ffnLinear1(ffnNorm.apply(h))))
+                if let g = residualFFNGamma { out = out * g }
+                return h + out
+            }
+        }
+
+        struct Branch {
+            let downsamples: [CausalConv]
+            let stages: [[Block]]
+            let finalNorm: NormKind?
+            let head: CausalConv
+            let fc1: Linear
+            let connNormW: MLXArray
+            let connNormEps: Float
+            let fc2: Linear
+            let hopLength: Int
+            let receptiveField: Int
+
+            func forwardChunk(_ waveform: MLXArray) -> MLXArray {
+                var x = waveform.expandedDimensions(axis: -1)
+                for i in stages.indices {
+                    x = downsamples[i](x)
+                    for block in stages[i] {
+                        x = block(x)
+                    }
+                }
+                if let finalNorm { x = finalNorm.apply(x) }
+                let latent = head(x)
+                return fc2(MLXFast.rmsNorm(fc1(latent), weight: connNormW, eps: connNormEps))
+            }
+
+            func encode(_ waveform: MLXArray, chunkSamples: Int = 240_000) -> MLXArray {
+                let step = max(1, chunkSamples / hopLength) * hopLength
+                if waveform.dim(1) <= step {
+                    return forwardChunk(waveform)
+                }
+                let context = ((receptiveField + hopLength - 1) / hopLength) * hopLength
+                var parts = [MLXArray]()
+                for start in Swift.stride(from: 0, to: waveform.dim(1), by: step) {
+                    let left = max(0, start - context)
+                    let right = min(start + step, waveform.dim(1))
+                    let out = forwardChunk(waveform[0..., left..<right])
+                    let trimmed = out[0..., ((start - left) / hopLength)..., 0...]
+                    parts.append(trimmed)
+                }
+                return parts.count == 1 ? parts[0] : MLX.concatenated(parts, axis: 1)
+            }
+        }
+
+        private static let compiledGelu: @Sendable (MLXArray) -> MLXArray = MLX.compile(shapeless: true) { x in
+            gelu(x)
+        }
+
+        let acoustic: Branch
+        let semantic: Branch
+        let computeDType: DType
+
+        func encode(_ waveform: MLXArray) -> MLXArray {
+            let wf = (waveform.ndim == 1 ? waveform.expandedDimensions(axis: 0) : waveform).asType(computeDType)
+            return acoustic.encode(wf) + semantic.encode(wf)
+        }
+
+        private static func extractNorm(_ mod: Module, dtype: DType) -> NormKind? {
+            if let rms = mod as? RMSNorm {
+                return .rms(weight: rms.weight.asType(dtype), eps: rms.eps)
+            }
+            if let ln = mod as? LayerNorm {
+                return .layer(weight: ln.weight?.asType(dtype), bias: ln.bias?.asType(dtype), eps: ln.eps)
+            }
+            return nil
+        }
+
+        private static func castLinear(_ linear: Linear, dtype: DType, scaleRowsBy gamma: MLXArray? = nil) -> (Linear, MLXArray?) {
+            if linear is QuantizedLinear {
+                return (linear, gamma?.asType(dtype))
+            }
+            var w = linear.weight.asType(.float32)
+            var b = linear.bias?.asType(.float32)
+            if let gamma {
+                let g = gamma.asType(.float32)
+                w = w * g.reshaped(-1, 1)
+                if let existingB = b { b = existingB * g }
+            }
+            let outW = w.asType(dtype)
+            let outB = b?.asType(dtype)
+            eval(outW)
+            if let outB { eval(outB) }
+            return (Linear(weight: outW, bias: outB), nil)
+        }
+
+        private static func extractCausalConv(
+            _ wrapper: Module,
+            dtype: DType,
+            depthwise: Bool = false,
+            foldGamma: MLXArray? = nil
+        ) -> CausalConv? {
+            guard let conv = FusedOps.childModule(wrapper, key: "conv") as? Conv1d else { return nil }
+            var w = conv.weight.asType(.float32)
+            var b = conv.bias?.asType(.float32)
+            if let foldGamma {
+                let g = foldGamma.asType(.float32)
+                w = w * g.reshaped(-1, 1, 1)
+                if let existingB = b { b = existingB * g }
+            }
+            let outW = w.asType(dtype)
+            let outB = b?.asType(dtype)
+            eval(outW)
+            if let outB { eval(outB) }
+            let kernelSize = outW.dim(1)
+            let groups = depthwise ? outW.dim(0) : conv.groups
+            return CausalConv(
+                weight: outW,
+                bias: outB,
+                kernelSize: kernelSize,
+                stride: conv.stride,
+                groups: groups
+            )
+        }
+
+        private static func buildBranch(
+            tokenizer: Module,
+            connector: Module,
+            cfg: VibeVoiceTokenizerConfig,
+            dtype: DType
+        ) -> Branch? {
+            guard let enc = FusedOps.childModule(tokenizer, key: "encoder"),
+                  let rawDowns = FusedOps.childArray(enc, key: "downsample_layers"),
+                  case .array(let stageItems) = enc.children()["stages"],
+                  let rawHead = FusedOps.childModule(enc, key: "head"),
+                  let fc1 = FusedOps.childModule(connector, key: "fc1") as? Linear,
+                  let connNorm = FusedOps.childModule(connector, key: "norm") as? RMSNorm,
+                  let fc2 = FusedOps.childModule(connector, key: "fc2") as? Linear,
+                  rawDowns.count == stageItems.count else {
+                return nil
+            }
+
+            var downsamples = [CausalConv]()
+            downsamples.reserveCapacity(rawDowns.count)
+            for d in rawDowns {
+                guard let c = extractCausalConv(d, dtype: dtype) else { return nil }
+                downsamples.append(c)
+            }
+
+            var stages = [[Block]]()
+            stages.reserveCapacity(stageItems.count)
+            for stageItem in stageItems {
+                guard case .array(let blockItems) = stageItem else { return nil }
+                var blocks = [Block]()
+                blocks.reserveCapacity(blockItems.count)
+                for bItem in blockItems {
+                    guard case .value(let blk) = bItem,
+                          let normMod = FusedOps.childModule(blk, key: "norm"),
+                          let ffnNormMod = FusedOps.childModule(blk, key: "ffn_norm"),
+                          let norm = extractNorm(normMod, dtype: dtype),
+                          let ffnNorm = extractNorm(ffnNormMod, dtype: dtype),
+                          let mixer = FusedOps.childModule(blk, key: "mixer"),
+                          let mixerConvWrap = FusedOps.childModule(mixer, key: "conv"),
+                          let ffn = FusedOps.childModule(blk, key: "ffn"),
+                          let l1 = FusedOps.childModule(ffn, key: "linear1") as? Linear,
+                          let l2 = FusedOps.childModule(ffn, key: "linear2") as? Linear else {
+                        return nil
+                    }
+                    let params = blk.parameters()
+                    let gamma: MLXArray? = {
+                        if case .value(let arr) = params["gamma"] { return arr }
+                        return nil
+                    }()
+                    let ffnGamma: MLXArray? = {
+                        if case .value(let arr) = params["ffn_gamma"] { return arr }
+                        return nil
+                    }()
+                    guard let dwConv = extractCausalConv(mixerConvWrap, dtype: dtype, depthwise: true, foldGamma: gamma) else {
+                        return nil
+                    }
+                    let (castL1, _) = castLinear(l1, dtype: dtype)
+                    let (castL2, remGamma) = castLinear(l2, dtype: dtype, scaleRowsBy: ffnGamma)
+                    blocks.append(Block(
+                        norm: norm,
+                        ffnNorm: ffnNorm,
+                        depthwiseConv: dwConv,
+                        ffnLinear1: castL1,
+                        ffnLinear2: castL2,
+                        residualFFNGamma: remGamma
+                    ))
+                }
+                stages.append(blocks)
+            }
+
+            let finalNorm = FusedOps.childModule(enc, key: "norm").flatMap { extractNorm($0, dtype: dtype) }
+            guard let head = extractCausalConv(rawHead, dtype: dtype) else { return nil }
+            let (castFC1, _) = castLinear(fc1, dtype: dtype)
+            let (castFC2, _) = castLinear(fc2, dtype: dtype)
+            let connW = connNorm.weight.asType(dtype)
+            eval(connW)
+
+            let ratios = Array(cfg.encoderRatios.reversed())
+            var field = 7
+            var hop = 1
+            for stage in cfg.encoderDepths.indices {
+                if stage > 0 {
+                    let ratio = ratios[stage - 1]
+                    field += (ratio * 2 - 1) * hop
+                    hop *= ratio
+                }
+                field += cfg.encoderDepths[stage] * 6 * hop
+            }
+            let receptiveField = field + 6 * hop
+
+            return Branch(
+                downsamples: downsamples,
+                stages: stages,
+                finalNorm: finalNorm,
+                head: head,
+                fc1: castFC1,
+                connNormW: connW,
+                connNormEps: connNorm.eps,
+                fc2: castFC2,
+                hopLength: cfg.hopLength,
+                receptiveField: receptiveField
+            )
+        }
+
+        init?(wrapping model: VibeVoiceASRModel, computeDType: DType) {
+            guard let acTok = FusedOps.childModule(model, key: "acoustic_tokenizer"),
+                  let acConn = FusedOps.childModule(model, key: "acoustic_connector"),
+                  let semTok = FusedOps.childModule(model, key: "semantic_tokenizer"),
+                  let semConn = FusedOps.childModule(model, key: "semantic_connector"),
+                  let ac = Self.buildBranch(tokenizer: acTok, connector: acConn, cfg: model.config.acousticTokenizerConfig, dtype: computeDType),
+                  let sem = Self.buildBranch(tokenizer: semTok, connector: semConn, cfg: model.config.semanticTokenizerConfig, dtype: computeDType) else {
+                return nil
+            }
+            self.acoustic = ac
+            self.semantic = sem
+            self.computeDType = computeDType
+        }
+    }
+
+    let model: VibeVoiceASRModel
+    let tokenizer: Tokenizers.Tokenizer
+    let isStreamingModel: Bool
+    let textChunkEndId: Int?
+    let eosTokenIDs: Set<Int>
+
+    private let fusedAudioEncoder: FusedVibeVoiceAudioEncoder?
+    private let embedTokens: Embedding
+    private let lmHead: Linear?
+    private let finalNormW: MLXArray
+    private let eps: Float
+    private let sharedRopeInvFreq: MLXArray?
+    private let addRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray)
+    private let layers: [Layer]
+
+    // Pre-embedded static prompt & delimiter tensors (evaluated once at load time).
+    let longFormPrefixEmbeds: MLXArray
+    let streamingSystemEmbeds: MLXArray
+    let speechStartEmbed: MLXArray
+    let speechEndEmbed: MLXArray
+    let textChunkEndEmbed: MLXArray?
+
+    var layerCount: Int { layers.count }
+
+    init?(wrapping model: VibeVoiceASRModel, tokenizer: Tokenizers.Tokenizer) {
+        let qwen2 = model.languageModel
+        let inner = qwen2.model
+        guard let embed = FusedOps.childModule(inner, key: "embed_tokens") as? Embedding,
+              let finalNorm = FusedOps.childModule(inner, key: "norm") as? RMSNorm,
+              let rawLayers = FusedOps.childArray(inner, key: "layers"),
+              !rawLayers.isEmpty else { return nil }
+
+        let head = FusedOps.childModule(qwen2, key: "lm_head") as? Linear
+        let cfg = model.config.decoderConfig
+        guard cfg.attentionHeads > 0, cfg.kvHeads > 0, cfg.hiddenSize % cfg.attentionHeads == 0 else {
+            return nil
+        }
+        let headDim = cfg.hiddenSize / cfg.attentionHeads
+        let qDim = cfg.attentionHeads * headDim
+        let kDim = cfg.kvHeads * headDim
+        let epsVal = finalNorm.eps
+
+        var built = [Layer]()
+        built.reserveCapacity(rawLayers.count)
+        var replaced = [Linear]()
+
+        for blk in rawLayers {
+            guard let inNorm = FusedOps.childModule(blk, key: "input_layernorm") as? RMSNorm,
+                  let postNorm = FusedOps.childModule(blk, key: "post_attention_layernorm") as? RMSNorm,
+                  let attn = FusedOps.childModule(blk, key: "self_attn"),
+                  let mlp = FusedOps.childModule(blk, key: "mlp"),
+                  let wq = FusedOps.childModule(attn, key: "q_proj") as? Linear,
+                  let wk = FusedOps.childModule(attn, key: "k_proj") as? Linear,
+                  let wv = FusedOps.childModule(attn, key: "v_proj") as? Linear,
+                  let wo = FusedOps.childModule(attn, key: "o_proj") as? Linear,
+                  let rope = (FusedOps.childModule(attn, key: "rope") as? RoPE)
+                      ?? (Mirror(reflecting: attn).children.first(where: { $0.label == "rope" })?.value as? RoPE),
+                  let gate = FusedOps.childModule(mlp, key: "gate_proj") as? Linear,
+                  let up = FusedOps.childModule(mlp, key: "up_proj") as? Linear,
+                  let down = FusedOps.childModule(mlp, key: "down_proj") as? Linear,
+                  wq.shape.0 == qDim, wk.shape.0 == kDim, wv.shape.0 == kDim,
+                  let gateUp = FusedOps.fuse([gate, up]) else {
+                return nil
+            }
+            guard abs(inNorm.eps - epsVal) < 1e-12 && abs(postNorm.eps - epsVal) < 1e-12 else {
+                return nil
+            }
+
+            let qkv: SharedQKVProjection
+            if let fusedAll = FusedOps.fuse([wq, wk, wv]) {
+                qkv = .fusedQKV(fusedAll, qDim: qDim, kDim: kDim)
+                replaced.append(contentsOf: [wq, wk, wv])
+            } else if let fusedQK = FusedOps.fuse([wq, wk]) {
+                qkv = .fusedQKAndV(qk: fusedQK, v: wv, qDim: qDim)
+                replaced.append(contentsOf: [wq, wk])
+            } else {
+                qkv = .separate(q: wq, k: wk, v: wv)
+            }
+            replaced.append(contentsOf: [gate, up])
+
+            built.append(Layer(
+                inputNormW: inNorm.weight,
+                postNormW: postNorm.weight,
+                qkv: qkv,
+                wo: wo,
+                rope: rope,
+                numHeads: cfg.attentionHeads,
+                numKvHeads: cfg.kvHeads,
+                headDim: headDim,
+                scale: pow(Float(headDim), -0.5),
+                gateUp: gateUp,
+                down: down
+            ))
+        }
+
+        let startId = tokenizer.convertTokenToId("<|object_ref_start|>") ?? 151646
+        let endId = tokenizer.convertTokenToId("<|object_ref_end|>") ?? 151647
+        var chunkEnd = tokenizer.convertTokenToId("<|text_chunk_end|>")
+        if chunkEnd == nil || chunkEnd == tokenizer.unknownTokenId {
+            chunkEnd = Self.extractIntProperty(from: model, named: "textChunkEndId")
+        }
+        if model.isStreamingModel && chunkEnd == nil { return nil }
+
+        let lfPrefix = "<|im_start|>system\nYou are a helpful assistant that transcribes audio input into text output in JSON format.<|im_end|>\n<|im_start|>user\n<|object_ref_start|>"
+        let lfPrefixIDs = tokenizer.encode(text: lfPrefix, addSpecialTokens: false).map(Int32.init)
+        guard !lfPrefixIDs.isEmpty else { return nil }
+
+        let stPrompt = "You are a helpful assistant that transcribes audio input into text output. Please transcribe the following audios streamingly with these keys: speaker, content\n"
+        let stPromptIDs = tokenizer.encode(text: stPrompt, addSpecialTokens: false).map(Int32.init)
+        guard !stPromptIDs.isEmpty else { return nil }
+
+        let lfPrefixEmb = embed(MLXArray(lfPrefixIDs).expandedDimensions(axis: 0))
+        let stPromptEmb = embed(MLXArray(stPromptIDs).expandedDimensions(axis: 0))
+        let startEmb = embed(MLXArray([Int32(startId)]).reshaped(1, 1))
+        let endEmb = embed(MLXArray([Int32(endId)]).reshaped(1, 1))
+        let chunkEndEmb = chunkEnd.map { embed(MLXArray([Int32($0)]).reshaped(1, 1)) }
+        eval(lfPrefixEmb, stPromptEmb, startEmb, endEmb)
+        if let chunkEndEmb { eval(chunkEndEmb) }
+
+        let audioDType: DType = (lfPrefixEmb.dtype == .bfloat16 || lfPrefixEmb.dtype == .float16) ? lfPrefixEmb.dtype : .float32
+        let builtAudio = FusedVibeVoiceAudioEncoder(wrapping: model, computeDType: audioDType)
+        let sharedInvFreq = extractStandardRoPEInvFreq(from: built[0].rope, headDim: headDim)
+
+        // All layers & static prompt embeddings succeeded: release unfused weights for 0 extra RAM.
+        FusedOps.releaseReplaced(replaced)
+        Memory.clearCache()
+
+        var stopIDs: Set<Int> = [151643, 151645]
+        if let eos = tokenizer.eosTokenId { stopIDs.insert(eos) }
+
+        self.model = model
+        self.tokenizer = tokenizer
+        self.isStreamingModel = model.isStreamingModel
+        self.textChunkEndId = chunkEnd
+        self.eosTokenIDs = stopIDs
+        self.fusedAudioEncoder = builtAudio
+        self.embedTokens = embed
+        self.lmHead = head
+        self.finalNormW = finalNorm.weight
+        self.eps = epsVal
+        self.sharedRopeInvFreq = sharedInvFreq
+        self.addRMSNorm = FusedOps.makeAddRMSNorm(eps: epsVal)
+        self.layers = built
+        self.longFormPrefixEmbeds = lfPrefixEmb
+        self.streamingSystemEmbeds = stPromptEmb
+        self.speechStartEmbed = startEmb
+        self.speechEndEmbed = endEmb
+        self.textChunkEndEmbed = chunkEndEmb
+    }
+
+    /// Zero-sync BF16/FP16 acoustic + semantic speech encoding (falls back to upstream `model.encodeSpeech`).
+    func encodeSpeech(_ waveform: MLXArray) -> MLXArray {
+        if let fusedAudioEncoder {
+            return fusedAudioEncoder.encode(waveform)
+        }
+        return model.encodeSpeech(waveform)
+    }
+
+    var hasFusedAudioEncoder: Bool { fusedAudioEncoder != nil }
+
+    private static func extractIntProperty(from object: Any, named target: String) -> Int? {
+        for child in Mirror(reflecting: object).children where child.label == target {
+            if let v = child.value as? Int { return v }
+        }
+        return nil
+    }
+
+    func makeCache() -> [any MLXAudioCore.KVCache] {
+        (0..<layers.count).map { _ in
+            let c = MLXAudioCore.KVCacheSimple()
+            c.step = 128
+            return c
+        }
+    }
+
+    /// Applies VibeVoice's exact audio preparation (`normalizeAudio` = -25 dBFS RMS + peak clamp when enabled).
+    func prepareAudio24k(_ samples24k: [Float]) -> MLXArray {
+        let limit = min(samples24k.count, 59 * 60 * model.sampleRate)
+        var mono = MLXArray(limit == samples24k.count ? samples24k : Array(samples24k.prefix(limit))).asType(.float32)
+        if model.config.normalizeAudio {
+            mono = mono * (pow(Float(10), -25 / 20) / (sqrt(mean(mono * mono)) + 1e-6))
+            mono = mono / maximum(abs(mono).max() + 1e-6, MLXArray(Float(1)))
+        }
+        return mono.expandedDimensions(axis: 0)
+    }
+
+    func buildLongFormSuffixEmbeds(durationSeconds: Double) -> MLXArray {
+        let length = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), durationSeconds)
+        let suffix = "<|object_ref_end|>\nThis is a \(length) seconds audio, please transcribe it with these keys: Start time, End time, Speaker ID, Content<|im_end|>\n<|im_start|>assistant\n"
+        let ids = tokenizer.encode(text: suffix, addSpecialTokens: false).map(Int32.init)
+        return embedTokens(MLXArray(ids).expandedDimensions(axis: 0))
+    }
+
+    private func backbone(inputsEmbeds: MLXArray, cache: [any MLXAudioCore.KVCache]) -> MLXArray {
+        var h = inputsEmbeds
+        let b = h.dim(0)
+        let l = h.dim(1)
+        let mask: MLXFast.ScaledDotProductAttentionMaskMode =
+            l == 1 ? .none : MLXAudioCore.createAttentionMask(h: h, cache: cache.first)
+        var normed = MLXFast.rmsNorm(h, weight: layers[0].inputNormW, eps: eps)
+
+        for i in 0..<layers.count {
+            let layer = layers[i]
+            let layerCache = cache[i]
+
+            let (qRaw, kRaw, vRaw) = layer.qkv.project(normed)
+            var q: MLXArray
+            var k: MLXArray
+            let v: MLXArray
+            if l == 1 {
+                q = qRaw.reshaped(b, layer.numHeads, 1, layer.headDim)
+                k = kRaw.reshaped(b, layer.numKvHeads, 1, layer.headDim)
+                v = vRaw.reshaped(b, layer.numKvHeads, 1, layer.headDim)
+            } else {
+                q = qRaw.reshaped(b, l, layer.numHeads, layer.headDim).transposed(0, 2, 1, 3)
+                k = kRaw.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
+                v = vRaw.reshaped(b, l, layer.numKvHeads, layer.headDim).transposed(0, 2, 1, 3)
+            }
+
+            let offset = layerCache.offset
+            q = layer.rope(q, offset: offset)
+            k = layer.rope(k, offset: offset)
+
+            let rawAttn: MLXArray
+            if let simple = layerCache as? MLXAudioCore.KVCacheSimple {
+                let (ck, cv) = simple.update(keys: k, values: v)
+                rawAttn = MLXFast.scaledDotProductAttention(
+                    queries: q, keys: ck, values: cv, scale: layer.scale, mask: mask
+                )
+            } else {
+                rawAttn = MLXAudioCore.attentionWithCacheUpdate(
+                    queries: q, keys: k, values: v, cache: layerCache, scale: layer.scale, mask: mask
+                )
+            }
+            let attnOut = l == 1
+                ? rawAttn.reshaped(b, 1, -1)
+                : rawAttn.transposed(0, 2, 1, 3).reshaped(b, l, -1)
+
+            let rAttn = layer.wo(attnOut)
+            let (hAfterAttn, postNormed) = addRMSNorm(h, rAttn, layer.postNormW)
+            let mlpOut = layer.down(FusedOps.gateUpSwiglu(layer.gateUp(postNormed)))
+
+            if i + 1 < layers.count {
+                let (hNext, nextNormed) = addRMSNorm(hAfterAttn, mlpOut, layers[i + 1].inputNormW)
+                h = hNext
+                normed = nextNormed
+            } else {
+                let (hFinal, finalNormed) = addRMSNorm(hAfterAttn, mlpOut, finalNormW)
+                h = hFinal
+                normed = finalNormed
+            }
+        }
+        return normed
+    }
+
+    private func projectLastToken(_ hidden: MLXArray) -> MLXArray {
+        let last = hidden.dim(1) == 1 ? hidden : hidden[0..., (hidden.dim(1) - 1)..., 0...]
+        let logits: MLXArray
+        if let lmHead {
+            logits = lmHead(last)
+        } else {
+            logits = embedTokens.asLinear(last)
+        }
+        return logits[0..., -1, 0...].argMax(axis: -1)
+    }
+
+    /// Populates KV cache without projecting through the 152k `lm_head`.
+    func prefillEmbeddingsOnly(_ embeddings: MLXArray, cache: [any MLXAudioCore.KVCache]) {
+        _ = backbone(inputsEmbeds: embeddings, cache: cache)
+    }
+
+    /// Prefills embeddings (in bounded chunks if long) and projects ONLY the final token -> greedy token `[1]`.
+    func prefillEmbeddingsAndFirstToken(
+        _ embeddings: MLXArray,
+        cache: [any MLXAudioCore.KVCache],
+        prefillStepSize: Int = 1024
+    ) -> MLXArray {
+        let total = embeddings.dim(1)
+        var offset = 0
+        while total - offset > prefillStepSize {
+            let chunk = embeddings[0..., offset..<(offset + prefillStepSize), 0...]
+            _ = backbone(inputsEmbeds: chunk, cache: cache)
+            eval(cache)
+            offset += prefillStepSize
+        }
+        let tail = offset == 0 ? embeddings : embeddings[0..., offset..., 0...]
+        let hidden = backbone(inputsEmbeds: tail, cache: cache)
         return projectLastToken(hidden)
     }
 

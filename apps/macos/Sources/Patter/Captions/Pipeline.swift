@@ -260,6 +260,7 @@ final class LivePipeline {
     }
     private var busy = [UInt64: ActiveRequest]()
     private var target: String?
+    private var alternateTarget: String?
     private var modelRoot: URL?
     private var timer: DispatchSourceTimer?
     var onEvent: ((PipelineEvent) -> Void)?
@@ -283,9 +284,10 @@ final class LivePipeline {
     deinit { patter_core_free(core) }
 
     func start(_ sources: [AudioProcessSource], models: URL, translation: String?,
+               alternateTranslation: String? = nil,
                routes: [UInt64:InferenceRoute] = [:], stereoSources: Set<UInt32> = []) {
         queue.async { [self] in
-            if tracks.isEmpty && pending.isEmpty { modelRoot = models; target = translation }
+            if tracks.isEmpty && pending.isEmpty { modelRoot = models; target = translation; alternateTarget = alternateTranslation }
             for source in sources {
                 let stereo = stereoSources.contains(source.id)
                 let lanes = ProcessAudioLane.lanes(for: source.id, stereo: stereo)
@@ -349,9 +351,10 @@ final class LivePipeline {
     }
 
     func startInputs(_ devices: [AudioInputDevice], models: URL, translation: String?,
+                     alternateTranslation: String? = nil,
                      routes: [UInt64: InferenceRoute] = [:], stereoDevices: Set<UInt32> = []) {
         queue.async { [self] in
-            if tracks.isEmpty && pending.isEmpty { modelRoot = models; target = translation }
+            if tracks.isEmpty && pending.isEmpty { modelRoot = models; target = translation; alternateTarget = alternateTranslation }
             for device in devices {
                 let stereo = stereoDevices.contains(device.id) && device.channelCount >= 2
                 let lanes = AudioInputLane.lanes(for: device.id, stereo: stereo)
@@ -414,11 +417,11 @@ final class LivePipeline {
         }
     }
 
-    func startFile(_ url: URL, id: UInt64, models: URL, translation: String?, route: InferenceRoute = .local,
-                   channel: Int? = nil, startNS: UInt64? = nil) {
+    func startFile(_ url: URL, id: UInt64, models: URL, translation: String?, alternateTranslation: String? = nil,
+                   route: InferenceRoute = .local, channel: Int? = nil, startNS: UInt64? = nil) {
         queue.async { [self] in
             do {
-                if tracks.isEmpty && pending.isEmpty { modelRoot = models; target = translation }
+                if tracks.isEmpty && pending.isEmpty { modelRoot = models; target = translation; alternateTarget = alternateTranslation }
                 let file = try FileAudioTrack(url: url, startNS: startNS ?? DispatchTime.now().uptimeNanoseconds, channel: channel)
                 let epoch = patter_core_start(core, id)
                 guard epoch != 0 else { throw PatterError("Could not start file source") }
@@ -437,7 +440,7 @@ final class LivePipeline {
     private func beginPolling() {
         guard timer == nil else { return }
         let pulse = DispatchSource.makeTimerSource(queue: queue)
-        pulse.schedule(deadline: .now(), repeating: .milliseconds(15), leeway: .milliseconds(3))
+        pulse.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(2))
         pulse.setEventHandler { [weak self] in self?.tick() }
         timer = pulse
         pulse.resume()
@@ -622,7 +625,9 @@ final class LivePipeline {
                 }
             }
             let effectiveTarget = isDraft ? (track.route.mt == nil && powerMode == .normal ? target : nil) : target
-            track.runner!.run(samples: samples, target: effectiveTarget, sourceID: isDraft || track.speakerChannel != nil ? nil : track.speakerScope,
+            let effectiveAlternateTarget = effectiveTarget != nil ? alternateTarget : nil
+            track.runner!.run(samples: samples, target: effectiveTarget, alternateTarget: effectiveAlternateTarget,
+                        sourceID: isDraft || track.speakerChannel != nil ? nil : track.speakerScope,
                         cacheScope:"\(track.speakerScope):\(key.segment)", isDraft:isDraft,
                         route: track.route, original: publishIncremental) { [weak self] result in
                 guard let self else { return }

@@ -139,11 +139,14 @@ struct ModelManagementView: View {
                     if let q = model.quantizationLabel {
                         StatusBadge(text: q, tint: .secondary)
                     }
+                    if let badge = singleModelBadge(model) {
+                        StatusBadge(text: badge.text, tint: badge.tint)
+                    }
                     if library.installed.contains(model.id) && library.isSelected(model) {
                         StatusBadge(text: l("Selected", "已选用"))
                     }
                 }
-                Text(library.downloads[model.id] ?? subtitle(model))
+                Text(library.downloads[model.id] ?? singleModelSubtitle(model))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
             Spacer()
@@ -153,6 +156,29 @@ struct ModelManagementView: View {
                 .accessibilityLabel(l("Model details", "模型详情") + " · " + model.name)
         }
         .padding(.vertical, 2)
+    }
+
+    private func singleModelBadge(_ model: ModelPreset) -> (text: String, tint: Color)? {
+        switch model.id {
+        case "wespeaker-resnet34-lm":
+            return (l("Multilingual · Recommended", "多语种推荐"), .teal)
+        case "campplus-zh-en":
+            return (l("ZH / EN", "中英专用"), .secondary)
+        default:
+            return nil
+        }
+    }
+
+    private func singleModelSubtitle(_ model: ModelPreset) -> String {
+        let base = subtitle(model)
+        switch model.id {
+        case "wespeaker-resnet34-lm":
+            return base + " · " + l("256-dim multilingual voiceprint (FP16 Metal accelerated)", "256 维多语种声纹（FP16 Metal 加速）")
+        case "campplus-zh-en":
+            return base + " · " + l("192-dim Chinese/English voiceprint (FP16 Metal accelerated)", "192 维中英声纹（FP16 Metal 加速）")
+        default:
+            return base
+        }
     }
 
     // MARK: - Storage & Cleanup Section
@@ -313,6 +339,38 @@ struct ModelManagementView: View {
                 Text(HubModels.hyMTTerms).font(.callout).foregroundStyle(.secondary)
                 Link(l("Read the upstream license", "查看原始许可"), destination: HubModels.hyMTLicense)
             }
+            let canLocalQuantize = ["asr", "mt"].contains(model.kind)
+                && (model.quantizationBits == nil || (model.quantizationBits ?? 16) >= 16)
+                && library.installed.contains(model.id)
+                && !group.variants.contains(where: { $0.quantizationBits == 4 && library.installed.contains($0.id) })
+            if canLocalQuantize || library.downloads[model.id] != nil {
+                Divider()
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(l("On-device MLX quantization", "本机 MLX 量化转换"))
+                            .font(.subheadline.weight(.semibold))
+                        Text(l(
+                            "Convert this unquantized model locally into a 4-bit MLX variant (~3.5× less unified memory) while keeping the original checkpoint.",
+                            "在本机将该原版权重直接转换为 4-bit MLX 量化版（内存占用降低约 3.5 倍），原版模型文件会保留不受影响。"
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    if let status = library.downloads[model.id] {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(status).font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Button(l("Quantize to 4-bit", "本地转为 4-bit")) {
+                            library.quantizeInstalled(model, bits: 4)
+                        }
+                        .disabled(running)
+                    }
+                }
+            }
             HStack {
                 if let repository = model.hubRepository,
                    let page = URL(string: "https://huggingface.co/" + repository + "/tree/" + model.revision) {
@@ -361,7 +419,7 @@ struct ModelManagementView: View {
         case "vad": return l("Speech detection", "语音检测")
         case "separation": return l("Overlapping speech separation (2-speaker)", "重叠语音分离（双人 16 kHz）")
         case "separation3": return l("Multi-speaker separation (3–4 speakers)", "多人同时叠声分离（3–4 人）")
-        case "voiceprint": return l("Speaker voiceprint refinement", "声纹说话人精分 (CAM++)")
+        case "voiceprint": return l("Speaker voiceprint refinement", "声纹说话人精分")
         default: return l("Speaker identification", "说话人区分")
         }
     }
@@ -381,8 +439,8 @@ struct ModelManagementView: View {
     private func purpose(_ kind: String) -> String {
         switch kind {
         case "asr": return l(
-            "Turns speech into text. Required for captions. 4-bit is recommended for speed and low memory; 8-bit offers higher precision on 16 GB+ Macs.",
-            "把语音转成文字，字幕必需。一般推荐 4-bit（速度更快、省内存）；16 GB 以上内存追求更高识别精度可选 8-bit。"
+            "Turns speech into text. Required for captions. Choose Qwen3-ASR (fast, 30 langs), Voxtral Realtime (native streaming, 13 langs), or Microsoft VibeVoice-ASR (large streaming / 50+ langs) with quantized (4-bit/8-bit) or unquantized (FP16/BF16) weights matched to your Mac's memory.",
+            "把语音转成文字，字幕必需。可按需求与设备内存选择 Qwen3-ASR（30 语种轻量均衡）、Voxtral Realtime（原生流式 13 语种）或微软 VibeVoice-ASR（流式/50+ 语种大模型），支持按本机内存灵活选用量化（4-bit/8-bit）或不量化原版（FP16/BF16）。"
         )
         case "mt": return l(
             "Translates captions and screen text. Dedicated HY-MT3 models are recommended (102 languages); Qwen3 is available as a general alternative. Choose 4-bit for best speed/memory balance, or 8-bit for near-BF16 accuracy on 24 GB+ Macs. Not needed for Original only.",
@@ -391,7 +449,7 @@ struct ModelManagementView: View {
         case "vad": return l("Filters out music and noise so they aren't transcribed as speech.", "过滤音乐和噪声，避免被误写成字幕。")
         case "separation": return l("Automatically separates simultaneous speakers at 16 kHz whenever Speaker identification detects overlap (zero cost on non-overlapping speech).", "配合「说话人区分」使用：检测到多人同时发言时自动启用 16 kHz 语音分离，单人轮流发言时零开销。")
         case "separation3": return l("Lazily separates 3–4 simultaneous speakers when more than two people speak at the exact same instant (zero cost for 1–2 speakers).", "仅在检测到 3–4 人完全同时重叠发言时按需加载分离，1–2 人场景零开销。")
-        case "voiceprint": return l("14 MB Chinese/English voiceprint encoder that splits merged same-gender speakers and tracks unlimited speakers persistently across long sessions.", "仅 14 MB 的中英声纹模型：自动拆分被合并的同性说话人，突破 4 人上限并保持长会议说话人编号稳定。")
+        case "voiceprint": return l("FP16 Metal-accelerated voiceprint encoders that split merged same-gender speakers and track unlimited speakers across long sessions. Choose WeSpeaker for multilingual switching or CAM++ for compact Chinese/English.", "基于 MLX FP16 加速的轻量声纹模型：自动拆分被合并的同性说话人，突破 4 人上限并保持长会议编号稳定。多语种切换推荐 WeSpeaker，中英轻量场景可选 CAM++。")
         default: return l("Tells up to four speakers apart and marks overlapping speech.", "区分最多四位说话人，并标记多人同时发言。")
         }
     }
@@ -422,6 +480,10 @@ private struct ModelGroupRow: View {
         return defaultVariant
     }
 
+    private var recommendedVariantID: String? {
+        ModelHardwareAdvisor.recommendedVariantID(in: group.variants, machineMemoryGB: machineMemoryGB)
+    }
+
     private var defaultVariant: ModelPreset {
         if let selected = group.variants.first(where: { library.installed.contains($0.id) && library.isSelected($0) }) {
             return selected
@@ -435,8 +497,8 @@ private struct ModelGroupRow: View {
         if let installed = group.variants.first(where: { library.installed.contains($0.id) }) {
             return installed
         }
-        if let fourBit = group.variants.first(where: { $0.quantizationBits == 4 }) {
-            return fourBit
+        if let recID = recommendedVariantID, let rec = group.variants.first(where: { $0.id == recID }) {
+            return rec
         }
         return group.variants[0]
     }
@@ -511,7 +573,7 @@ private struct ModelGroupRow: View {
         let isDraft = library.isActiveDraftMT(variant)
         let isDownloading = library.downloads[variant.id] != nil
         let isPaused = library.paused.contains(variant.id)
-        let isRecommended = variant.quantizationBits == 4
+        let isRecommended = variant.id == recommendedVariantID
 
         Button {
             focusedID = variant.id
@@ -641,6 +703,12 @@ private struct ModelGroupRow: View {
             StatusBadge(text: l("High Accuracy", "高精度推荐"), tint: .indigo)
         case "qwen3-asr-06b":
             StatusBadge(text: l("Lightweight · Fast", "轻量极速"), tint: .teal)
+        case "voxtral-mini-4b-realtime":
+            StatusBadge(text: l("Realtime · 13 Langs", "原生流式 · 13 语种"), tint: .blue)
+        case "vibevoice-asr-streaming-7b":
+            StatusBadge(text: l("Microsoft · Streaming", "微软 · 流式大模型"), tint: .purple)
+        case "vibevoice-asr":
+            StatusBadge(text: l("Microsoft · 50+ Langs", "微软 · 50+ 语种"), tint: .purple)
         default:
             EmptyView()
         }
@@ -678,6 +746,21 @@ private struct ModelGroupRow: View {
                 "Higher-accuracy multilingual speech recognition — stronger on accents, mixed languages, and noise.",
                 "高精度多语种语音识别，对口音、中英混说及嘈杂环境更稳健。"
             )
+        case "voxtral-mini-4b-realtime":
+            return l(
+                "Mistral 4B native O(1) streaming ASR (13 languages, Apache-2.0) — incremental live decoding with 4-bit or unquantized FP16.",
+                "Mistral 4B 原生增量流式听写（13 种语种，Apache-2.0），实时增量解码不重复计算前文，可选 4-bit 量化或 FP16 原版。"
+            )
+        case "vibevoice-asr-streaming-7b":
+            return l(
+                "Microsoft 7B streaming ASR (10 major languages, MIT) accelerated with fused MLX Qwen2 — choose 4-bit quantized or unquantized BF16 by device RAM.",
+                "微软 7B 流式语音大模型（中英日韩法德西意葡俄 10 语种，MIT），已适配 MLX 算子融合加速；按设备内存可选 4-bit 量化或 BF16 不量化原版。"
+            )
+        case "vibevoice-asr":
+            return l(
+                "Microsoft VibeVoice 50+ language long-form ASR (MIT) with fused MLX acceleration & offline tokenizer — choose 4-bit, 8-bit, or unquantized BF16.",
+                "微软 VibeVoice 50+ 语种长上下文语音大模型（MIT），已适配 MLX 融合加速与离线分词器；按设备内存可选 4-bit、8-bit 或 BF16 不量化原版。"
+            )
         default:
             return nil
         }
@@ -688,20 +771,82 @@ private struct ModelGroupRow: View {
         case 4: return l("Faster · Less RAM", "速度快 · 省内存")
         case 6: return l("Balanced precision", "均衡精度")
         case 8: return l("Near-lossless", "更高精度 · 近无损")
-        case 16: return l("Full half-precision", "半精度原版")
+        case 16: return l("Unquantized · Full precision", "不量化 · 原版精度")
         default: return l("Standard precision", "标准精度")
         }
     }
 
     private func guidanceMessage(for variant: ModelPreset) -> (String, Bool) {
+        ModelHardwareAdvisor.guidance(
+            for: variant,
+            machineMemoryGB: machineMemoryGB,
+            isActiveDraftMT: library.isActiveDraftMT(variant),
+            hasFourBitAlternative: group.variants.contains(where: { $0.quantizationBits == 4 })
+        )
+    }
+}
+
+enum ModelHardwareAdvisor {
+    static func recommendedVariantID(in variants: [ModelPreset], machineMemoryGB: Int) -> String? {
+        if machineMemoryGB >= 64,
+           let unquantized = variants.first(where: { $0.quantizationBits == 16 }),
+           Double(unquantized.estimatedMemoryBytes) / 1_000_000_000.0 <= Double(machineMemoryGB) * 0.35 {
+            return unquantized.id
+        }
+        if machineMemoryGB >= 32,
+           let eightBit = variants.first(where: { $0.quantizationBits == 8 }),
+           Double(eightBit.estimatedMemoryBytes) / 1_000_000_000.0 <= Double(machineMemoryGB) * 0.32,
+           eightBit.familyKey == "vibevoice-asr" {
+            return eightBit.id
+        }
+        if let fourBit = variants.first(where: { $0.quantizationBits == 4 }) {
+            return fourBit.id
+        }
+        return variants.first?.id
+    }
+
+    static func guidance(
+        for variant: ModelPreset,
+        machineMemoryGB: Int,
+        isActiveDraftMT: Bool = false,
+        hasFourBitAlternative: Bool = true
+    ) -> (String, Bool) {
         let memGB = Double(variant.estimatedMemoryBytes) / 1_000_000_000.0
         let memLabel = String(format: "%.1f GB", memGB)
-        let isTightOnMemory = memGB > Double(machineMemoryGB) * 0.45
+        let ratio = memGB / Double(max(8, machineMemoryGB))
+        let isTightOnMemory = ratio > 0.45
 
-        if library.isActiveDraftMT(variant) {
+        if isActiveDraftMT {
             return (
                 l("Active as live draft translator (~\(memLabel) RAM) alongside your primary model.",
                   "当前正与主翻译模型协同提供毫秒级实时草稿（约占 \(memLabel) 内存）。"),
+                false
+            )
+        }
+
+        if variant.quantizationBits == 16 {
+            if ratio > 0.55 {
+                let advice = hasFourBitAlternative
+                    ? l("choose 4-bit (or 8-bit) on this \(machineMemoryGB) GB Mac for smooth live captions.",
+                        "本机为 \(machineMemoryGB) GB 内存，建议选用 4-bit（或 8-bit）量化版以保持流畅。")
+                    : l("this \(machineMemoryGB) GB Mac may swap under load.",
+                        "本机为 \(machineMemoryGB) GB 内存，运行时可能触发内存交换。")
+                return (
+                    l("Unquantized full precision needs ~\(memLabel) unified memory — \(advice)",
+                      "不量化原版约需 \(memLabel) 统一内存；\(advice)"),
+                    true
+                )
+            }
+            if ratio > 0.42 {
+                return (
+                    l("Unquantized full precision (~\(memLabel) RAM) fits on this \(machineMemoryGB) GB Mac; prefer 4-bit/8-bit if pairing with a 7B translator.",
+                      "不量化原版（约需 \(memLabel) 内存）可在本机 \(machineMemoryGB) GB 内存下运行；如同时启用 7B 翻译模型，建议优先选 4-bit/8-bit。"),
+                    false
+                )
+            }
+            return (
+                l("Unquantized full precision with MLX fused acceleration (~\(memLabel) RAM) — plenty of headroom on this \(machineMemoryGB) GB Mac.",
+                  "不量化原版精度 + MLX 融合加速（约需 \(memLabel) 内存），本机 \(machineMemoryGB) GB 内存充裕，可流畅运行。"),
                 false
             )
         }
@@ -722,13 +867,20 @@ private struct ModelGroupRow: View {
                 )
             }
             return (
-                l("Near-lossless precision (~\(memLabel) RAM). Good fit for your \(machineMemoryGB) GB Mac when prioritizing accuracy over speed.",
-                  "接近原版无损精度（约需 \(memLabel) 内存），适合本机 \(machineMemoryGB) GB 内存下优先追求精度的场景。"),
+                l("Near-lossless 8-bit quantization (~\(memLabel) RAM). Great fit for your \(machineMemoryGB) GB Mac when prioritizing accuracy.",
+                  "近无损 8-bit 量化（约需 \(memLabel) 内存），适合本机 \(machineMemoryGB) GB 内存下兼顾高精度与速度。"),
                 false
             )
         }
 
         if variant.quantizationBits == 4 {
+            if ratio > 0.55 {
+                return (
+                    l("Needs ~\(memLabel) unified memory, which is tight on an \(machineMemoryGB) GB Mac. Consider Qwen3-ASR-0.6B/1.7B for lighter live captions.",
+                      "约需 \(memLabel) 统一内存，在 \(machineMemoryGB) GB 内存机型上偏紧；建议优先考虑更轻量的 Qwen3-ASR-0.6B/1.7B。"),
+                    true
+                )
+            }
             if variant.id == "hy-mt3-7b-4bit" {
                 return (
                     l("Recommended · Quality near 8-bit (chrF++ 43.69) at nearly 2× speed and ~\(memLabel) RAM.",
@@ -737,8 +889,8 @@ private struct ModelGroupRow: View {
                 )
             }
             return (
-                l("Recommended · Fastest decoding with ~\(memLabel) RAM — best balance for live captions.",
-                  "推荐选择 · 解码速度最快（约需 \(memLabel) 内存），实时字幕体验最均衡。"),
+                l("MLX 4-bit quantized · Fastest decoding with ~\(memLabel) RAM — best balance for live captions.",
+                  "MLX 4-bit 量化 · 解码速度最快（约需 \(memLabel) 内存），实时字幕体验最均衡。"),
                 false
             )
         }

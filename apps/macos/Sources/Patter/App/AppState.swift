@@ -1,5 +1,6 @@
 import AppKit
 import CaptureKit
+import PatterLanguageKit
 import SwiftUI
 
 @MainActor
@@ -108,6 +109,16 @@ final class AppState: ObservableObject {
     }
     @Published var target = UserDefaults.standard.string(forKey: "target") ?? PatterLanguages.effectiveNativeLanguage {
         didSet { UserDefaults.standard.set(target, forKey: "target") }
+    }
+    @Published var alternateTarget = UserDefaults.standard.string(forKey: "alternateTarget") ?? "" {
+        didSet { UserDefaults.standard.set(alternateTarget, forKey: "alternateTarget") }
+    }
+    var effectiveAlternateTarget: String? {
+        guard !target.isEmpty else { return nil }
+        let trimmed = alternateTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              LanguageDetection.languageName(trimmed) != LanguageDetection.languageName(target) else { return nil }
+        return trimmed
     }
     var onActivity: ((Bool) -> Void)?
     var onCaption: (() -> Void)?
@@ -360,6 +371,7 @@ final class AppState: ObservableObject {
         }
         onActivity?(!active.isEmpty)
         pipeline.startInputs(candidates, models: ModelLibrary.root, translation: target.isEmpty ? nil : target,
+                             alternateTranslation: effectiveAlternateTarget,
                              routes: routes, stereoDevices: stereo)
     }
     private func scanSystem() {
@@ -406,7 +418,8 @@ final class AppState: ObservableObject {
             }
         }
         onActivity?(!active.isEmpty)
-        pipeline.start(list, models: ModelLibrary.root, translation: target.isEmpty ? nil : target, routes:routes, stereoSources:stereo)
+        pipeline.start(list, models: ModelLibrary.root, translation: target.isEmpty ? nil : target,
+                       alternateTranslation: effectiveAlternateTarget, routes:routes, stereoSources:stereo)
     }
 
     func addFiles(_ files: [URL], independentChannels: Bool = false) {
@@ -429,6 +442,7 @@ final class AppState: ObservableObject {
                     fileSequence += 1
                     starting.insert(fileSequence)
                     pipeline.startFile(url, id: fileSequence, models: ModelLibrary.root, translation: target.isEmpty ? nil : target,
+                                       alternateTranslation: effectiveAlternateTarget,
                                        route: route, channel: channel, startNS: start)
                 }
             }

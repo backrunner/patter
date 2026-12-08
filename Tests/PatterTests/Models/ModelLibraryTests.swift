@@ -159,4 +159,62 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertEqual(library.installed, ["hy-mt3-7b-8bit"])
         XCTAssertTrue(library.isSelected(mt8))
     }
+
+    @MainActor func testBuiltInCatalogNewASRAndVoiceprintPresetsAndDeviceMemoryGuidance() throws {
+        let catalogURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // Models
+            .deletingLastPathComponent() // PatterTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // repo root
+            .appending(path: "packages/MLXRuntime/models.json")
+        let presets = try JSONDecoder().decode([ModelPreset].self, from: Data(contentsOf: catalogURL))
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = ModelLibrary(directory: root, catalog: presets)
+
+        // Verify every bundled preset has valid SHA-256 checksums and non-empty files.
+        for preset in presets {
+            XCTAssertFalse(preset.files.isEmpty, "Preset \(preset.name) has no files")
+            for asset in preset.files {
+                XCTAssertGreaterThan(asset.size, 0, "Zero-sized file \(asset.path) in \(preset.name)")
+                XCTAssertEqual(asset.sha256.count, 64, "Invalid sha256 for \(asset.path) in \(preset.name)")
+            }
+        }
+
+        // Verify ASR model families and quantization/unquantized variants.
+        let asrGroups = Dictionary(uniqueKeysWithValues: library.groups(for: "asr").map { ($0.id, $0) })
+        XCTAssertEqual(asrGroups["voxtral-mini-4b-realtime"]?.variants.map(\.quantizationLabel), ["4-bit", "FP16"])
+        XCTAssertEqual(asrGroups["vibevoice-asr-streaming-7b"]?.variants.map(\.quantizationLabel), ["4-bit", "BF16"])
+        XCTAssertEqual(asrGroups["vibevoice-asr"]?.variants.map(\.quantizationLabel), ["4-bit", "8-bit", "BF16"])
+
+        // Verify VibeVoice-ASR long-form presets bundle offline Qwen2.5 tokenizer files.
+        let vibeLong4 = try XCTUnwrap(asrGroups["vibevoice-asr"]?.variants.first(where: { $0.quantizationBits == 4 }))
+        XCTAssertTrue(vibeLong4.files.contains(where: { $0.path == "tokenizer.json" }))
+        XCTAssertEqual(vibeLong4.hubRepository, "mlx-community/VibeVoice-ASR-4bit")
+
+        // Verify device-RAM-aware quantization vs unquantized recommendations for Microsoft VibeVoice-ASR.
+        let vibeVariants = try XCTUnwrap(asrGroups["vibevoice-asr"]?.variants)
+        let vibeBF16 = try XCTUnwrap(vibeVariants.first(where: { $0.quantizationBits == 16 }))
+        XCTAssertEqual(ModelHardwareAdvisor.recommendedVariantID(in: vibeVariants, machineMemoryGB: 16), "vibevoice-asr-4bit")
+        XCTAssertEqual(ModelHardwareAdvisor.recommendedVariantID(in: vibeVariants, machineMemoryGB: 48), "vibevoice-asr-8bit")
+        XCTAssertEqual(ModelHardwareAdvisor.recommendedVariantID(in: vibeVariants, machineMemoryGB: 64), "vibevoice-asr-bf16")
+
+        let (_, warns16) = ModelHardwareAdvisor.guidance(for: vibeBF16, machineMemoryGB: 16)
+        let (_, warns64) = ModelHardwareAdvisor.guidance(for: vibeBF16, machineMemoryGB: 64)
+        XCTAssertTrue(warns16, "BF16 7B VibeVoice must warn on 16 GB Macs")
+        XCTAssertFalse(warns64, "BF16 7B VibeVoice should be endorsed on 64 GB Macs")
+
+        // Verify multilingual voiceprint encoder is available alongside CAM++.
+        let voiceprintIDs = Set(presets.filter { $0.kind == "voiceprint" }.map(\.id))
+        XCTAssertTrue(voiceprintIDs.contains("campplus-zh-en"))
+        XCTAssertTrue(voiceprintIDs.contains("wespeaker-resnet34-lm"))
+
+        // Verify dynamic ASR language coverage profiles.
+        XCTAssertEqual(PatterLanguages.asrProfile(forSelectedStorage: "voxtral-mini-4b-realtime-4bit").languageCountLabel, "13")
+        XCTAssertEqual(PatterLanguages.asrProfile(forSelectedStorage: "vibevoice-asr-streaming-7b-4bit").languageCountLabel, "10")
+        let vibeProfile = PatterLanguages.asrProfile(forSelectedStorage: "vibevoice-asr-4bit")
+        XCTAssertEqual(vibeProfile.languageCountLabel, "50+")
+        XCTAssertTrue(PatterLanguages.isASRSupported("Ukrainian", profile: vibeProfile))
+        XCTAssertFalse(PatterLanguages.isASRSupported("Ukrainian", profile: PatterLanguages.asrProfile(forSelectedStorage: "qwen3-asr-17b")))
+    }
 }

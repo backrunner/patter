@@ -129,6 +129,13 @@ struct QuickPanelView: View {
                 TranslationLanguagePicker(target: $state.target).labelsHidden().fixedSize().controlSize(.small)
                     .disabled(state.running)
             }
+            if !state.target.isEmpty, state.effectiveAlternateTarget != nil {
+                row(icon: "arrow.left.arrow.right", title: l("Reverse", "双向互译")) {
+                    ReverseTranslationLanguagePicker(primaryTarget: state.target, alternateTarget: $state.alternateTarget)
+                        .labelsHidden().fixedSize().controlSize(.small)
+                        .disabled(state.running)
+                }
+            }
             row(icon: "character.bubble", title: l("Native captions", "母语字幕")) {
                 Toggle(l("Native captions", "母语字幕"), isOn: $state.allowNativeLanguageCaptions).labelsHidden()
                     .toggleStyle(.switch).controlSize(.mini).disabled(state.running)

@@ -263,6 +263,432 @@
     ]
   },
   {
+    "kind": "asr",
+    "name": "Voxtral-Mini-4B-Realtime-4bit",
+    "storage": "voxtral-mini-4b-realtime-4bit",
+    "family": "voxtral-mini-4b-realtime",
+    "familyName": "Voxtral-Mini-4B-Realtime",
+    "quantization": "4-bit",
+    "revision": "fdebf7b2af834a1db4b8a3c99ab7480b333adf9e",
+    "license": "apache-2.0",
+    "files": [
+      {
+        "path": "config.json",
+        "url": "https://huggingface.co/mlx-community/Voxtral-Mini-4B-Realtime-2602-4bit/resolve/fdebf7b2af834a1db4b8a3c99ab7480b333adf9e/config.json",
+        "size": 1513,
+        "sha256": "02060864a4f33df5e4944684fc17f3026af4011830cac4def6e9e025315b10c5"
+      },
+      {
+        "path": "model.safetensors",
+        "url": "https://huggingface.co/mlx-community/Voxtral-Mini-4B-Realtime-2602-4bit/resolve/fdebf7b2af834a1db4b8a3c99ab7480b333adf9e/model.safetensors",
+        "size": 3133798126,
+        "sha256": "6f59b425d8a1ceb2de795454558be63937cf75b59f9c9bc77accd85aaf32af05"
+      },
+      {
+        "path": "model.safetensors.index.json",
+        "url": "https://huggingface.co/mlx-community/Voxtral-Mini-4B-Realtime-2602-4bit/resolve/fdebf7b2af834a1db4b8a3c99ab7480b333adf9e/model.safetensors.index.json",
+        "size": 118632,
+        "sha256": "80f68b80cf4b1638d864d1504061a266f59e37a8d90d7b20f2e1f30c2d034c2e"
+      },
+      {
+        "path": "tekken.json",
+        "url": "https://huggingface.co/mlx-community/Voxtral-Mini-4B-Realtime-2602-4bit/resolve/fdebf7b2af834a1db4b8a3c99ab7480b333adf9e/tekken.json",
+        "size": 14910348,
+        "sha256": "8434af1d39eba99f0ef46cf1450bf1a63fa941a26933a1ef5dbbf4adf0d00e44"
+      }
+    ]
+  },
+  {
+    "kind": "asr",
+    "name": "Voxtral-Mini-4B-Realtime-FP16",
+    "storage": "voxtral-mini-4b-realtime-fp16",
+    "family": "voxtral-mini-4b-realtime",
+    "familyName": "Voxtral-Mini-4B-Realtime",
+    "quantization": "FP16",
+    "revision": "9977a0f5c0fce8472083af92957497118adc412b",
+    "license": "apache-2.0",
+    "files": [
+      {
+        "path": "config.json",
+        "url": "https://huggingface.co/mlx-community/Voxtral-Mini-4B-Realtime-2602-fp16/resolve/9977a0f5c0fce8472083af92957497118adc412b/config.json",
+        "size": 1118,
+        "sha256": "18260cecbb7088b66dda6fc0843964738e41268a86dd12d8bc2ac3fa474be230"
+      },
+      {
+        "path": "model.safetensors",
+        "url": "https://huggingface.co/mlx-community/Voxtral-Mini-4B-Realtime-2602-fp16/resolve/9977a0f5c0fce8472083af92957497118adc412b/model.safetensors",
+        "size": 8870608794,
+        "sha256": "36d4ea445ef8787434c82cdc26dfdaf374890da6ae8d30d9fd1eec81719abf37"
+      },
+      {
+        "path": "tekken.json",
+        "url": "https://huggingface.co/mlx-community/Voxtral-Mini-4B-Realtime-2602-fp16/resolve/9977a0f5c0fce8472083af92957497118adc412b/tekken.json",
+        "size": 14910348,
+        "sha256": "8434af1d39eba99f0ef46cf1450bf1a63fa941a26933a1ef5dbbf4adf0d00e44"
+      }
+    ]
+  },
+  {
+    "kind": "asr",
+    "name": "VibeVoice-ASR-Streaming-7B-4bit",
+    "storage": "vibevoice-asr-streaming-7b-4bit",
+    "family": "vibevoice-asr-streaming-7b",
+    "familyName": "VibeVoice-ASR-Streaming-7B",
+    "quantization": "4-bit",
+    "revision": "a12d34cbe9dd1458153041d35897332341d18b1b",
+    "license": "mit",
+    "files": [
+      {
+        "path": "added_tokens.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-4bit/resolve/a12d34cbe9dd1458153041d35897332341d18b1b/added_tokens.json",
+        "size": 713,
+        "sha256": "d0a4c6e0954c94843fae3c966a7d0b52c7b8c0787fba5731733e6ab602245b88"
+      },
+      {
+        "path": "config.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-4bit/resolve/a12d34cbe9dd1458153041d35897332341d18b1b/config.json",
+        "size": 3563,
+        "sha256": "68b4608961c9447c046fb6869e1d11b2a17d988ee2e119356145ce641aa0fc65"
+      },
+      {
+        "path": "merges.txt",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-4bit/resolve/a12d34cbe9dd1458153041d35897332341d18b1b/merges.txt",
+        "size": 1671839,
+        "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+      },
+      {
+        "path": "model-00001-of-00002.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-4bit/resolve/a12d34cbe9dd1458153041d35897332341d18b1b/model-00001-of-00002.safetensors",
+        "size": 4998887857,
+        "sha256": "f663fa4f52d2b9f653f10454cda11100262c2e0672777312a15601fa0410484e"
+      },
+      {
+        "path": "model-00002-of-00002.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-4bit/resolve/a12d34cbe9dd1458153041d35897332341d18b1b/model-00002-of-00002.safetensors",
+        "size": 714959362,
+        "sha256": "040f6a536c7773ce1be86f64cac2090897a0b3a22b33a0c8239fe01c59701ad6"
+      },
+      {
+        "path": "model.safetensors.index.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-4bit/resolve/a12d34cbe9dd1458153041d35897332341d18b1b/model.safetensors.index.json",
+        "size": 122545,
+        "sha256": "49a1ebd0ef14e1a1c477146661379cf6cfdf65cd26c5683a44f61647e4df6967"
+      },
+      {
+        "path": "preprocessor_config.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-4bit/resolve/a12d34cbe9dd1458153041d35897332341d18b1b/preprocessor_config.json",
+        "size": 192,
+        "sha256": "99bf76b83a21385d2a8f5226edd9ec598f63e1ff7a50384dc8cf6b7753b9f9c4"
+      },
+      {
+        "path": "special_tokens_map.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-4bit/resolve/a12d34cbe9dd1458153041d35897332341d18b1b/special_tokens_map.json",
+        "size": 1177,
+        "sha256": "cf263f1a86f252cae2cef55ca02f001fecefc92646016f0ed2f7349238b8504d"
+      },
+      {
+        "path": "tokenizer.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-4bit/resolve/a12d34cbe9dd1458153041d35897332341d18b1b/tokenizer.json",
+        "size": 7032406,
+        "sha256": "38e847ed54238171badeeaeaf8760632c949336d3d54207d2d34483c56bc7d57"
+      },
+      {
+        "path": "tokenizer_config.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-4bit/resolve/a12d34cbe9dd1458153041d35897332341d18b1b/tokenizer_config.json",
+        "size": 9330,
+        "sha256": "badef858f0481ccaea85cf86879737f1397c61d0385cdc9b785b657407606e02"
+      },
+      {
+        "path": "vocab.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-4bit/resolve/a12d34cbe9dd1458153041d35897332341d18b1b/vocab.json",
+        "size": 2776833,
+        "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      }
+    ]
+  },
+  {
+    "kind": "asr",
+    "name": "VibeVoice-ASR-Streaming-7B-BF16",
+    "storage": "vibevoice-asr-streaming-7b-bf16",
+    "family": "vibevoice-asr-streaming-7b",
+    "familyName": "VibeVoice-ASR-Streaming-7B",
+    "quantization": "BF16",
+    "revision": "16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f",
+    "license": "mit",
+    "files": [
+      {
+        "path": "added_tokens.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/added_tokens.json",
+        "size": 713,
+        "sha256": "d0a4c6e0954c94843fae3c966a7d0b52c7b8c0787fba5731733e6ab602245b88"
+      },
+      {
+        "path": "config.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/config.json",
+        "size": 3377,
+        "sha256": "cc2c3a8ed34ec27feb81cdf76e1049609b99d4713b23011d7c040d0b114b5b99"
+      },
+      {
+        "path": "merges.txt",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/merges.txt",
+        "size": 1671839,
+        "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+      },
+      {
+        "path": "model-00001-of-00004.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/model-00001-of-00004.safetensors",
+        "size": 4893854504,
+        "sha256": "90a0b35e3aec38365741f76f30933b6718ce676c8e4fadce7432007e08ee833e"
+      },
+      {
+        "path": "model-00002-of-00004.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/model-00002-of-00004.safetensors",
+        "size": 4991497819,
+        "sha256": "f05e1c038235ede3d8e73a24365685d61d0ba2f0c144cb32d23a051f47e973a4"
+      },
+      {
+        "path": "model-00003-of-00004.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/model-00003-of-00004.safetensors",
+        "size": 4932752809,
+        "sha256": "95c60cb516b19b6492324fe4b345550f7f01c97aae360fe7484775db316836ce"
+      },
+      {
+        "path": "model-00004-of-00004.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/model-00004-of-00004.safetensors",
+        "size": 1842661462,
+        "sha256": "ce590bfc0c7d855ef9bd2bf42ced1966905a06fb16ecf39541c5a563a9836b91"
+      },
+      {
+        "path": "model.safetensors.index.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/model.safetensors.index.json",
+        "size": 85364,
+        "sha256": "48c5c4517181d0d2f799244c7dbaeae2930d11d5ef74a08034a386df41e7e446"
+      },
+      {
+        "path": "preprocessor_config.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/preprocessor_config.json",
+        "size": 192,
+        "sha256": "99bf76b83a21385d2a8f5226edd9ec598f63e1ff7a50384dc8cf6b7753b9f9c4"
+      },
+      {
+        "path": "special_tokens_map.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/special_tokens_map.json",
+        "size": 1177,
+        "sha256": "cf263f1a86f252cae2cef55ca02f001fecefc92646016f0ed2f7349238b8504d"
+      },
+      {
+        "path": "tokenizer.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/tokenizer.json",
+        "size": 7032406,
+        "sha256": "38e847ed54238171badeeaeaf8760632c949336d3d54207d2d34483c56bc7d57"
+      },
+      {
+        "path": "tokenizer_config.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/tokenizer_config.json",
+        "size": 9330,
+        "sha256": "badef858f0481ccaea85cf86879737f1397c61d0385cdc9b785b657407606e02"
+      },
+      {
+        "path": "vocab.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-Streaming-7B-bf16/resolve/16a47a7aa95869b6c46e45a4a1f1ce114ac58d5f/vocab.json",
+        "size": 2776833,
+        "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      }
+    ]
+  },
+  {
+    "kind": "asr",
+    "name": "VibeVoice-ASR-4bit",
+    "storage": "vibevoice-asr-4bit",
+    "family": "vibevoice-asr",
+    "familyName": "VibeVoice-ASR",
+    "quantization": "4-bit",
+    "revision": "a1a15cb6c7b70f76b588af7e12f6fab34d5ab654",
+    "license": "mit",
+    "files": [
+      {
+        "path": "config.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-4bit/resolve/a1a15cb6c7b70f76b588af7e12f6fab34d5ab654/config.json",
+        "size": 4372,
+        "sha256": "5ac3a43f61743b00d7e26e72aa26c04716033fa913ea2e55c9667a69d4c7ea2d"
+      },
+      {
+        "path": "merges.txt",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/merges.txt",
+        "size": 1671839,
+        "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+      },
+      {
+        "path": "model-00001-of-00002.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-4bit/resolve/a1a15cb6c7b70f76b588af7e12f6fab34d5ab654/model-00001-of-00002.safetensors",
+        "size": 5366951429,
+        "sha256": "811dc8e5aa0f322f2b40778c2eee5437d5d8dde6e2133740e69ab2b9db7e319e"
+      },
+      {
+        "path": "model-00002-of-00002.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-4bit/resolve/a1a15cb6c7b70f76b588af7e12f6fab34d5ab654/model-00002-of-00002.safetensors",
+        "size": 346896560,
+        "sha256": "45aab2d00ded3c502cbc1523ff46218cedccc0d798f0f363b9a6d2fe2dec3301"
+      },
+      {
+        "path": "model.safetensors.index.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-4bit/resolve/a1a15cb6c7b70f76b588af7e12f6fab34d5ab654/model.safetensors.index.json",
+        "size": 130385,
+        "sha256": "92f16ddbaca2b010d9785533395dcffa406b2acf8f353b2fd46ce34f0e21920b"
+      },
+      {
+        "path": "tokenizer.json",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/tokenizer.json",
+        "size": 7031645,
+        "sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
+      },
+      {
+        "path": "tokenizer_config.json",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/tokenizer_config.json",
+        "size": 7228,
+        "sha256": "c91efca15ceff6e9ee9424db58a6f59cd41294e550a86cbd07e3c1fb500b34f9"
+      },
+      {
+        "path": "vocab.json",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/vocab.json",
+        "size": 2776833,
+        "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      }
+    ]
+  },
+  {
+    "kind": "asr",
+    "name": "VibeVoice-ASR-8bit",
+    "storage": "vibevoice-asr-8bit",
+    "family": "vibevoice-asr",
+    "familyName": "VibeVoice-ASR",
+    "quantization": "8-bit",
+    "revision": "725c72e54d6ef875472c27fbc50fab470a960940",
+    "license": "mit",
+    "files": [
+      {
+        "path": "config.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-8bit/resolve/725c72e54d6ef875472c27fbc50fab470a960940/config.json",
+        "size": 4372,
+        "sha256": "f4418d57174253f52174c74d6dc3b53ae452d8234b2e007231bea53f2437f16a"
+      },
+      {
+        "path": "merges.txt",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/merges.txt",
+        "size": 1671839,
+        "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+      },
+      {
+        "path": "model-00001-of-00002.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-8bit/resolve/725c72e54d6ef875472c27fbc50fab470a960940/model-00001-of-00002.safetensors",
+        "size": 5331193271,
+        "sha256": "ce6e064d50295cb0100f33af8c69c9d2a3d647a8d375f764851e940180308650"
+      },
+      {
+        "path": "model-00002-of-00002.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-8bit/resolve/725c72e54d6ef875472c27fbc50fab470a960940/model-00002-of-00002.safetensors",
+        "size": 4190296379,
+        "sha256": "53750f68f0fca138e70d8ed5eb38c29a02e3b44c3e530142a7b0cb3453bf455a"
+      },
+      {
+        "path": "model.safetensors.index.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-8bit/resolve/725c72e54d6ef875472c27fbc50fab470a960940/model.safetensors.index.json",
+        "size": 130385,
+        "sha256": "8f282316181bcbd6bb4d7d57ce3e3c5601de35d9003b6bfe1da3a0a22a814a55"
+      },
+      {
+        "path": "tokenizer.json",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/tokenizer.json",
+        "size": 7031645,
+        "sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
+      },
+      {
+        "path": "tokenizer_config.json",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/tokenizer_config.json",
+        "size": 7228,
+        "sha256": "c91efca15ceff6e9ee9424db58a6f59cd41294e550a86cbd07e3c1fb500b34f9"
+      },
+      {
+        "path": "vocab.json",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/vocab.json",
+        "size": 2776833,
+        "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      }
+    ]
+  },
+  {
+    "kind": "asr",
+    "name": "VibeVoice-ASR-BF16",
+    "storage": "vibevoice-asr-bf16",
+    "family": "vibevoice-asr",
+    "familyName": "VibeVoice-ASR",
+    "quantization": "BF16",
+    "revision": "12076ff8cb141fcb672abc9f8957b08aab5ecf94",
+    "license": "mit",
+    "files": [
+      {
+        "path": "config.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-bf16/resolve/12076ff8cb141fcb672abc9f8957b08aab5ecf94/config.json",
+        "size": 4167,
+        "sha256": "55c779c19c320a8c9ec0451df6874826af26826ebde79be828c77ea5be94a379"
+      },
+      {
+        "path": "merges.txt",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/merges.txt",
+        "size": 1671839,
+        "sha256": "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"
+      },
+      {
+        "path": "model-00001-of-00004.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-bf16/resolve/12076ff8cb141fcb672abc9f8957b08aab5ecf94/model-00001-of-00004.safetensors",
+        "size": 5349228083,
+        "sha256": "0c3e98d7100001799b9976f1e683cd10de03f097618c9edbd4622f9f92319af8"
+      },
+      {
+        "path": "model-00002-of-00004.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-bf16/resolve/12076ff8cb141fcb672abc9f8957b08aab5ecf94/model-00002-of-00004.safetensors",
+        "size": 5288769486,
+        "sha256": "8179499f638957475be8ca9cbb22377b06fef896d8880d360d3ae3f0801337e1"
+      },
+      {
+        "path": "model-00003-of-00004.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-bf16/resolve/12076ff8cb141fcb672abc9f8957b08aab5ecf94/model-00003-of-00004.safetensors",
+        "size": 4932774729,
+        "sha256": "4752391ca97f47ff027424aff686d891f65169494649f85a8dc1bd3e5049e3fb"
+      },
+      {
+        "path": "model-00004-of-00004.safetensors",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-bf16/resolve/12076ff8cb141fcb672abc9f8957b08aab5ecf94/model-00004-of-00004.safetensors",
+        "size": 1089994894,
+        "sha256": "4de94b4df5b00469e1a0c69ece67f4710f4b7670f0449808ae5f4ac02f34b648"
+      },
+      {
+        "path": "model.safetensors.index.json",
+        "url": "https://huggingface.co/mlx-community/VibeVoice-ASR-bf16/resolve/12076ff8cb141fcb672abc9f8957b08aab5ecf94/model.safetensors.index.json",
+        "size": 90828,
+        "sha256": "6f45e935726804b0a69616f82821ddecc598fe533ea7daccb99d7be0dff349dc"
+      },
+      {
+        "path": "tokenizer.json",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/tokenizer.json",
+        "size": 7031645,
+        "sha256": "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
+      },
+      {
+        "path": "tokenizer_config.json",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/tokenizer_config.json",
+        "size": 7228,
+        "sha256": "c91efca15ceff6e9ee9424db58a6f59cd41294e550a86cbd07e3c1fb500b34f9"
+      },
+      {
+        "path": "vocab.json",
+        "url": "https://huggingface.co/Qwen/Qwen2.5-7B/resolve/d149729398750b98c0af14eb82c78cfe92750796/vocab.json",
+        "size": 2776833,
+        "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      }
+    ]
+  },
+  {
     "kind": "mt",
     "name": "Hy-MT3-1.8B-MLX-4bit",
     "storage": "hy-mt3-18b-4bit",
@@ -848,6 +1274,28 @@
         "url": "https://huggingface.co/actnowai/CAMPPlus-zh-en-16k-MLX-fp16/resolve/c94af197c1c5432f9a5e2c80491156817647a389/model.safetensors",
         "size": 13942224,
         "sha256": "b53fe3bc1b28255363cd1dc522fffd28ad0cdcef6fd85ee43bd84848618928a2"
+      }
+    ]
+  },
+  {
+    "kind": "voiceprint",
+    "name": "WeSpeaker-ResNet34-LM",
+    "storage": "wespeaker-resnet34-lm",
+    "quantization": "FP16",
+    "revision": "26499ce11ad1b48ac96aacc8d6fa433f941bdc96",
+    "license": "mit",
+    "files": [
+      {
+        "path": "config.json",
+        "url": "https://huggingface.co/aufklarer/WeSpeaker-ResNet34-LM-MLX/resolve/26499ce11ad1b48ac96aacc8d6fa433f941bdc96/config.json",
+        "size": 237,
+        "sha256": "ced07e72c93a98ff93cb6ab8f05ddc725c49407d6500b801370b671f5a051ae7"
+      },
+      {
+        "path": "model.safetensors",
+        "url": "https://huggingface.co/aufklarer/WeSpeaker-ResNet34-LM-MLX/resolve/26499ce11ad1b48ac96aacc8d6fa433f941bdc96/model.safetensors",
+        "size": 26526952,
+        "sha256": "f56204883f2de969f584af7893e5373575556b422190c14c206a5fd94f3d7fe6"
       }
     ]
   },

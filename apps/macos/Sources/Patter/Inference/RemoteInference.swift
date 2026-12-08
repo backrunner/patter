@@ -49,14 +49,30 @@ final class RoutedInferenceWorker {
                                 separator3: ModelLibrary.selectedSeparator3(in: root),
                                 voiceprint: ModelLibrary.selectedVoiceprint(in: root))
     }
-    func run(samples: [Float], target: String?, nativeLanguage: String? = nil, allowNativeCaptions: Bool? = nil,
+    func run(samples: [Float], target: String?, alternateTarget: String? = nil, nativeLanguage: String? = nil, allowNativeCaptions: Bool? = nil,
              sourceID: String? = nil, cacheScope: String? = nil, isDraft: Bool = false, route override: InferenceRoute? = nil,
              original: ((InferenceResult) -> Void)? = nil, completion: @escaping (Result<InferenceResult, Error>) -> Void) {
         let selected = override ?? route
         let understood = UserDefaults.standard.stringArray(forKey: "understoodLanguages") ?? []
         let effectiveNative = nativeLanguage ?? PatterLanguages.effectiveNativeLanguage
         let effectiveAllowNative = allowNativeCaptions ?? PatterLanguages.allowNativeLanguageCaptions
-        let effectiveUnderstood = effectiveNative.isEmpty ? understood : understood + [effectiveNative]
+        let validAlternate: String? = {
+            guard let target, !target.isEmpty, let alternateTarget else { return nil }
+            let trimmed = alternateTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  Self.languageName(trimmed) != Self.languageName(target) else { return nil }
+            return trimmed
+        }()
+        let bidirectionalLanguages: Set<String> = {
+            guard let target, !target.isEmpty, let validAlternate else { return [] }
+            return [Self.languageName(target), Self.languageName(validAlternate)]
+        }()
+        let nativeCoveredByBidirectional = !effectiveNative.isEmpty
+            && bidirectionalLanguages.contains(Self.languageName(effectiveNative))
+        let baseUnderstood = effectiveNative.isEmpty ? understood : understood + [effectiveNative]
+        let effectiveUnderstood = bidirectionalLanguages.isEmpty
+            ? baseUnderstood
+            : baseUnderstood.filter { !bidirectionalLanguages.contains(Self.languageName($0)) }
         lock.withLock {
             guard !stopped else { completion(.failure(CancellationError())); return }
             task = Task {
@@ -69,7 +85,8 @@ final class RoutedInferenceWorker {
                         let input = LocalInferenceInput(
                             pcm16Base64: InferencePCM.encode(samples).base64EncodedString(),
                             targetLanguage: combined ? target : nil,
-                            nativeLanguage: effectiveNative.isEmpty ? nil : effectiveNative,
+                            alternateTargetLanguage: combined ? validAlternate : nil,
+                            nativeLanguage: (effectiveNative.isEmpty || nativeCoveredByBidirectional) ? nil : effectiveNative,
                             allowNativeCaptions: effectiveAllowNative,
                             sourceID: sourceID,
                             cacheScope: cacheScope,
@@ -84,7 +101,7 @@ final class RoutedInferenceWorker {
                         }
                     }
                     try Task.checkCancellation()
-                    if !effectiveNative.isEmpty {
+                    if !effectiveNative.isEmpty && !nativeCoveredByBidirectional {
                         if let policyResult = Self.applyNativePolicy(result, native: effectiveNative,
                                                                      allowNativeCaptions: effectiveAllowNative,
                                                                      target: target) {
@@ -105,48 +122,79 @@ final class RoutedInferenceWorker {
                             result.text = turns.map(\.text).joined(separator: "\n")
                         }
                     }
-                    if let text = result.text, !text.isEmpty, let target,
-                       Self.shouldSkip(result, target: target, understood: effectiveUnderstood) {
-                        result.displayUnderstood(in: TranslationTarget(target))
-                    } else if let text = result.text, !text.isEmpty, let target {
-                        original?(result)
-                        do {
-                            if var turns = result.speakerTurns, !turns.isEmpty {
-                                defer {
-                                    result.speakerTurns = turns
-                                    if turns.contains(where: { $0.translation != nil }) {
-                                        result.translation = turns.map { $0.translation ?? $0.text }.joined(separator: "\n")
+                    if let text = result.text, !text.isEmpty, let target {
+                        let skipWhole: Bool
+                        if validAlternate != nil {
+                            skipWhole = !effectiveUnderstood.isEmpty
+                                && Self.shouldSkip(result, target: effectiveUnderstood[0], understood: effectiveUnderstood)
+                        } else {
+                            skipWhole = Self.shouldSkip(result, target: target, understood: effectiveUnderstood)
+                        }
+                        if skipWhole {
+                            result.displayUnderstood(in: TranslationTarget(target))
+                        } else {
+                            original?(result)
+                            do {
+                                if var turns = result.speakerTurns, !turns.isEmpty {
+                                    defer {
+                                        result.speakerTurns = turns
+                                        if turns.contains(where: { $0.translation != nil }) {
+                                            result.translation = turns.map { $0.translation ?? $0.text }.joined(separator: "\n")
+                                        }
                                     }
+                                    for index in turns.indices where !turns[index].text.isEmpty {
+                                        try Task.checkCancellation()
+                                        let turn = turns[index]
+                                        let speech = InferenceResult(id: result.id, text: turn.text,
+                                                                     language: turn.language, languages: turn.languages)
+                                        let turnTarget = Self.resolveTarget(for: speech, target: target, alternateTarget: validAlternate)
+                                        let turnDestination = TranslationTarget(turnTarget)
+                                        if let translation = turn.translation {
+                                            turns[index].translation = turnDestination.display(translation)
+                                            continue
+                                        }
+                                        let isNativeTurn = !effectiveNative.isEmpty && !nativeCoveredByBidirectional
+                                            && Self.isPurelyLanguage(effectiveNative, in: speech)
+                                        let shouldSkipTurn: Bool
+                                        if validAlternate != nil {
+                                            shouldSkipTurn = isNativeTurn
+                                                || (!effectiveUnderstood.isEmpty
+                                                    && Self.shouldSkip(speech, target: effectiveUnderstood[0], understood: effectiveUnderstood))
+                                        } else {
+                                            shouldSkipTurn = isNativeTurn || Self.shouldSkip(speech, target: target, understood: effectiveUnderstood)
+                                        }
+                                        if shouldSkipTurn {
+                                            turns[index].displayUnderstood(in: turnDestination)
+                                        } else {
+                                            turns[index].translation = try await translate(turn.text, to: turnTarget, speech: speech,
+                                                                                         understood: effectiveUnderstood, endpoint: selected.mt)
+                                        }
+                                    }
+                                } else {
+                                    let resolvedTarget = Self.resolveTarget(for: result, target: target, alternateTarget: validAlternate)
+                                    result.translation = try await translate(text, to: resolvedTarget, speech: result,
+                                                                             understood: effectiveUnderstood, endpoint: selected.mt)
                                 }
-                                let destination = TranslationTarget(target)
-                                for index in turns.indices where !turns[index].text.isEmpty {
-                                    try Task.checkCancellation()
-                                    let turn = turns[index]
-                                    if let translation = turn.translation {
-                                        turns[index].translation = destination.display(translation)
-                                        continue
-                                    }
-                                    let speech = InferenceResult(id: result.id, text: turn.text,
-                                                                 language: turn.language, languages: turn.languages)
-                                    let isNativeTurn = !effectiveNative.isEmpty && Self.isPurelyLanguage(effectiveNative, in: speech)
-                                    if isNativeTurn || Self.shouldSkip(speech, target: target, understood: effectiveUnderstood) {
-                                        turns[index].displayUnderstood(in: destination)
-                                    } else {
-                                        turns[index].translation = try await translate(turn.text, to: target, speech: speech,
-                                                                                     understood: effectiveUnderstood, endpoint: selected.mt)
-                                    }
-                                }
-                            } else {
-                                result.translation = try await translate(text, to: target, speech: result,
-                                                                         understood: effectiveUnderstood, endpoint: selected.mt)
-                            }
-                        } catch { result.translationError = error.localizedDescription }
+                            } catch { result.translationError = error.localizedDescription }
+                        }
                     }
                     try Task.checkCancellation()
                     completion(.success(result))
                 } catch { completion(.failure(error)) }
             }
         }
+    }
+
+    static func resolveTarget(for result: InferenceResult, target: String, alternateTarget: String?) -> String {
+        guard let alternateTarget else { return target }
+        let trimmedAlt = alternateTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAlt.isEmpty, languageName(trimmedAlt) != languageName(target) else { return target }
+        if isPurelyLanguage(target, in: result) { return trimmedAlt }
+        if let text = result.text,
+           TranslationTarget(target).chineseOriginal(text, language: result.language, observed: result.languages ?? []) != nil {
+            return trimmedAlt
+        }
+        return target
     }
     private func translate(_ text:String, to target:String, speech:InferenceResult, understood:[String], endpoint:RemoteEndpoint?) async throws -> String? {
         let required = Self.hasUnfamiliarSpeech(speech, target: target, understood: understood)
@@ -165,12 +213,7 @@ final class RoutedInferenceWorker {
         }
     }
     private static func languageName(_ value: String) -> String {
-        let english = Locale(identifier: "en")
-        let value = TranslationTarget(value).modelLanguage
-        let parts = value.split(separator: "-")
-        let base = parts.first.map(String.init) ?? value
-        if base.count <= 3 { return (english.localizedString(forLanguageCode: base) ?? base).lowercased() }
-        return value.lowercased()
+        LanguageDetection.languageName(value)
     }
 
     static func sameLanguage(_ target: String, _ detected: String?, _ text: String) -> Bool {
@@ -178,28 +221,36 @@ final class RoutedInferenceWorker {
         let destination = languageName(target)
         if let detected, languageName(detected) != destination { return false }
         // A third-party endpoint may return text alone. Without per-language
-        // metadata, keep mixed scripts eligible for translation.
-        let latin = text.range(of: #"\p{Latin}{2,}"#, options: .regularExpression) != nil
-        let nonLatin = text.range(of: #"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}\p{Cyrillic}\p{Arabic}]"#, options: .regularExpression) != nil
-        if latin && nonLatin { return false }
-        let detector = NLLanguageRecognizer()
-        detector.processString(text)
-        guard let best = detector.languageHypotheses(withMaximum: 1).first, best.value >= 0.90 else { return false }
-        return languageName(best.key.rawValue) == destination
+        // metadata, keep mixed or unaccounted scripts eligible for translation.
+        if LanguageDetection.hasMixedScripts(text, allowHanWithKana: destination == "japanese")
+            || LanguageDetection.hasUnaccountedScript(in: text, allowedLanguages: [destination]) {
+            return false
+        }
+        guard let dominant = LanguageDetection.dominantName(text, threshold: 0.90) else { return false }
+        return languageName(dominant) == destination
     }
 
     static func shouldSkip(_ result: InferenceResult, target: String, understood: [String]) -> Bool {
         if hasUnfamiliarSpeech(result, target: target, understood: understood) { return false }
-        if let text = result.text,
-           TranslationTarget(target).chineseOriginal(text, language: result.language, observed: result.languages ?? []) != nil { return true }
+        let text = result.text ?? ""
+        let observedNames = Set(result.languages ?? []).union(LanguageDetection.names(in: text, reported: result.language)).sorted()
+        if !text.isEmpty,
+           TranslationTarget(target).chineseOriginal(text, language: result.language, observed: observedNames) != nil {
+            return true
+        }
         let allowed = Set((understood + [target]).map(languageName))
+        if LanguageDetection.hasUnaccountedScript(in: text, allowedLanguages: allowed) { return false }
+        if !text.isEmpty,
+           allowed.contains(where: { LanguageDetection.isPurelyLanguage($0, detected: result.language, text: text, names: observedNames) }) {
+            return true
+        }
         if let languages = result.languages, !languages.isEmpty {
-            let observed = Set(languages.map(languageName))
+            let observed = Set(languages.map(languageName)).union(observedNames.map(languageName))
             guard observed.isSubset(of: allowed) else { return false }
             if observed.count > 1 { return true }
-            return observed.contains { sameLanguage($0, result.language, result.text ?? "") }
+            return observed.contains { sameLanguage($0, result.language, text) }
         }
-        return allowed.contains { sameLanguage($0, result.language, result.text ?? "") }
+        return allowed.contains { sameLanguage($0, result.language, text) }
     }
 
     static func hasUnfamiliarSpeech(_ result: InferenceResult, target: String, understood: [String]) -> Bool {
@@ -210,49 +261,8 @@ final class RoutedInferenceWorker {
 
     static func isPurelyLanguage(_ language: String, in result: InferenceResult) -> Bool {
         guard let raw = result.text else { return false }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        let expected = languageName(language)
-        let observed = Set((result.languages ?? []).map(languageName))
-        if !observed.isEmpty && !observed.isSubset(of: [expected]) { return false }
-        if let detected = result.language, languageName(detected) != expected { return false }
-        let latin = trimmed.range(of: #"\p{Latin}{2,}"#, options: .regularExpression) != nil
-        let nonLatin = trimmed.range(of: #"[\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}\p{Cyrillic}\p{Arabic}]"#, options: .regularExpression) != nil
-        if latin && nonLatin { return false }
-        if expected == "chinese" {
-            let hasHan = trimmed.range(of: #"\p{sc=Han}"#, options: .regularExpression) != nil
-            let hasKanaOrHangul = trimmed.range(of: #"[\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}]"#, options: .regularExpression) != nil
-            let hasOtherLetters = trimmed.range(of: #"[\p{L}&&[^\p{Han}]]"#, options: .regularExpression) != nil
-            if hasHan && !hasKanaOrHangul && !hasOtherLetters {
-                if let detected = result.language, languageName(detected) == "chinese" { return true }
-                let detector = NLLanguageRecognizer()
-                detector.processString(trimmed)
-                if let best = detector.languageHypotheses(withMaximum: 1).first, best.value >= 0.80,
-                   languageName(best.key.rawValue) == "chinese" { return true }
-            }
-            return false
-        }
-        if expected == "japanese" {
-            let hasKana = trimmed.range(of: #"[\p{sc=Hiragana}\p{sc=Katakana}]"#, options: .regularExpression) != nil
-            let hasOther = trimmed.range(of: #"[\p{L}&&[^\p{Han}\p{sc=Hiragana}\p{sc=Katakana}]]"#, options: .regularExpression) != nil
-            if hasKana && !hasOther { return true }
-        }
-        if expected == "korean" {
-            let hasHangul = trimmed.range(of: #"\p{sc=Hangul}"#, options: .regularExpression) != nil
-            let hasOther = trimmed.range(of: #"[\p{L}&&[^\p{sc=Hangul}]]"#, options: .regularExpression) != nil
-            if hasHangul && !hasOther { return true }
-        }
-        let detector = NLLanguageRecognizer()
-        detector.processString(trimmed)
-        let best = detector.languageHypotheses(withMaximum: 1).first
-        if let detected = result.language, languageName(detected) == expected {
-            if let best, best.value >= 0.80 { return languageName(best.key.rawValue) == expected }
-            return trimmed.contains(where: \.isLetter)
-        }
-        if let best, best.value >= 0.85, languageName(best.key.rawValue) == expected {
-            return observed.isEmpty || observed == [expected]
-        }
-        return false
+        let names = Set(result.languages ?? []).union(LanguageDetection.names(in: raw, reported: result.language)).sorted()
+        return LanguageDetection.isPurelyLanguage(language, detected: result.language, text: raw, names: names)
     }
 
     static func applyNativePolicy(_ result: InferenceResult, native: String, allowNativeCaptions: Bool,

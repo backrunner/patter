@@ -26,6 +26,7 @@ private struct Request: Decodable {
     let pcm16Base64: String?
     let audioPath: String?
     let targetLanguage: String?
+    let alternateTargetLanguage: String?
     let nativeLanguage: String?
     let allowNativeCaptions: Bool?
     let emitOriginal: Bool?
@@ -145,6 +146,7 @@ private struct TranslationPart {
     let text: String
     let language: String?
     let understoodText: String?
+    let destination: TranslationTarget
 }
 
 /// Thread-safe memory pressure flag bridged from GCD's memory pressure source into the serial worker loop.
@@ -180,10 +182,11 @@ private final class PressureMonitor: @unchecked Sendable {
 private final class Runtime {
     private let leases = ModelFolderLeases()
     private let pressure = PressureMonitor()
+    private let memoryTuning = MLXMemoryTuning()
     private let translationEngine = TranslationEngine()
     private let draftTranslationEngine = TranslationEngine()
     let options: Options
-    var recognizer: Qwen3ASRModel?
+    var recognizer: ASRModel?
     var translator: ModelContainer?
     var hymtVariant: HYMTAdapter.Variant?
     var draftTranslator: ModelContainer?
@@ -191,7 +194,7 @@ private final class Runtime {
     var detector: SileroVAD?
     var separator: MossFormer2Separator?
     var separator3: MossFormer2Separator?
-    var voiceprinter: CAMPlusPlusEncoder?
+    var voiceprinter: (any VoiceprintEncoder)?
     let identityResolver = SpeakerIdentityResolver()
     var vadRejected = 0
     let speakers = SpeakerTracker()
@@ -243,9 +246,12 @@ private final class Runtime {
             "mtCacheHits": translationEngine.resultCacheHits,
             "mtPrefixHits": translationEngine.prefixHits,
             "mtPrefixMisses": translationEngine.prefixMisses,
+            "mtDraftPrefixReusedTokens": translationEngine.draftPrefixReusedTokens + draftTranslationEngine.draftPrefixReusedTokens,
+            "mtDraftSpecVerifiedTokens": translationEngine.draftSpecVerifiedTokens + draftTranslationEngine.draftSpecVerifiedTokens,
             "mtBatchedItems": translationEngine.batchedItems,
             "asrDecodes": speech.decoderCalls,
             "asrCacheHits": speech.cacheHits,
+            "asrSpecVerifiedTokens": speech.specVerifiedTokens,
             "separatorLoads": separatorLoads,
             "separatorCalls": separatorCalls,
             "separator3Loads": separator3Loads,
@@ -264,6 +270,35 @@ private final class Runtime {
     }
 
     init(_ options: Options) { self.options = options }
+
+    private func activeResidentWeightBytes(for request: Request) -> Int64 {
+        var total: Int64 = 0
+        if recognizer != nil || (request.text == nil && request.texts == nil) {
+            total += memoryTuning.weightsBytes(in: options.asr)
+        }
+        if translator != nil || request.text != nil || request.texts != nil {
+            total += memoryTuning.weightsBytes(in: options.mt)
+        }
+        if draftTranslator != nil {
+            total += memoryTuning.weightsBytes(in: options.draftMT)
+        }
+        if speakers.isLoaded {
+            total += memoryTuning.weightsBytes(in: options.diarization)
+        }
+        if separator != nil {
+            total += memoryTuning.weightsBytes(in: options.separator)
+        }
+        if separator3 != nil {
+            total += memoryTuning.weightsBytes(in: options.separator3)
+        }
+        if voiceprinter != nil {
+            total += memoryTuning.weightsBytes(in: options.voiceprint)
+        }
+        if detector != nil {
+            total += memoryTuning.weightsBytes(in: options.vad)
+        }
+        return total
+    }
 
     private func evictMT() {
         guard translator != nil else { return }
@@ -347,6 +382,7 @@ private final class Runtime {
             if !activeSep3 { evictSeparator3() }
             if !activeVP { evictVoiceprinter() }
             if !activeAudio { evictVAD() }
+            memoryTuning.applyIdleLimits()
             Memory.clearCache()
             return
         }
@@ -360,6 +396,7 @@ private final class Runtime {
             if !activeSep && lastSepUse > 0 && now &- lastSepUse > 15_000_000_000 { evictSeparator() }
             if !activeSep3 && lastSep3Use > 0 && now &- lastSep3Use > 15_000_000_000 { evictSeparator3() }
             if !activeVP && lastVoiceprintUse > 0 && now &- lastVoiceprintUse > 15_000_000_000 { evictVoiceprinter() }
+            memoryTuning.applyIdleLimits()
             Memory.clearCache()
             return
         }
@@ -387,7 +424,10 @@ private final class Runtime {
         if !activeAudio && detector != nil && lastVADUse > 0 && now &- lastVADUse > Self.idleEvictNS {
             evictVAD(); evicted = true
         }
-        if evicted || Memory.cacheMemory > Self.cacheTrimWatermark {
+        if evicted {
+            memoryTuning.applyIdleLimits()
+            Memory.clearCache()
+        } else if Memory.cacheMemory > max(Self.cacheTrimWatermark, Memory.cacheLimit) {
             Memory.clearCache()
         }
     }
@@ -414,11 +454,13 @@ private final class Runtime {
         return separator3
     }
 
-    private func ensureVoiceprinter(now: UInt64) throws -> CAMPlusPlusEncoder? {
+    private func ensureVoiceprinter(now: UInt64) throws -> (any VoiceprintEncoder)? {
         guard let dir = options.voiceprint else { return nil }
         try leases.hold(dir)
         if voiceprinter == nil {
-            voiceprinter = try CAMPlusPlusEncoder(directory: dir)
+            let loaded = try VoiceprintFactory.load(from: dir)
+            identityResolver.configure(for: loaded)
+            voiceprinter = loaded
             voiceprintLoads += 1
         }
         lastVoiceprintUse = now
@@ -438,12 +480,20 @@ private final class Runtime {
             if control == "reclaim" {
                 speech.clearTransientCaches()
                 translationEngine.shrinkForPressure()
+                draftTranslationEngine.shrinkForPressure()
                 evictDraftMT()
+                memoryTuning.applyIdleLimits()
                 Memory.clearCache()
                 return Response(id: request.id, stage: "reclaimed")
             }
             throw WorkerError.invalid("Unsupported control command.")
         }
+        return try await memoryTuning.withActiveInference(activeWeightBytes: activeResidentWeightBytes(for: request)) {
+            try await self.processActive(request, emit: emit)
+        }
+    }
+
+    private func processActive(_ request: Request, emit: @escaping @Sendable (Response) throws -> Void) async throws -> Response {
         let now = DispatchTime.now().uptimeNanoseconds
         let isAudioRequest = request.text == nil && request.texts == nil
         var usedMT = false
@@ -560,21 +610,36 @@ private final class Runtime {
             let loaded = try autoreleasepool { try request.loadAudio() }
             let audio = loaded.array
             let samples = loaded.samples
+            var vadSpans: [(start: Int, end: Int)]? = nil
             if let path = options.vad {
                 if detector == nil {
                     try leases.hold(path)
                     detector = try SileroVAD.fromModelDirectory(path)
                 }
                 lastVADUse = now
-                if let detector, try detector.getSpeechTimestamps(audio, threshold: 0.45, minSpeechDurationMs: 80).isEmpty {
-                    vadRejected += 1
-                    return Response(id: request.id, text: "")
+                if let detector {
+                    let timestamps = try detector.getSpeechTimestamps(audio, threshold: 0.45, minSpeechDurationMs: 80)
+                    if timestamps.isEmpty {
+                        vadRejected += 1
+                        return Response(id: request.id, text: "")
+                    }
+                    vadSpans = timestamps.map { (start: $0.start, end: $0.end) }
                 }
+            }
+            let allowShortPauseSplit = scope != nil
+            func sliceVAD(_ begin: Int, _ end: Int) -> [(start: Int, end: Int)]? {
+                guard let vadSpans, !vadSpans.isEmpty else { return nil }
+                let clipped: [(start: Int, end: Int)] = vadSpans.compactMap { span in
+                    let s = max(begin, span.start) - begin
+                    let e = min(end, span.end) - begin
+                    return e > s ? (start: s, end: e) : nil
+                }
+                return clipped.isEmpty ? nil : clipped
             }
             guard let asr = options.asr else { throw WorkerError.invalid("Transcription model is unavailable.") }
             if recognizer == nil {
                 try leases.hold(asr)
-                recognizer = try await Qwen3ASRModel.fromModelDirectory(asr)
+                recognizer = try await ASRModel.load(from: asr)
                 speech.resetModelState()
                 asrLoads += 1
                 Memory.clearCache()
@@ -597,6 +662,17 @@ private final class Runtime {
                         usedVP = true
                         self.voiceprintCalls += 1
                         return vp.embed(clip)
+                    }
+                }()
+                let embedBatchHelper: (([[Float]]) -> [[Float]?])? = {
+                    guard options.voiceprint != nil else { return nil }
+                    return { [self] clips in
+                        guard !clips.isEmpty, let vp = try? self.ensureVoiceprinter(now: now) else {
+                            return Array(repeating: nil, count: clips.count)
+                        }
+                        usedVP = true
+                        self.voiceprintCalls += clips.count
+                        return vp.embedBatch(clips)
                     }
                 }()
 
@@ -665,7 +741,13 @@ private final class Runtime {
 
                     let alignByVoiceprint: (([[Float]], [Int]) -> [Int]?)? = embedHelper.map { embed in
                         { [self] stems, candidates in
-                            self.identityResolver.alignStems(source: source, stems: stems, candidateSpeakers: candidates, embed: embed)
+                            self.identityResolver.alignStems(
+                                source: source,
+                                stems: stems,
+                                candidateSpeakers: candidates,
+                                embed: embed,
+                                embedBatch: embedBatchHelper
+                            )
                         }
                     }
 
@@ -682,10 +764,16 @@ private final class Runtime {
                     var refinedTracks = [MossFormer2Separator.SeparatedTrack]()
                     for track in rawTracks {
                         if let embed = embedHelper {
-                            let split = identityResolver.splitCollapsedTrack(track, embed: embed)
+                            let split = identityResolver.splitCollapsedTrack(track, embed: embed, embedBatch: embedBatchHelper)
                             if split.count > 1 { voiceprintSplits += split.count - 1 }
+                            let subEmbeddings: [[Float]?]
+                            if split.count >= 2, let batchFn = embedBatchHelper {
+                                subEmbeddings = batchFn(split.map(\.samples))
+                            } else {
+                                subEmbeddings = split.map { embed($0.samples) }
+                            }
                             var prevSplitSpeaker: Int?
-                            for sub in split {
+                            for (subIndex, sub) in split.enumerated() {
                                 // Two tracks overlapping simultaneously in time cannot be the same speaker,
                                 // nor can consecutive sub-tracks just separated by a voiceprint change.
                                 var excluded = Set<Int>()
@@ -696,7 +784,7 @@ private final class Runtime {
                                 if let prev = prevSplitSpeaker { excluded.insert(prev) }
 
                                 let resolvedSpeaker: Int
-                                if let emb = embed(sub.samples) {
+                                if let emb = subEmbeddings[subIndex] {
                                     resolvedSpeaker = identityResolver.resolveSpeaker(
                                         source: source,
                                         embedding: emb,
@@ -720,7 +808,14 @@ private final class Runtime {
                     refinedTracks.sort { ($0.start, $0.speaker) < ($1.start, $1.speaker) }
 
                     for track in refinedTracks {
-                        let result = speech.run(recognizer, audio: track.audio, samples: track.samples, scope: nil)
+                        let result = speech.run(
+                            recognizer,
+                            audio: track.audio,
+                            samples: track.samples,
+                            scope: nil,
+                            allowShortPauseSplit: allowShortPauseSplit,
+                            isDraft: request.isDraft == true
+                        )
                         let words = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !words.isEmpty {
                             recognized.append(SpeakerTurn(start: track.start, end: track.end, speakers: [track.speaker],
@@ -740,12 +835,18 @@ private final class Runtime {
                                 speaker: span.speakers[0], start: span.start, end: span.end,
                                 audio: segAudio, samples: segSamples
                             )
-                            let split = identityResolver.splitCollapsedTrack(baseTrack, embed: embed)
+                            let split = identityResolver.splitCollapsedTrack(baseTrack, embed: embed, embedBatch: embedBatchHelper)
                             if split.count > 1 { voiceprintSplits += split.count - 1 }
+                            let subEmbeddings: [[Float]?]
+                            if split.count >= 2, let batchFn = embedBatchHelper {
+                                subEmbeddings = batchFn(split.map(\.samples))
+                            } else {
+                                subEmbeddings = split.map { embed($0.samples) }
+                            }
                             var prevSplitSpeaker: Int?
-                            for sub in split {
+                            for (subIndex, sub) in split.enumerated() {
                                 let resolvedSpeaker: Int
-                                if let emb = embed(sub.samples) {
+                                if let emb = subEmbeddings[subIndex] {
                                     resolvedSpeaker = identityResolver.resolveSpeaker(
                                         source: source,
                                         embedding: emb,
@@ -758,7 +859,18 @@ private final class Runtime {
                                 }
                                 prevSplitSpeaker = resolvedSpeaker
                                 let subScope = (spans.count == 1 && split.count == 1) ? scope : nil
-                                let result = speech.run(recognizer, audio: sub.audio, samples: sub.samples, scope: subScope)
+                                let subBegin = max(0, Int(sub.start * 16_000))
+                                let subEnd = min(audio.dim(0), Int(sub.end * 16_000))
+                                let subVAD = (spans.count == 1 && split.count == 1) ? vadSpans : sliceVAD(subBegin, subEnd)
+                                let result = speech.run(
+                                    recognizer,
+                                    audio: sub.audio,
+                                    samples: sub.samples,
+                                    scope: subScope,
+                                    vadSpans: subVAD,
+                                    allowShortPauseSplit: allowShortPauseSplit,
+                                    isDraft: request.isDraft == true
+                                )
                                 let words = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                                 if !words.isEmpty {
                                     recognized.append(SpeakerTurn(start: sub.start, end: sub.end, speakers: [resolvedSpeaker],
@@ -770,7 +882,16 @@ private final class Runtime {
                         // A single speaker attribution covers the full segment, including quiet onsets.
                         let slice = spans.count == 1 ? audio : audio[begin..<end]
                         let sliceSamples = spans.count == 1 ? samples : samples.map { Array($0[begin..<end]) }
-                        let result = speech.run(recognizer, audio: slice, samples: sliceSamples, scope: scope)
+                        let sliceVADSpans = spans.count == 1 ? vadSpans : sliceVAD(begin, end)
+                        let result = speech.run(
+                            recognizer,
+                            audio: slice,
+                            samples: sliceSamples,
+                            scope: scope,
+                            vadSpans: sliceVADSpans,
+                            allowShortPauseSplit: allowShortPauseSplit,
+                            isDraft: request.isDraft == true
+                        )
                         let words = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !words.isEmpty {
                             recognized.append(SpeakerTurn(start: span.start, end: span.end, speakers: span.speakers,
@@ -790,7 +911,16 @@ private final class Runtime {
                 let asrPartialHandler: ((String) -> Void)? = streamASR ? { partial in
                     try? emit(Response(id: reqID, stage: "asr_partial", text: partial))
                 } : nil
-                let result = speech.run(recognizer, audio: audio, samples: samples, scope: scope, onPartialText: asrPartialHandler)
+                let result = speech.run(
+                    recognizer,
+                    audio: audio,
+                    samples: samples,
+                    scope: scope,
+                    vadSpans: vadSpans,
+                    allowShortPauseSplit: allowShortPauseSplit,
+                    isDraft: request.isDraft == true,
+                    onPartialText: asrPartialHandler
+                )
                 text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 language = result.language
                 asrLanguages = result.languages
@@ -801,8 +931,30 @@ private final class Runtime {
         let native = (nativeSetting?.isEmpty == false) ? nativeSetting : nil
         let allowNativeCaptions = request.allowNativeCaptions ?? true
 
-        // Apply native-language policy before emitting captions or loading MT.
-        if isAudioRequest, let native, !text.isEmpty {
+        let requestedRaw = request.targetLanguage?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let alternateRaw = request.alternateTargetLanguage?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validPrimaryDestination: TranslationTarget? = {
+            guard let requestedRaw, !requestedRaw.isEmpty, requestedRaw.count <= 64,
+                  !requestedRaw.contains(where: { $0.isNewline }) else { return nil }
+            return TranslationTarget(requestedRaw)
+        }()
+        let altDestination: TranslationTarget? = {
+            guard let primary = validPrimaryDestination, let alternateRaw, !alternateRaw.isEmpty,
+                  alternateRaw.count <= 64, !alternateRaw.contains(where: { $0.isNewline }) else { return nil }
+            let candidate = TranslationTarget(alternateRaw)
+            guard LanguageDetection.languageName(candidate.modelLanguage) != LanguageDetection.languageName(primary.modelLanguage) else {
+                return nil
+            }
+            return candidate
+        }()
+        let bidirectionalLanguages: Set<String> = {
+            guard let primary = validPrimaryDestination, let alt = altDestination else { return [] }
+            return [LanguageDetection.languageName(primary.modelLanguage), LanguageDetection.languageName(alt.modelLanguage)]
+        }()
+        let nativeCoveredByBidirectional = native.map { bidirectionalLanguages.contains(LanguageDetection.languageName($0)) } ?? false
+
+        // Apply native-language policy before emitting captions or loading MT (unless bidirectional mode explicitly translates native speech).
+        if isAudioRequest, let native, !nativeCoveredByBidirectional, !text.isEmpty {
             if var activeTurns = turns, !activeTurns.isEmpty {
                 if !allowNativeCaptions {
                     activeTurns.removeAll { turn in
@@ -845,28 +997,57 @@ private final class Runtime {
         let detected = finalASRLanguages.union(LanguageDetection.names(in: finalText, reported: finalLanguage)).sorted()
         var response = Response(id: request.id, text: finalText, language: finalLanguage, speakerTurns: turns,
                                 languages: detected.isEmpty ? nil : detected)
-        guard let requested = request.targetLanguage?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let requested = requestedRaw,
               !requested.isEmpty, !finalText.isEmpty else { return response }
-        guard requested.count <= 64, !requested.contains(where: { $0.isNewline }) else {
+        guard let destination = validPrimaryDestination else {
             response.translationError = "Invalid target language."
             return response
         }
-        let destination = TranslationTarget(requested)
         let target = destination.modelLanguage
-        var understood = (request.skipLanguages ?? []).prefix(32).map { TranslationTarget($0).modelLanguage } + [target]
-        if let native { understood.append(TranslationTarget(native).modelLanguage) }
-        let required = request.text != nil && request.requiresTranslation == true
-        let nativeMatch = native.map { LanguageDetection.isPurelyLanguage($0, detected: finalLanguage, text: finalText, names: detected) } ?? false
-        if !required && (nativeMatch
-            || destination.chineseOriginal(finalText, language: finalLanguage, observed: detected) != nil
-            || LanguageDetection.canSkip(understood: understood, detected: finalLanguage, text: finalText, names: detected)) {
-            if nativeMatch { nativeSkippedMT += 1 }
-            response.displayUnderstood(in: destination)
-            return response
+        var understood = (request.skipLanguages ?? []).prefix(32).map { TranslationTarget($0).modelLanguage }
+        if altDestination == nil {
+            understood.append(target)
         }
-        // A mixed segment may be understood sentence by sentence even when the full
-        // utterance has no confident dominant language. Check before loading MT.
+        if let native { understood.append(TranslationTarget(native).modelLanguage) }
+        if !bidirectionalLanguages.isEmpty {
+            understood.removeAll { bidirectionalLanguages.contains(LanguageDetection.languageName($0)) }
+        }
+        let required = request.text != nil && request.requiresTranslation == true
+        let nativeMatch = (!nativeCoveredByBidirectional)
+            && (native.map { LanguageDetection.isPurelyLanguage($0, detected: finalLanguage, text: finalText, names: detected) } ?? false)
+        if !required {
+            if altDestination == nil {
+                if nativeMatch
+                    || destination.chineseOriginal(finalText, language: finalLanguage, observed: detected) != nil
+                    || LanguageDetection.canSkip(understood: understood, detected: finalLanguage, text: finalText, names: detected) {
+                    if nativeMatch { nativeSkippedMT += 1 }
+                    response.displayUnderstood(in: destination)
+                    return response
+                }
+            } else if nativeMatch
+                || (!understood.isEmpty && LanguageDetection.canSkip(understood: understood, detected: finalLanguage, text: finalText, names: detected)) {
+                if nativeMatch { nativeSkippedMT += 1 }
+                response.displayUnderstood(in: destination)
+                return response
+            }
+        }
+        // A mixed segment may be understood (or switch translation direction) sentence by sentence
+        // even when the full utterance has no confident dominant language. Check before loading MT.
         func part(_ value: String, language: String?, names: [String]) -> TranslationPart {
+            if let alt = altDestination {
+                if LanguageDetection.isPurelyLanguage(target, detected: language, text: value, names: names)
+                    || destination.chineseOriginal(value, language: language, observed: names) != nil {
+                    return TranslationPart(text: value, language: language, understoodText: nil, destination: alt)
+                }
+                let isNativePart = (!nativeCoveredByBidirectional)
+                    && (native.map { LanguageDetection.isPurelyLanguage($0, detected: language, text: value, names: names) } ?? false)
+                if isNativePart
+                    || (!understood.isEmpty && LanguageDetection.canSkip(understood: understood, detected: language, text: value, names: names)) {
+                    let display = destination.displayUnderstood(value, language: language, observed: names)
+                    return TranslationPart(text: value, language: language, understoodText: display, destination: destination)
+                }
+                return TranslationPart(text: value, language: language, understoodText: nil, destination: destination)
+            }
             let isNativePart = native.map { LanguageDetection.isPurelyLanguage($0, detected: language, text: value, names: names) } ?? false
             let understoodText: String?
             if isNativePart
@@ -876,13 +1057,13 @@ private final class Runtime {
             } else {
                 understoodText = nil
             }
-            return TranslationPart(text: value, language: language, understoodText: understoodText)
+            return TranslationPart(text: value, language: language, understoodText: understoodText, destination: destination)
         }
         let parts: [TranslationPart]
         if required {
             // A separate ASR stage heard a language the user does not understand.
             // The target-looking transcript alone cannot invalidate that evidence.
-            parts = [TranslationPart(text: finalText, language: finalLanguage, understoodText: nil)]
+            parts = [TranslationPart(text: finalText, language: finalLanguage, understoodText: nil, destination: destination)]
         } else if let turns {
             parts = turns.map { turn in
                 let names = Set(turn.languages ?? []).union(LanguageDetection.names(in: turn.text, reported: turn.language))
@@ -891,27 +1072,41 @@ private final class Runtime {
         } else if detected.count > 1 {
             let tokenizer = NLTokenizer(unit: .sentence)
             tokenizer.string = finalText
+            let knownASRLangs = Set(finalASRLanguages.map(LanguageDetection.languageName))
             var located = Set<String>()
             let sentences = tokenizer.tokens(for: finalText.startIndex..<finalText.endIndex).map { range in
                 let line = String(finalText[range]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let source = LanguageDetection.dominantName(line)
+                var source = LanguageDetection.dominantName(line)
+                if source == nil, let softer = LanguageDetection.dominantName(line, threshold: 0.70),
+                   knownASRLangs.contains(LanguageDetection.languageName(softer)) {
+                    source = softer
+                }
+                if source == nil,
+                   knownASRLangs.contains("chinese"),
+                   line.range(of: #"\p{sc=Han}"#, options: .regularExpression) != nil,
+                   line.range(of: #"[\p{L}&&[^\p{Han}]]"#, options: .regularExpression) == nil {
+                    source = "Chinese"
+                }
                 let names = LanguageDetection.names(in: line, reported: source)
                 let sentence = part(line, language: source, names: names)
                 if sentence.understoodText == nil { located.formUnion(names) }
                 return sentence
             }
             parts = LanguageDetection.needsWholeTranslation(audioLanguages: finalASRLanguages, understood: understood, located: located)
-                ? [TranslationPart(text: finalText, language: finalLanguage, understoodText: nil)] : sentences
+                ? [TranslationPart(text: finalText, language: finalLanguage, understoodText: nil, destination: destination)] : sentences
         } else {
-            parts = [TranslationPart(text: finalText, language: finalLanguage, understoodText: nil)]
+            parts = [part(finalText, language: finalLanguage, names: detected)]
         }
         guard parts.contains(where: { $0.understoodText == nil }) else {
-            if let native, parts.allSatisfy({ LanguageDetection.isPurelyLanguage(native, detected: $0.language, text: $0.text, names: LanguageDetection.names(in: $0.text, reported: $0.language)) }) {
+            if let native, !nativeCoveredByBidirectional,
+               parts.allSatisfy({ LanguageDetection.isPurelyLanguage(native, detected: $0.language, text: $0.text, names: LanguageDetection.names(in: $0.text, reported: $0.language)) }) {
                 nativeSkippedMT += 1
             }
             response.displayUnderstood(in: destination)
             return response
         }
+        let pendingPartIndices = parts.indices.filter { parts[$0].understoodText == nil }
+        let neededTargets = Array(Set(pendingPartIndices.map { parts[$0].destination.modelLanguage })).sorted()
         // Dual-tier live draft translation: use dedicated lightweight `--draft-mt` (e.g. Hy-MT3-1.8B-4bit,
         // ~10 ms TTFT) for in-progress drafts while reserving the flagship primary MT (e.g. Hy-MT3-7B-4bit)
         // for finals. If no draft MT is configured and the primary MT is heavy (>2.5 GB), skip draft MT so
@@ -952,7 +1147,8 @@ private final class Runtime {
                     try leases.hold(activeMTFolder)
                     draftHymtVariant = HYMTAdapter.variant(in: activeMTFolder)
                 }
-                if let variant = draftHymtVariant, HYMTAdapter.language(target, variant: variant) == nil {
+                if let variant = draftHymtVariant,
+                   neededTargets.contains(where: { HYMTAdapter.language($0, variant: variant) == nil }) {
                     if newlyLeased { leases.release(activeMTFolder) }
                     return response
                 }
@@ -979,9 +1175,10 @@ private final class Runtime {
                     try leases.hold(activeMTFolder)
                     hymtVariant = HYMTAdapter.variant(in: activeMTFolder)
                 }
-                if let variant = hymtVariant, HYMTAdapter.language(target, variant: variant) == nil {
+                if let variant = hymtVariant,
+                   let unsupported = neededTargets.first(where: { HYMTAdapter.language($0, variant: variant) == nil }) {
                     if newlyLeased { leases.release(activeMTFolder) }
-                    throw HYMTAdapter.AdapterError.unsupportedLanguage(target, variant)
+                    throw HYMTAdapter.AdapterError.unsupportedLanguage(unsupported, variant)
                 }
                 if translator == nil {
                     do {
@@ -1003,27 +1200,36 @@ private final class Runtime {
             }
             var lines = [String](repeating: "", count: parts.count)
             let streamPartials = request.emitOriginal == true
-            let pendingPartIndices = parts.indices.filter { parts[$0].understoodText == nil }
             if !streamPartials && pendingPartIndices.count >= 2 {
                 for index in parts.indices where parts[index].understoodText != nil {
                     let original = parts[index].understoodText!
                     if original != parts[index].text { turns?[index].translation = original }
                     lines[index] = original
                 }
-                let pendingItems = pendingPartIndices.map { (text: parts[$0].text, source: parts[$0].language) }
-                let translatedBatch = try await translateBatchItems(
-                    pendingItems,
-                    target: target,
-                    using: activeTranslator,
-                    engine: activeEngine,
-                    hymtVariant: activeVariant,
-                    modelKey: activeMTFolder.path,
-                    written: request.text != nil
-                )
-                for (index, translated) in zip(pendingPartIndices, translatedBatch) {
-                    let line = destination.display(translated)
-                    turns?[index].translation = line
-                    lines[index] = line
+                var groupsByTarget = [String: [Int]]()
+                var targetOrder = [String]()
+                for index in pendingPartIndices {
+                    let partTarget = parts[index].destination.modelLanguage
+                    if groupsByTarget[partTarget] == nil { targetOrder.append(partTarget) }
+                    groupsByTarget[partTarget, default: []].append(index)
+                }
+                for partTarget in targetOrder {
+                    guard let indices = groupsByTarget[partTarget], !indices.isEmpty else { continue }
+                    let pendingItems = indices.map { (text: parts[$0].text, source: parts[$0].language) }
+                    let translatedBatch = try await translateBatchItems(
+                        pendingItems,
+                        target: partTarget,
+                        using: activeTranslator,
+                        engine: activeEngine,
+                        hymtVariant: activeVariant,
+                        modelKey: activeMTFolder.path,
+                        written: request.text != nil
+                    )
+                    for (index, translated) in zip(indices, translatedBatch) {
+                        let line = parts[index].destination.display(translated)
+                        turns?[index].translation = line
+                        lines[index] = line
+                    }
                 }
             } else {
                 var streamedLines = [String]()
@@ -1035,11 +1241,11 @@ private final class Runtime {
                         let existingLines = streamedLines
                         let existingTurns = turns
                         let baseResponse = response
-                        let requestedTarget = requested
+                        let partDestination = part.destination
                         let partialHandler: (@Sendable (String) -> Void)?
                         if streamPartials {
                             partialHandler = { @Sendable partialText in
-                                let formatted = TranslationTarget(requestedTarget).display(partialText)
+                                let formatted = partDestination.display(partialText)
                                 var update = baseResponse
                                 update.stage = "partial"
                                 var partialTurns = existingTurns
@@ -1051,11 +1257,13 @@ private final class Runtime {
                         } else {
                             partialHandler = nil
                         }
-                        let translated = try await translate(part.text, target: target, source: part.language,
+                        let translated = try await translate(part.text, target: part.destination.modelLanguage, source: part.language,
                                                              using: activeTranslator, engine: activeEngine,
                                                              hymtVariant: activeVariant, modelKey: activeMTFolder.path,
-                                                             written: request.text != nil, onPartial: partialHandler)
-                        line = destination.display(translated)
+                                                             written: request.text != nil,
+                                                             isDraft: request.isDraft == true,
+                                                             onPartial: partialHandler)
+                        line = part.destination.display(translated)
                     }
                     if part.understoodText == nil || line != part.text { turns?[index].translation = line }
                     lines[index] = line
@@ -1141,10 +1349,89 @@ private final class Runtime {
         return outputs
     }
 
+    /// Splits a multi-sentence live draft into already-completed leading sentences (which hit
+    /// `TranslationEngine`'s 0 ms LRU cache on every subsequent draft update) plus an optional
+    /// trailing in-progress clause (which uses longest-common-prefix KV reuse).
+    private static func splitDraftSentences(_ text: String) -> (completed: [String], trailing: String?)? {
+        guard text.count <= 400 else { return nil }
+        let tokenizer = NLTokenizer(unit: .sentence)
+        tokenizer.string = text
+        var pieces = [String]()
+        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+            let s = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty { pieces.append(s) }
+            return true
+        }
+        guard pieces.count >= 2 else { return nil }
+        let terminalChars = CharacterSet(charactersIn: ".!?。！？\n")
+        let closingWrappers = CharacterSet(charactersIn: "\"'”’）)]】》」』")
+        func endsSentence(_ s: String) -> Bool {
+            var idx = s.endIndex
+            while idx > s.startIndex {
+                idx = s.index(before: idx)
+                let scalars = s[idx].unicodeScalars
+                if scalars.allSatisfy({ closingWrappers.contains($0) }) { continue }
+                return scalars.allSatisfy({ terminalChars.contains($0) })
+            }
+            return false
+        }
+        var completed = [String]()
+        var splitAt = 0
+        while splitAt < pieces.count && endsSentence(pieces[splitAt]) {
+            completed.append(pieces[splitAt])
+            splitAt += 1
+        }
+        guard !completed.isEmpty else { return nil }
+        let remainder = pieces[splitAt...].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (completed: completed, trailing: remainder.isEmpty ? nil : remainder)
+    }
+
     private func translate(_ text: String, target: String, source: String?, using translator: ModelContainer,
                            engine: TranslationEngine, hymtVariant: HYMTAdapter.Variant?,
-                           modelKey: String, written: Bool = false,
+                           modelKey: String, written: Bool = false, isDraft: Bool = false,
                            onPartial: (@Sendable (String) -> Void)? = nil) async throws -> String {
+        if isDraft, let split = Self.splitDraftSentences(text) {
+            var output = [String]()
+            output.reserveCapacity(split.completed.count + (split.trailing == nil ? 0 : 1))
+            for sentence in split.completed {
+                let result = try await engine.translate(
+                    sentence,
+                    target: target,
+                    source: source,
+                    model: translator,
+                    modelKey: modelKey,
+                    hymtVariant: hymtVariant,
+                    written: written,
+                    isDraft: false
+                )
+                let line = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !line.isEmpty { output.append(line) }
+            }
+            if let trailing = split.trailing {
+                let prefixOut = output
+                let trailPartial: (@Sendable (String) -> Void)? = onPartial.map { handler in
+                    { @Sendable partial in
+                        handler((prefixOut + [partial]).joined(separator: " "))
+                    }
+                }
+                let result = try await engine.translate(
+                    trailing,
+                    target: target,
+                    source: source,
+                    model: translator,
+                    modelKey: modelKey,
+                    hymtVariant: hymtVariant,
+                    written: written,
+                    isDraft: true,
+                    onPartial: trailPartial
+                )
+                let line = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !line.isEmpty { output.append(line) }
+            }
+            let joined = output.joined(separator: " ")
+            guard !joined.isEmpty else { throw WorkerError.invalid("Translation model produced an empty response.") }
+            return joined
+        }
         let chunks = Self.splitChunks(text)
         guard !chunks.isEmpty else { return "" }
         if chunks.count >= 2 && onPartial == nil {
@@ -1166,7 +1453,7 @@ private final class Runtime {
             return output.joined(separator: " ")
         }
         var output = [String]()
-        for chunk in chunks {
+        for (chunkIndex, chunk) in chunks.enumerated() {
             let prefixOut = output
             let chunkPartial: (@Sendable (String) -> Void)?
             if let onPartial {
@@ -1184,6 +1471,7 @@ private final class Runtime {
                 modelKey: modelKey,
                 hymtVariant: hymtVariant,
                 written: written,
+                isDraft: isDraft && chunkIndex == chunks.count - 1,
                 onPartial: chunkPartial
             )
             let line = result.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1219,15 +1507,43 @@ enum Worker {
                       let type = json["model_type"] as? String else { throw WorkerError.invalid("Missing model architecture.") }
                 exit(await LLMTypeRegistry.shared.contains(type, configuration: config) ? 0 : 3)
             }
+            if arguments.first == "--quantize" {
+                guard arguments.count == 5 || arguments.count == 6 else {
+                    throw WorkerError.invalid("Usage: --quantize KIND INPUT_DIR OUTPUT_DIR BITS [GROUP_SIZE]")
+                }
+                let kind = arguments[1]
+                let inputDir = URL(fileURLWithPath: arguments[2], isDirectory: true)
+                let outputDir = URL(fileURLWithPath: arguments[3], isDirectory: true)
+                guard let bits = Int(arguments[4]) else {
+                    throw WorkerError.invalid("Invalid quantization bit width.")
+                }
+                let groupSize: Int
+                if arguments.count == 6 {
+                    guard let parsed = Int(arguments[5]) else {
+                        throw WorkerError.invalid("Invalid quantization group size.")
+                    }
+                    groupSize = parsed
+                } else {
+                    groupSize = 64
+                }
+                try await ModelQuantizer.quantize(
+                    kind: kind,
+                    inputDirectory: inputDir,
+                    outputDirectory: outputDir,
+                    bits: bits,
+                    groupSize: groupSize
+                )
+                return
+            }
             if arguments.first == "--validate" {
                 guard arguments.count == 3 else { throw WorkerError.invalid("Usage: --validate KIND MODEL_DIRECTORY") }
                 let directory = URL(fileURLWithPath: arguments[2], isDirectory: true)
                 switch arguments[1] {
                 case "vad": _ = try SileroVAD.fromModelDirectory(directory)
-                case "asr": _ = try await Qwen3ASRModel.fromModelDirectory(directory)
+                case "asr": _ = try await ASRModel.load(from: directory)
                 case "diarization": _ = try SortformerModel.fromModelDirectory(directory)
                 case "separation", "separation3": _ = try MossFormer2Separator(directory: directory)
-                case "voiceprint": _ = try CAMPlusPlusEncoder(directory: directory)
+                case "voiceprint": _ = try VoiceprintFactory.load(from: directory)
                 case "mt":
                     let model = try await LLMModelFactory.shared.loadContainer(from: directory, using: #huggingFaceTokenizerLoader())
                     // Also probe the tokenizer chat template expected by the translation path.

@@ -59,12 +59,16 @@ struct ModelPreset: Codable, Identifiable {
     }
     /// Rough steady-state unified memory footprint (weights + KV cache / runtime overhead).
     var estimatedMemoryBytes: Int64 {
-        Int64(Double(size) * 1.25) + 300_000_000
+        if size < 100_000_000 {
+            return Int64(Double(size) * 1.5) + 16_000_000
+        }
+        return Int64(Double(size) * 1.25) + 300_000_000
     }
     var size: Int64 { files.reduce(0) { $0 + $1.size } }
     var hubRepository: String? {
         if let repository { return repository }
-        guard let url = files.first?.url, url.host == "huggingface.co" else { return nil }
+        guard let url = (files.first(where: { $0.path == "config.json" }) ?? files.first)?.url,
+              url.host == "huggingface.co" else { return nil }
         let path = url.pathComponents
         guard path.count >= 5, path[3] == "resolve" else { return nil }
         return path[1] + "/" + path[2]
@@ -149,6 +153,13 @@ final class ModelLibrary: ObservableObject {
         "qwen3-asr-17b-8bit",
         "asr",
         "qwen3-asr-06b-8bit",
+        "voxtral-mini-4b-realtime-4bit",
+        "voxtral-mini-4b-realtime-fp16",
+        "vibevoice-asr-streaming-7b-4bit",
+        "vibevoice-asr-streaming-7b-bf16",
+        "vibevoice-asr-4bit",
+        "vibevoice-asr-8bit",
+        "vibevoice-asr-bf16",
     ]
 
     nonisolated static let preferredMTStorage = [
@@ -431,6 +442,157 @@ final class ModelLibrary: ObservableObject {
         presets = updated
         refresh()
         return model
+    }
+
+    /// Runs `patter-mlx-worker --quantize` to convert an installed unquantized (BF16/FP16) ASR or MT
+    /// model into a compact local 4-bit or 8-bit MLX variant registered under the same model family.
+    @discardableResult
+    func quantizeInstalled(_ model: ModelPreset, bits: Int = 4, groupSize: Int = 64) -> Task<Void, Never>? {
+        guard ["asr", "mt"].contains(model.kind),
+              installed.contains(model.id),
+              bits == 4 || bits == 8,
+              model.quantizationBits == nil || (model.quantizationBits ?? 16) > bits else { return nil }
+        if let existing = tasks[model.id] { return existing }
+        let baseID = model.id
+            .replacingOccurrences(of: "-bf16", with: "")
+            .replacingOccurrences(of: "-fp16", with: "")
+            .replacingOccurrences(of: "-fp32", with: "")
+        let rawTarget = "\(baseID)-\(bits)bit-local"
+        let sanitizedTarget = String(rawTarget.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(100))
+        guard !sanitizedTarget.isEmpty else { return nil }
+        if installed.contains(sanitizedTarget) { return nil }
+
+        error = nil
+        downloads[model.id] = l("Quantizing to \(bits)-bit MLX…", "正在本地转为 MLX \(bits)-bit 量化版…")
+        let sourceDir = directory.appending(path: model.id, directoryHint: .isDirectory)
+        let staging = directory.appending(path: ".staging-quantize-\(sanitizedTarget)", directoryHint: .isDirectory)
+        let target = directory.appending(path: sanitizedTarget, directoryHint: .isDirectory)
+        let worker = validationWorker
+        let repoLabel = model.hubRepository ?? "local/quantized"
+
+        let task = Task {
+            let fs = FileManager.default
+            defer {
+                try? fs.removeItem(at: staging)
+                downloads.removeValue(forKey: model.id)
+                tasks.removeValue(forKey: model.id)
+                refresh()
+            }
+            do {
+                try? fs.removeItem(at: staging)
+                try fs.createDirectory(at: staging, withIntermediateDirectories: true)
+                try await Self.runQuantizeProcess(
+                    worker: worker,
+                    kind: model.kind,
+                    input: sourceDir,
+                    output: staging,
+                    bits: bits,
+                    groupSize: groupSize
+                )
+                try Task.checkCancellation()
+                downloads[model.id] = l("Checking local inference…", "正在验证本地推理…")
+                try await Self.verifyRuntime(staging, kind: model.kind, worker: worker)
+                try Task.checkCancellation()
+                downloads[model.id] = l("Indexing quantized files…", "正在校验并登记量化模型…")
+                let assets = try await Task.detached {
+                    try Self.buildLocalAssets(in: staging, repository: repoLabel)
+                }.value
+                guard !assets.isEmpty else {
+                    throw PatterError(l("Quantization produced no model files.", "量化未生成任何模型文件。"))
+                }
+                if fs.fileExists(atPath: target.path) {
+                    let old = try Self.lockDirectory(target)
+                    defer { close(old) }
+                    _ = try fs.replaceItemAt(target, withItemAt: staging)
+                } else {
+                    try fs.moveItem(at: staging, to: target)
+                }
+                let quantizedPreset = ModelPreset(
+                    kind: model.kind,
+                    name: "\(model.displayTitle) (\(bits)-bit MLX)",
+                    revision: "local-\(bits)bit-\(model.revision.prefix(8))",
+                    files: assets,
+                    storage: sanitizedTarget,
+                    family: model.familyKey,
+                    familyName: model.displayTitle,
+                    quantization: "\(bits)-bit",
+                    repository: repoLabel,
+                    license: model.license,
+                    adapter: model.adapter
+                )
+                let updated = presets.filter { $0.id != sanitizedTarget } + [quantizedPreset]
+                try fs.createDirectory(at: directory, withIntermediateDirectories: true)
+                try JSONEncoder().encode(updated.filter { $0.repository != nil })
+                    .write(to: directory.appending(path: "imports.json"), options: .atomic)
+                presets = updated
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
+        tasks[model.id] = task
+        return task
+    }
+
+    private nonisolated static func runQuantizeProcess(
+        worker: URL,
+        kind: String,
+        input: URL,
+        output: URL,
+        bits: Int,
+        groupSize: Int
+    ) async throws {
+        let proc = Process()
+        proc.executableURL = worker
+        proc.arguments = ["--quantize", kind, input.path, output.path, String(bits), String(groupSize)]
+        let stderrPipe = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = stderrPipe
+        try Task.checkCancellation()
+        try proc.run()
+        try await withTaskCancellationHandler {
+            let errData = await Task.detached { () -> Data in
+                let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                return data
+            }.value
+            try Task.checkCancellation()
+            guard proc.terminationStatus == 0 else {
+                let detail = String(data: errData, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                throw PatterError(detail.isEmpty
+                    ? l("Local MLX quantization failed.", "本地 MLX 量化失败。")
+                    : detail)
+            }
+        } onCancel: { if proc.isRunning { proc.terminate() } }
+    }
+
+    private nonisolated static func buildLocalAssets(in directory: URL, repository: String) throws -> [ModelPreset.Asset] {
+        let fs = FileManager.default
+        let entries = try fs.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ).sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var assets: [ModelPreset.Asset] = []
+        for fileURL in entries {
+            let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true else { continue }
+            let handle = try FileHandle(forReadingFrom: fileURL)
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            var size: Int64 = 0
+            while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+                try Task.checkCancellation()
+                size += Int64(chunk.count)
+                hasher.update(data: chunk)
+            }
+            let sha = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            let rel = fileURL.lastPathComponent
+            let url = URL(string: "https://huggingface.co/\(repository)/resolve/main/\(rel)")
+                ?? URL(fileURLWithPath: rel)
+            assets.append(ModelPreset.Asset(url: url, path: rel, size: size, sha256: sha))
+        }
+        return assets
     }
 
     @discardableResult
