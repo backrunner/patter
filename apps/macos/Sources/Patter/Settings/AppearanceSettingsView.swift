@@ -12,10 +12,11 @@ struct AppearanceSettingsView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            form.floatingBar(edge: .top) {
+            VStack(spacing: 0) {
                 // Shorter windows keep more room for the settings under the preview.
                 CaptionPreview(height: proxy.size.height < 520 ? 112 : 150)
                     .padding(.horizontal, 20).padding(.top, 6).padding(.bottom, 8)
+                form.clipped()
             }
         }
     }
@@ -40,14 +41,14 @@ struct AppearanceSettingsView: View {
                                   detail: l("Shown above the current line when three or more lines fit.", "行数为 3 行以上且空间足够时显示在当前句上方。"))
                 }
                 Toggle(l("Show source names", "显示来源名称"), isOn: style.$labels)
-                Toggle(l("Center text", "文字居中"), isOn: style.$centered)
+                Toggle(l("Center horizontally", "水平居中"), isOn: style.$centered)
             }
             Section(l("Text", "文字")) {
                 Picker(l("Typeface", "字体"), selection: style.$typeface) {
                     ForEach(SubtitleTypeface.allCases) { Text($0.title).tag($0) }
                 }.pickerStyle(.segmented)
-                SettingsSlider(title: l("Size", "字号"), value: style.$size, range: 14...32,
-                               low: "textformat.size.smaller", high: "textformat.size.larger") { "\(Int($0)) pt" }
+                SettingsSlider(title: l("Size", "字号"), value: style.$size, range: CaptionStyle.sizeRange,
+                               low: "textformat.size.smaller", high: "textformat.size.larger", editableUnit: "pt") { "\(Int($0)) pt" }
                 Toggle(l("Text shadow", "文字阴影"), isOn: style.$shadow)
             }
             Section {
@@ -105,14 +106,17 @@ struct AppearanceSettingsView: View {
 struct CaptionPreview: View {
     var height: CGFloat = 150
     private var style = CaptionStyle()
-    @Environment(\.accessibilityReduceTransparency) private var solid
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private static let landscape = Bundle.main.url(forResource: "Coast", withExtension: "jpg").flatMap(NSImage.init(contentsOf:))
 
     var body: some View {
-        let ink: Color = style.light ? .black : .white
-        let font = NSFont.systemFont(ofSize: style.size, weight: .semibold)
-        let lineHeight = ceil(font.ascender - font.descender + font.leading)
+        // At large type sizes the pinned preview must still leave room for the controls.
+        let metrics = CaptionMetrics(panelHeight: height + 50, style: style)
+        let sample = style.size > 32
+            ? CaptionLane.Line(text: "Dawn.", translation: l("Alba.", "黎明。"), previous: l("The sea.", "大海。"))
+            : CaptionLane.Line(text: "A quiet morning on the coast.",
+                               translation: l("Una mañana tranquila en la costa.", "海岸迎来宁静的清晨。"),
+                               previous: l("The tide is going out.", "潮水正在退去。"))
         ZStack(alignment: .bottom) {
             GeometryReader { geometry in
                 if let landscape = Self.landscape {
@@ -122,23 +126,14 @@ struct CaptionPreview: View {
                     LinearGradient(colors: [.teal, .blue.opacity(0.7)], startPoint: .top, endPoint: .bottom)
                 }
             }
-            HStack(alignment: .firstTextBaseline, spacing: 9) {
-                if style.labels {
-                    Text(l("Video", "影片")).font(.caption.weight(.medium)).foregroundStyle(ink.opacity(0.78))
-                        .lineLimit(1).frame(width: 54, alignment: .leading)
-                }
-                SubtitleText(text: "A quiet morning on the coast.",
-                             translation: l("Una mañana tranquila en la costa.", "海岸迎来宁静的清晨。"),
-                             budget: style.lines, previous: l("The tide is going out.", "潮水正在退去。"))
-            }
-            .padding(.horizontal, 16).padding(.vertical, 8)
-            .frame(maxWidth: 420)
-            .background((style.light ? Color.white : .black).opacity(solid ? 1 : style.opacity),
-                        in: RoundedRectangle(cornerRadius: 14))
-            .padding(.horizontal, 16).padding(.bottom, 12)
-            .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: style.size)
+            CaptionLane(source: l("Video", "影片"), lines: [sample], metrics: metrics)
+                .padding(.horizontal, metrics.horizontalInset).padding(.vertical, 8)
+                .frame(maxWidth: 420)
+                .modifier(CaptionSurface())
+                .padding(.horizontal, 16).padding(.bottom, 12)
+                .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: style.size)
         }
-        .frame(height: max(height, lineHeight * CGFloat(style.lines) + 28))
+        .frame(height: max(height, metrics.height + 40))
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.18)))
         .shadow(color: .black.opacity(0.12), radius: 10, y: 3)

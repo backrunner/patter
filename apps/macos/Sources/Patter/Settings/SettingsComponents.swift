@@ -35,7 +35,10 @@ struct SettingsSlider: View {
     var step: Double = 1
     var low: String? = nil
     var high: String? = nil
+    var editableUnit: String? = nil
     let format: (Double) -> String
+    @State private var draft: String?
+    @FocusState private var editing: Bool
 
     var body: some View {
         LabeledContent(title) {
@@ -51,10 +54,33 @@ struct SettingsSlider: View {
                 .labelsHidden()
                 .frame(minWidth: 120, maxWidth: 210)
                 .accessibilityValue(format(value))
-                Text(format(value)).monospacedDigit().foregroundStyle(.secondary)
-                    .frame(minWidth: 42, alignment: .trailing)
+                if let editableUnit {
+                    HStack(spacing: 4) {
+                        TextField(title, text: Binding(get: { draft ?? String(Int(value)) }, set: { draft = $0 }))
+                            .labelsHidden().textFieldStyle(.roundedBorder)
+                            .multilineTextAlignment(.trailing).monospacedDigit().frame(width: 44)
+                            .focused($editing)
+                            .onSubmit { commit() }
+                            .onChange(of: editing) { _, focused in if !focused { commit() } }
+                            .onChange(of: value) { _, _ in draft = nil }
+                            .onExitCommand { draft = nil; editing = false }
+                            .help("\(Int(range.lowerBound))–\(Int(range.upperBound)) \(editableUnit)")
+                        Text(verbatim: editableUnit).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(format(value)).monospacedDigit().foregroundStyle(.secondary)
+                        .frame(minWidth: 42, alignment: .trailing)
+                }
             }
         }
+    }
+
+    // Wait for Return or blur before bounding a number, so the first digit of
+    // a two-digit size never changes the preview on its own.
+    private func commit() {
+        defer { draft = nil }
+        guard let draft, let number = Int(draft.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        value = min(range.upperBound, max(range.lowerBound, Double(number)))
     }
 }
 

@@ -10,10 +10,8 @@ extension SpeakerTurn {
 
 struct CaptionView: View {
     @ObservedObject var state: AppState
-    @Environment(\.accessibilityReduceTransparency) private var solid
+    @Environment(\.displayScale) private var scale
     private var style = CaptionStyle()
-
-    private static let laneAccents: [Color] = [.cyan, .orange, .green, .pink, .yellow, .purple]
 
     var body: some View {
         let allIDs = state.active.keys.sorted()
@@ -24,47 +22,46 @@ struct CaptionView: View {
         } else {
             allIDs
         }
-        let languages = ids.map { id in Set((state.latest[id]?.languages ?? []).map { $0.lowercased() }) }
+        // Idle sources and partials without a language must not toggle the other
+        // sources between single-line and bilingual on every decoding pass.
+        let languages = ids.compactMap { id -> Set<String>? in
+            guard let line = state.latest[id] else { return nil }
+            if line.languages.isEmpty && line.translationPending && line.translation == nil { return nil }
+            return Set(line.languages.map { $0.lowercased() })
+        }
         let sameLanguage = languages.first?.count == 1 && languages.allSatisfy { $0 == languages.first }
+        let singleLine = ids.count > 1 && !languages.isEmpty && !sameLanguage
         GeometryReader { geometry in
-            let available = max(1, Int((geometry.size.height - 16) / max(14, style.size * 1.12)))
-            let budget = max(1, min(style.lines, available) / max(1, ids.count))
-            let rows = VStack(alignment: .leading, spacing: ids.count > 2 ? 4 : 5) {
-                ForEach(Array(ids.enumerated()), id: \.element) { laneIndex, id in
-                    let accent: Color? = ids.count > 1 ? Self.laneAccents[laneIndex % Self.laneAccents.count] : nil
-                    if let line = state.latest[id] {
-                        let turns = line.speakerTurns.filter { !$0.text.isEmpty }.suffix(ids.count == 1 && budget >= 2 ? 2 : 1)
-                        if turns.isEmpty {
-                            let previous = style.showPrevious && budget >= 3 ? state.captions.last(where: {
-                                $0.id.source == id && $0.id.epoch == line.id.epoch && $0.id.segment < line.id.segment
-                            }) : nil
-                            captionRow(source: line.source, speaker: nil, accent: accent,
-                                       original: line.text, translation: line.translation,
-                                       budget: ids.count > 1 && !sameLanguage ? 1 : budget,
-                                       previous: previous.map { style.layout == .original ? $0.text : ($0.translation ?? $0.text) })
-                        } else {
-                            let perTurn = max(1, budget / turns.count)
-                            ForEach(Array(turns.enumerated()), id: \.offset) { index, turn in
-                                captionRow(source: index == 0 ? line.source : nil, speaker: turn.label, accent: accent,
-                                           original: turn.text, translation: turn.translation,
-                                           budget: ids.count > 1 && !sameLanguage ? 1 : perTurn)
-                            }
-                        }
-                    } else {
-                        captionRow(source: state.active[id], speaker: nil, accent: accent,
-                                   original: l("Waiting for speech…", "等待语音…"),
-                                   translation: nil, budget: 1)
-                    }
+            let metrics = CaptionMetrics(panelHeight: geometry.size.height, panelWidth: geometry.size.width,
+                                         sources: ids.map { state.active[$0] ?? "" }, style: style)
+            let layout = metrics.sideBySide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: metrics.gap))
+            let rows = layout {
+                ForEach(ids, id: \.self) { id in
+                    CaptionLane(source: state.active[id] ?? "",
+                                lines: lines(for: id, budget: singleLine ? 1 : metrics.lines, multiple: ids.count > 1),
+                                metrics: metrics, singleLine: singleLine)
+                        .padding(.horizontal, metrics.horizontalInset)
                 }
-            }.padding(.horizontal, 16).padding(.vertical, 7)
-                .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .leading)
-            if ids.count > 2 {
+            }
+            .padding(.vertical, CaptionMetrics.inset)
+            .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+            .overlay {
+                let rule = Rectangle().fill((style.light ? Color.black : .white).opacity(0.17))
+                    .accessibilityHidden(true).allowsHitTesting(false)
+                if metrics.sideBySide {
+                    rule.frame(width: 1 / scale).padding(.vertical, 14)
+                } else if metrics.separated {
+                    rule.frame(height: 1 / scale).padding(.horizontal, metrics.horizontalInset)
+                }
+            }
+            if metrics.needsScrolling {
                 ScrollView(.vertical, showsIndicators: false) { rows }
             } else {
                 rows
             }
         }
-        .background((style.light ? Color.white : .black).opacity(solid ? 1 : style.opacity), in: RoundedRectangle(cornerRadius: 14))
+        .transaction { $0.animation = nil }
+        .modifier(CaptionSurface())
         .contextMenu {
             Button(allIDs.count > 2 ? l("Show all sources", "多路同看") : l("Show two sources", "双路同看")) { state.focused = nil }
             ForEach(allIDs, id: \.self) { id in
@@ -78,21 +75,22 @@ struct CaptionView: View {
         }
     }
 
-    private func captionRow(source: String?, speaker: String?, accent: Color?, original: String, translation: String?,
-                            budget: Int, previous: String? = nil) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 9) {
-            if let accent {
-                Circle().fill(accent).frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
-            }
-            if style.labels || speaker != nil {
-                VStack(alignment: .leading, spacing: 1) {
-                    if style.labels, let source { Text(source) }
-                    if let speaker { Text(speaker) }
-                }.font(.caption.weight(.medium)).foregroundStyle((style.light ? Color.black : .white).opacity(0.78))
-                    .lineLimit(1).frame(width: 86, alignment: .leading)
-            }
-            SubtitleText(text: original, translation: translation, budget: budget, previous: previous)
-        }.accessibilityElement(children: .combine)
+    private func lines(for id: UInt64, budget: Int, multiple: Bool) -> [CaptionLane.Line] {
+        guard let line = state.latest[id] else {
+            return [.init(text: l("Waiting for speech…", "等待语音…"), translation: nil, placeholder: true)]
+        }
+        let turns = line.speakerTurns.filter { !$0.text.isEmpty }.suffix(!multiple && budget >= 2 ? 2 : 1)
+        if !turns.isEmpty {
+            return turns.map { .init(text: $0.text, translation: line.retainedTranslation ?? $0.translation, speaker: $0,
+                                     translationPending: line.translationPending) }
+        }
+        let hasTranslation = line.translation.map { !$0.isEmpty && $0 != line.text } ?? false
+        let usesOriginal = style.layout == .bilingual && (line.translationPending || hasTranslation)
+        let previous = !usesOriginal && style.showPrevious && budget >= 3 ? state.captions.last(where: {
+            $0.id.source == id && $0.id.epoch == line.id.epoch && $0.id.segment < line.id.segment
+        }) : nil
+        return [.init(text: line.text, translation: line.retainedTranslation ?? line.translation,
+                      previous: previous.map { style.layout == .original ? $0.text : ($0.translation ?? $0.text) },
+                      translationPending: line.translationPending)]
     }
 }

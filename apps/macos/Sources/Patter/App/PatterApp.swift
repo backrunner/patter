@@ -12,7 +12,6 @@ final class SubtitlePanel: NSPanel {
         let panel = SubtitlePanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel, .resizable],
                                   backing: .buffered, defer: false)
         panel.title = l("Patter Captions", "Patter 字幕")
-        panel.contentMinSize = NSSize(width: 260, height: 65)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -20,7 +19,23 @@ final class SubtitlePanel: NSPanel {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.hidesOnDeactivate = false
         panel.contentView = NSHostingView(rootView: CaptionView(state: state))
+        panel.updateMinimumSize()
         return panel
+    }
+
+    // A large custom size can exceed the height of a previously saved panel.
+    // Grow only for the chosen font, never for words wrapping during playback.
+    func updateMinimumSize() {
+        let style = CaptionStyle()
+        let line = CaptionMetrics.textHeight(style.size, typeface: style.typeface)
+        let minimum = NSSize(width: 260, height: max(65, line + 2 * CaptionMetrics.inset))
+        if contentMinSize != minimum { contentMinSize = minimum }
+        if frame.height < minimum.height {
+            var bounds = frame
+            bounds.size.height = minimum.height
+            if let screen { bounds.origin.y = min(bounds.minY, screen.visibleFrame.maxY - minimum.height) }
+            setFrame(bounds, display: true)
+        }
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -114,7 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     /// the mouse-up that follows must not open it again.
     private var popoverClosedAt = Date.distantPast
     private var window: NSWindow?
-    private var overlay: NSPanel?
+    private var overlay: SubtitlePanel?
     private lazy var screenShortcuts = ScreenShortcuts { [weak self] action in
         if action == .selection { self?.quickSelection() }
         else { self?.quickTranslate(region: action == .region) }
@@ -308,6 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         applyCaptionInteraction()
     }
     private func applyCaptionInteraction() {
+        overlay?.updateMinimumSize()
         overlay?.ignoresMouseEvents = UserDefaults.standard.bool(forKey: "captionClickThrough")
         if idleSeconds != lastIdleSeconds {
             lastIdleSeconds = idleSeconds

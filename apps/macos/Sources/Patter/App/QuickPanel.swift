@@ -197,16 +197,16 @@ struct QuickPanelView: View {
         let size = style.$size
         return VStack(spacing: 5) {
             HStack(spacing: 0) {
-                Button { size.wrappedValue = max(14, size.wrappedValue - 2) } label: {
+                Button { size.wrappedValue = max(CaptionStyle.sizeRange.lowerBound, size.wrappedValue - 2) } label: {
                     Image(systemName: "textformat.size.smaller").frame(width: 32, height: 34).contentShape(Rectangle())
                 }
-                .disabled(size.wrappedValue <= 14)
+                .disabled(size.wrappedValue <= CaptionStyle.sizeRange.lowerBound)
                 .accessibilityLabel(l("Smaller captions", "缩小字幕"))
                 Divider().frame(height: 16)
-                Button { size.wrappedValue = min(32, size.wrappedValue + 2) } label: {
+                Button { size.wrappedValue = min(CaptionStyle.sizeRange.upperBound, size.wrappedValue + 2) } label: {
                     Image(systemName: "textformat.size.larger").frame(width: 32, height: 34).contentShape(Rectangle())
                 }
-                .disabled(size.wrappedValue >= 32)
+                .disabled(size.wrappedValue >= CaptionStyle.sizeRange.upperBound)
                 .accessibilityLabel(l("Larger captions", "放大字幕"))
             }
             .buttonStyle(.plain)

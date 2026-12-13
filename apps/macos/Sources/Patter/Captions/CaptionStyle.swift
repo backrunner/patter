@@ -15,6 +15,7 @@ enum CaptionLayout: String, CaseIterable, Identifiable {
 }
 
 struct CaptionStyle: DynamicProperty {
+    static let sizeRange: ClosedRange<Double> = 10...72
     @AppStorage("captionLayout") var layout = CaptionLayout.bilingual
     @AppStorage("captionSize") var size = 20.0
     @AppStorage("captionOpacity") var opacity = 0.78
@@ -42,33 +43,6 @@ enum SubtitleTypeface: String, CaseIterable, Identifiable {
     }
     var title: String {
         switch self { case .system: l("System", "系统"); case .rounded: l("Rounded", "圆体"); case .monospaced: l("Monospaced", "等宽") }
-    }
-}
-
-struct SubtitleText: View {
-    let text: String
-    let translation: String?
-    let budget: Int
-    var previous: String? = nil
-    var style = CaptionStyle()
-    var body: some View {
-        let alignment: HorizontalAlignment = style.centered ? .center : .leading
-        let ink: Color = style.light ? .black : .white
-        let hasTranslation = translation.map { !$0.isEmpty && $0 != text } ?? false
-        let bilingual = style.layout == .bilingual && hasTranslation && budget >= 2
-        return VStack(alignment: alignment, spacing: 2) {
-            if bilingual {
-                Text(text).font(.system(size: style.size * 0.77, design: style.typeface.design)).foregroundStyle(ink.opacity(0.85)).lineLimit(1)
-            } else if style.showPrevious, budget >= 3, let previous {
-                Text(previous).font(.system(size: style.size * 0.77, design: style.typeface.design)).foregroundStyle(ink.opacity(0.72)).lineLimit(1)
-            }
-            Text(style.layout == .original || !hasTranslation ? text : (translation ?? text))
-                .font(.system(size: style.size, weight: .semibold, design: style.typeface.design)).foregroundStyle(ink)
-                .lineLimit(max(1, budget - (bilingual || (style.showPrevious && previous != nil && budget >= 3) ? 1 : 0)))
-        }
-        .multilineTextAlignment(style.centered ? .center : .leading)
-        .shadow(color: style.shadow ? (style.light ? .white : .black) : .clear, radius: 1.2)
-        .frame(maxWidth: .infinity, alignment: style.centered ? .center : .leading)
     }
 }
 
