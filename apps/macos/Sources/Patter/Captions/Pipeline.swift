@@ -17,6 +17,9 @@ struct Caption: Identifiable {
     var speakerTurns: [SpeakerTurn] = []
     var languages: [String] = []
     var timelineOrigin: UInt64? = nil
+    var translationPending = false
+    // Only populated on the live view's copy. Never archive a draft as a translation.
+    var retainedTranslation: String? = nil
 }
 
 enum PipelineEvent {
@@ -604,6 +607,7 @@ final class LivePipeline {
             }
             busy[id] = ActiveRequest(token: token, start: Date())
             let samples = Array(UnsafeBufferPointer(start: segment.samples, count: segment.count))
+            let translating = target != nil
             let publishIncremental: (InferenceResult) -> Void = { [weak self] reply in
                 guard let self, let text = reply.text, !text.isEmpty else { return }
                 self.queue.async {
@@ -614,7 +618,7 @@ final class LivePipeline {
                     }
                     let line = Caption(id: key, sourceID: id, source: name, start: start, end: end, text: text, translation: reply.translation,
                                        speakerTurns: track.turns(for: reply, start: start, end: end), languages: reply.languages ?? [],
-                                       timelineOrigin: track.timelineOrigin)
+                                       timelineOrigin: track.timelineOrigin, translationPending: translating)
                     // Stream partial ASR updates and live drafts as `.preview` (never archiving half-decoded text),
                     // while committing final originals and progressive translations in place via `.caption`.
                     if isDraft || reply.stage == "asr_partial" {
@@ -640,7 +644,7 @@ final class LivePipeline {
                         if let text = reply.text, !text.isEmpty {
                             let line = Caption(id: key, sourceID: id, source: name, start: start, end: end, text: text, translation: reply.translation,
                                                speakerTurns: track.turns(for: reply, start: start, end: end), languages:reply.languages ?? [],
-                                               timelineOrigin: track.timelineOrigin)
+                                               timelineOrigin: track.timelineOrigin, translationPending: isDraft && translating)
                             self.emit(isDraft ? .preview(line) : .caption(line))
                         } else if !isDraft { self.emit(.emptyFinal(key)) }
                         if !isDraft, self.tracks[id]?.eof != nil { self.tracks[id]?.eof = Date() }

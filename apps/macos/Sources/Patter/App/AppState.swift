@@ -529,6 +529,31 @@ final class AppState: ObservableObject {
             throw error
         }
     }
+    private func present(_ line: Caption) {
+        var display = line
+        // Streaming ASR can extend “The library.” to “The library opens…”.
+        // Hold the visible translation through the decoder restart, but never
+        // across a correction, a speaker change, or a new segment.
+        if line.translationPending, let prior = latest[line.sourceID], prior.id == line.id,
+           prior.speakerTurns.count <= 1, line.speakerTurns.count <= 1,
+           prior.speakerTurns.first?.speakers == line.speakerTurns.first?.speakers ||
+               (prior.speakerTurns.isEmpty && line.speakerTurns.first?.text == line.text),
+           let visible = prior.retainedTranslation ?? prior.translation, !visible.isEmpty, visible != prior.text,
+           visible != line.translation, visible.hasPrefix(line.translation ?? "") {
+            var prefix = prior.text[...]
+            while let c = prefix.last, c.isWhitespace || ".!?…。！？,，".contains(c) { prefix.removeLast() }
+            if !prefix.isEmpty && line.text.hasPrefix(prefix) {
+                let next = line.text.dropFirst(prefix.count).first
+                // "can" → "cannot" is a revision within a word.
+                let revisedWord = prefix.last?.isASCII == true && prefix.last?.isLetter == true
+                    && next?.isASCII == true && next?.isLetter == true
+                if !revisedWord { display.retainedTranslation = visible }
+            }
+        }
+        latest[line.sourceID] = display
+        onCaption?()
+    }
+
     private func receive(_ event: PipelineEvent) {
         switch event {
         case let .started(id, epoch, name):
@@ -557,14 +582,21 @@ final class AppState: ObservableObject {
         case .preview(let line):
             guard !excludedWhileActive.contains(line.sourceID), activeEpochs[line.sourceID] == line.id.epoch, !committed.contains(line.id),
                   trimmedSegments[line.sourceID].map({ line.id.segment > $0 }) ?? true else { return }
-            if let existing = latest[line.sourceID], existing.id.epoch == line.id.epoch,
-               (existing.id.segment > line.id.segment || (existing.id == line.id && existing.end > line.end)) { return }
-            latest[line.sourceID] = line
-            onCaption?()
+            if let existing = latest[line.sourceID], existing.id.epoch == line.id.epoch {
+                guard existing.id.segment <= line.id.segment else { return }
+                // A longer audio window can replay the same segment from the first word.
+                if existing.id == line.id {
+                    guard existing.end <= line.end else { return }
+                    if line.translation == nil, line.text != existing.text, existing.text.hasPrefix(line.text) { return }
+                }
+            }
+            present(line)
         case .emptyFinal(let key):
             guard activeEpochs[key.source] == key.epoch, latest[key.source]?.id == key,
                   !committed.contains(key) else { return }
-            latest[key.source] = captions.last { $0.sourceID == key.source && $0.id.epoch == key.epoch }
+            var previous = captions.last { $0.sourceID == key.source && $0.id.epoch == key.epoch }
+            previous?.translationPending = false
+            latest[key.source] = previous
         case .caption(let line):
             guard !excludedWhileActive.contains(line.sourceID), activeEpochs[line.sourceID] == line.id.epoch else { return }
             if let floor = trimmedSegments[line.sourceID], line.id.segment <= floor {
@@ -577,15 +609,20 @@ final class AppState: ObservableObject {
             if !isNew {
                 // The original is already durable in the session. A later MT reply
                 // enriches that row in place and a repeated original cannot erase it.
-                guard line.translation != nil, let row = captions.lastIndex(where: { $0.id == line.id }) else { return }
+                guard line.translation != nil else {
+                    // A failed translation leaves the committed original as the only line.
+                    if !line.translationPending, let current = latest[line.sourceID], current.id == line.id,
+                       current.translationPending, current.translation == nil { latest[line.sourceID] = line }
+                    return
+                }
+                guard let row = captions.lastIndex(where: { $0.id == line.id }) else { return }
                 captions[row] = line
             } else if let last = captions.last, line.start < last.start {
                 captions.insert(line, at: captions.firstIndex { $0.start > line.start } ?? captions.endIndex)
             } else { captions.append(line) }
             archiveFinal(line, updateOnly: !isNew)
             if latest[line.sourceID].map({ $0.id.segment <= line.id.segment }) ?? true {
-                latest[line.sourceID] = line
-                onCaption?()
+                present(line)
             }
             trimTranscript()
         case .issue(let message): issue = message

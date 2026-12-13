@@ -37,6 +37,73 @@ final class CaptionLifecycleTests: XCTestCase {
         XCTAssertEqual(state.captions.count, 2)
     }
 
+    @MainActor
+    func testReplayedPrefixDoesNotRewindDraftOrPreventCorrectionsAndShorterFinals() throws {
+        let state = AppState(saveTranscripts: { false })
+        defer { state.pipeline.shutdown() }
+        let emit = try XCTUnwrap(state.pipeline.onEvent)
+        func line(_ text: String, translation: String? = nil, pending: Bool = true) -> Caption {
+            Caption(id: .init(source: 1, epoch: 1, segment: 0), sourceID: 1, source: "Test",
+                    start: 0, end: 1, text: text, translation: translation, translationPending: pending)
+        }
+        emit(.started(1, 1, "Test"))
+        emit(.preview(line("The train leaves")))
+        emit(.preview(line("The train")))
+        XCTAssertEqual(state.latest[1]?.text, "The train leaves")
+        emit(.preview(line("The train leaves", translation: "火车出发")))
+        emit(.preview(line("The train leaves")))
+        XCTAssertEqual(state.latest[1]?.retainedTranslation, "火车出发")
+        emit(.preview(line("The train leaves", translation: "火车")))
+        XCTAssertEqual(state.latest[1]?.retainedTranslation, "火车出发")
+        emit(.preview(line("The bus")))
+        XCTAssertEqual(state.latest[1]?.text, "The bus")
+        emit(.caption(line("The")))
+        XCTAssertEqual(state.latest[1]?.text, "The")
+        XCTAssertEqual(state.latest[1]?.translationPending, true)
+        emit(.caption(line("The", pending: false)))
+        XCTAssertEqual(state.latest[1]?.translationPending, false)
+        XCTAssertEqual(state.captions.map(\.text), ["The"])
+    }
+
+    @MainActor
+    func testExtendingOriginalKeepsTranslationOnScreenOnlyUntilReplacement() throws {
+        let state = AppState(saveTranscripts: { false })
+        defer { state.pipeline.shutdown() }
+        let emit = try XCTUnwrap(state.pipeline.onEvent)
+        func line(_ text: String, _ translation: String? = nil, segment: UInt64 = 0, pending: Bool = true) -> Caption {
+            Caption(id: .init(source: 1, epoch: 1, segment: segment), sourceID: 1, source: "Test",
+                    start: 0, end: 1, text: text, translation: translation, translationPending: pending)
+        }
+        emit(.started(1, 1, "Test"))
+        emit(.preview(line("The library.", "图书馆。")))
+        emit(.preview(line("The library opens")))
+        XCTAssertEqual(state.latest[1]?.retainedTranslation, "图书馆。")
+        var attributed = line("The library opens on Friday.")
+        attributed.speakerTurns = [SpeakerTurn(start: 0, end: 1, speakers: [1], text: attributed.text)]
+        emit(.caption(attributed))
+        XCTAssertEqual(state.latest[1]?.retainedTranslation, "图书馆。")
+        XCTAssertNil(state.captions.first?.translation)
+        XCTAssertNil(state.captions.first?.retainedTranslation)
+        var partial = line(attributed.text, "图书")
+        partial.speakerTurns = attributed.speakerTurns
+        emit(.caption(partial))
+        XCTAssertEqual(state.latest[1]?.retainedTranslation, "图书馆。")
+        partial.speakerTurns[0].speakers = [2]
+        emit(.caption(partial))
+        XCTAssertNil(state.latest[1]?.retainedTranslation)
+        emit(.caption(line("The library opens on Friday.", "图书馆周五开放。", pending: false)))
+        XCTAssertNil(state.latest[1]?.retainedTranslation)
+        XCTAssertEqual(state.captions.first?.translation, "图书馆周五开放。")
+        emit(.preview(line("The library opens on Friday. Again.", segment: 1)))
+        XCTAssertNil(state.latest[1]?.retainedTranslation)
+        emit(.preview(line("The library.", "图书馆。", segment: 1)))
+        emit(.preview(line("The librarian", segment: 1)))
+        XCTAssertNil(state.latest[1]?.retainedTranslation)
+        emit(.preview(line("I can", "我能", segment: 1)))
+        emit(.preview(line("I cannot", segment: 1)))
+        XCTAssertNil(state.latest[1]?.retainedTranslation)
+    }
+
     func testFourLongFilesWaitForSlowDecoderWithoutLosingFinalsAtEOF() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".caf")
         defer { try? FileManager.default.removeItem(at: url) }
