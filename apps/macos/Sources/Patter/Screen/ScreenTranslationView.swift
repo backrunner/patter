@@ -45,6 +45,13 @@ struct ScreenTranslationView: View {
                     }
                 }
                 Section {
+                    LabeledContent(l("Image file", "图片文件")) {
+                        Button(l("Open Image…", "打开图片…")) {
+                            reader.openImage(target: target, state: state)
+                        }
+                        .disabled(reader.busy)
+                        .help(l("Translate text in an image file", "翻译图片文件中的文字"))
+                    }
                     LabeledContent(l("Selected text", "选中文字")) {
                         Button(selection.name.map { l("Translate selection in ", "翻译选区 · ") + $0 } ?? l("Translate selection", "翻译选区")) {
                             let window = NSApp.keyWindow
@@ -81,12 +88,6 @@ struct ScreenTranslationView: View {
                 }
             }.formStyle(.grouped)
             .floatingBar { actionBar }
-            .toolbar {
-                Button { reader.openImage(target: target, state: state) } label: {
-                    Label(l("Open Image…", "打开图片…"), systemImage: "photo")
-                }
-                .help(l("Translate text in an image file", "翻译图片文件中的文字")).disabled(reader.busy)
-            }
         }.onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in displays = NSScreen.screens }
     }
 
