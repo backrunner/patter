@@ -93,7 +93,17 @@ enum PatterLanguages {
         "portuguese", "russian", "spanish",
     ]
 
-    static func asrProfile(forSelectedStorage id: String) -> ASRLanguageProfile {
+    static func asrProfile(forSelectedStorage id: String, directory: URL? = nil) -> ASRLanguageProfile {
+        if id.hasPrefix("cohere-transcribe-2-") || directory.map(CohereTranscription.isModel) == true {
+            return ASRLanguageProfile(
+                modelName: id.contains("nano") ? "Cohere Transcribe 2 Nano" : "Cohere Transcribe 2",
+                languageCountLabel: String(CohereTranscription.languages.count),
+                supportedLanguages: ["arabic", "german", "greek", "english", "spanish", "french", "italian",
+                                     "japanese", "korean", "dutch", "polish", "portuguese", "vietnamese", "chinese"],
+                summaryEn: "Cohere Transcribe 2 recognizes 14 languages locally, including Mandarin and English.",
+                summaryZh: "Cohere Transcribe 2 在本机识别普通话、英语等 14 种语言。"
+            )
+        }
         let lower = id.lowercased()
         if lower.contains("voxtral") {
             return ASRLanguageProfile(

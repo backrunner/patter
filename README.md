@@ -139,6 +139,8 @@ Built-in models are downloaded on demand to `~/Library/Application Support/Patte
 | :--- | :--- | :--- | :--- | :--- |
 | **ASR** *(lightweight)* | `Qwen3-ASR-0.6B` | `4-bit` (~713 MB) · `8-bit` (~1.01 GB) | Fast local multilingual transcription | Apache-2.0 |
 | **ASR** *(high accuracy)* | `Qwen3-ASR-1.7B` | `4-bit` (~1.61 GB) · `8-bit` (~2.47 GB) | Higher capacity ASR for accents &amp; code-switching | Apache-2.0 |
+| **ASR** | `Cohere Transcribe 2 Nano` | `8-bit` (~567 MB) | Local MLX, 14 languages, verbatim or clean transcription | Apache-2.0 |
+| **ASR** | `Cohere Transcribe 2` | `6-bit` (~2.10 GB) | Higher-capacity MLX transcription with optional word timing | Apache-2.0 |
 | **Translation** *(recommended)* | `Hy-MT3-1.8B` | `4-bit` (~1.04 GB) · `8-bit` (~1.91 GB) | Dedicated 102-language translator with compiled MLX kernels &amp; batched decode | Apache-2.0 |
 | **Translation** *(high accuracy)* | `Hy-MT3-7B` | `4-bit` (~4.36 GB) · `8-bit` (~7.99 GB) | Flagship 102-language translator (auto-pairs with 1.8B live draft on ≥24 GB Macs) | Apache-2.0 |
 | **Translation** *(general LLM)* | `Qwen3-1.7B` | `4-bit` (~984 MB) · `8-bit` (~1.84 GB) | Lightweight Qwen3 general alternative (non-thinking mode) | Apache-2.0 |
@@ -147,6 +149,8 @@ Built-in models are downloaded on demand to `~/Library/Application Support/Patte
 | **Separation** *(optional)* | `MossFormer2-SS-16K` / `MossFormer2-SS-3SPK-8K` | `FP32` (~223 / 224 MB) | Overlapping speech separation (2–4 speakers) | Apache-2.0 |
 | **Voiceprint** *(optional)* | `CAM++-ZH-EN-16K` | `FP16` (~14 MB) | Bilingual speaker refinement &amp; persistent IDs | Apache-2.0 |
 | **Speech Gate** *(optional)* | `Silero VAD` | ~2.2 MB | Filters non-speech audio before ASR | MIT |
+
+After selecting either Cohere model, open **Settings → Language** to choose automatic detection or a spoken language, enable clean transcription, or save word timestamps for WebVTT. Local MLX generates successive drafts from the available audio. Word alignment runs on final captions only. Speaker turns retain segment timing.
 
 ### Importing Custom Hugging Face Models
 
@@ -219,6 +223,8 @@ swift test -c release -Xlinker "-L$PWD/target/release"
 # End-to-end benchmarks
 ./bench/audio/replay-smoke
 ./bench/audio/live-files
+# Compare the optimized and reference paths with a local Cohere checkpoint and audio clip.
+./bench/audio/cohere-mlx --worker dist/Patter.app/Contents/Helpers/patter-mlx-worker --asr "$COHERE_MODEL" --repeat 10 "$AUDIO_FILE"
 ./bench/ui/screen-image
 ./bench/session/long-session --smoke
 ./bench/translation/hy-mt3-bench

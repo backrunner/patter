@@ -139,6 +139,8 @@ open dist/Patter.app
 | :--- | :--- | :--- | :--- | :--- |
 | **听写** *（轻量极速）* | `Qwen3-ASR-0.6B` | `4-bit` (~713 MB) · `8-bit` (~1.01 GB) | 轻量高速本地多语种语音识别 | Apache-2.0 |
 | **听写** *（高精度）* | `Qwen3-ASR-1.7B` | `4-bit` (~1.61 GB) · `8-bit` (~2.47 GB) | 更大参数量语音识别，对口音与混说更稳健 | Apache-2.0 |
+| **听写** | `Cohere Transcribe 2 Nano` | `8-bit` (~567 MB) | 本地 MLX，支持 14 种语言、逐字和精简听写 | Apache-2.0 |
+| **听写** | `Cohere Transcribe 2` | `6-bit` (~2.10 GB) | 更大容量的本地 MLX 模型，支持逐词时间戳 | Apache-2.0 |
 | **翻译** *（首选推荐）* | `Hy-MT3-1.8B` | `4-bit` (~1.04 GB) · `8-bit` (~1.91 GB) | 专为翻译优化的 102 语种模型，内置编译期 MLX 算子与批量解码加速 | Apache-2.0 |
 | **翻译** *（高精度推荐）* | `Hy-MT3-7B` | `4-bit` (~4.36 GB) · `8-bit` (~7.99 GB) | 旗舰 102 语种专用翻译（≥24 GB Mac 自动搭配 1.8B 实时草稿） | Apache-2.0 |
 | **翻译** *（Qwen3 通用）* | `Qwen3-1.7B` | `4-bit` (~984 MB) · `8-bit` (~1.84 GB) | 轻量 Qwen3 通用模型备选（自动关闭思考模式） | Apache-2.0 |
@@ -147,6 +149,8 @@ open dist/Patter.app
 | **重叠语音分离** *（可选）* | `MossFormer2-SS-16K` / `MossFormer2-SS-3SPK-8K` | `FP32` (~223 / 224 MB) | 2–4 人同时叠声语音分离 | Apache-2.0 |
 | **声纹精分** *（可选）* | `CAM++-ZH-EN-16K` | `FP16` (~14 MB) | 中英声纹拆分与长会话稳定说话人编号 | Apache-2.0 |
 | **语音检测** *（可选）* | `Silero VAD` | ~2.2 MB | 在听写前过滤非语音片段 | MIT |
+
+选用任一 Cohere 模型后，可以在「设置 → 语言」中选择自动识别或指定语音语言，开启精简听写，或为 WebVTT 保存逐词时间戳。本地 MLX 根据已收到的音频持续更新草稿，定稿时才执行逐词对齐。分说话人的字幕保留分段时间。
 
 ### 导入 Hugging Face 自定义模型
 
@@ -219,6 +223,8 @@ swift test -c release -Xlinker "-L$PWD/target/release"
 # 端到端基准测试
 ./bench/audio/replay-smoke
 ./bench/audio/live-files
+# 用本地 Cohere 模型和音频片段对比优化前后的文本与耗时
+./bench/audio/cohere-mlx --worker dist/Patter.app/Contents/Helpers/patter-mlx-worker --asr "$COHERE_MODEL" --repeat 10 "$AUDIO_FILE"
 ./bench/ui/screen-image
 ./bench/session/long-session --smoke
 ./bench/translation/hy-mt3-bench

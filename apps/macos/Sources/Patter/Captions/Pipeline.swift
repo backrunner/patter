@@ -2,6 +2,7 @@ import AVFoundation
 import CaptureKit
 import CoreAudio
 import PatterCore
+import PatterLanguageKit
 
 struct Caption: Identifiable {
     struct ID: Hashable {
@@ -16,6 +17,7 @@ struct Caption: Identifiable {
     let translation: String?
     var speakerTurns: [SpeakerTurn] = []
     var languages: [String] = []
+    var words: [TimedWord]?
     var timelineOrigin: UInt64? = nil
     var translationPending = false
     // Only populated on the live view's copy. Never archive a draft as a translation.
@@ -617,7 +619,7 @@ final class LivePipeline {
                         return
                     }
                     let line = Caption(id: key, sourceID: id, source: name, start: start, end: end, text: text, translation: reply.translation,
-                                       speakerTurns: track.turns(for: reply, start: start, end: end), languages: reply.languages ?? [],
+                                       speakerTurns: track.turns(for: reply, start: start, end: end), languages: reply.languages ?? [], words: reply.words,
                                        timelineOrigin: track.timelineOrigin, translationPending: translating)
                     // Stream partial ASR updates and live drafts as `.preview` (never archiving half-decoded text),
                     // while committing final originals and progressive translations in place via `.caption`.
@@ -643,7 +645,7 @@ final class LivePipeline {
                     case .success(let reply):
                         if let text = reply.text, !text.isEmpty {
                             let line = Caption(id: key, sourceID: id, source: name, start: start, end: end, text: text, translation: reply.translation,
-                                               speakerTurns: track.turns(for: reply, start: start, end: end), languages:reply.languages ?? [],
+                                               speakerTurns: track.turns(for: reply, start: start, end: end), languages: reply.languages ?? [], words: reply.words,
                                                timelineOrigin: track.timelineOrigin, translationPending: isDraft && translating)
                             self.emit(isDraft ? .preview(line) : .caption(line))
                         } else if !isDraft { self.emit(.emptyFinal(key)) }

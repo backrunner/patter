@@ -7,6 +7,40 @@ final class HubModelTests: XCTestCase {
     private let repo = "example/translation"
     private let base = URL(string: "https://huggingface.co/example/translation/resolve/fixture/")!
 
+    func testBuiltInCoherePresetsPinAllAssetsAndPreserveDefault() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appending(path: "packages/MLXRuntime/models.json"))
+        let models = try JSONDecoder().decode([ModelPreset].self, from: data)
+        XCTAssertEqual(models.first(where: { $0.kind == "asr" })?.id, "asr")
+        let cohere = models.filter(\.isCohere)
+        XCTAssertEqual(Set(cohere.compactMap(\.quantizationBits)), [6, 8])
+        XCTAssertEqual(cohere.count, 2)
+        for model in cohere {
+            XCTAssertTrue(ModelLibrary.preferredASRStorage.contains(model.id))
+            XCTAssertEqual(model.kind, "asr")
+            XCTAssertEqual(model.revision.count, 40)
+            XCTAssertTrue(Set(model.files.map(\.path)).isSuperset(of: ["processor_config.json", "model.safetensors",
+                                                                        "tokenizer.json", "tokenizer_config.json", "config.json"]))
+            for file in model.files {
+                XCTAssertTrue(file.url.path.contains("/resolve/\(model.revision)/"))
+                XCTAssertEqual(file.sha256.count, 64)
+                XCTAssertGreaterThan(file.size, 0)
+            }
+        }
+    }
+
+    func testCohereLocalLanguageCoverage() throws {
+        for id in ["cohere-transcribe-2-nano-8bit", "cohere-transcribe-2-6bit"] {
+            let profile = PatterLanguages.asrProfile(forSelectedStorage: id)
+            XCTAssertEqual(profile.supportedLanguages?.count, 14)
+            XCTAssertTrue(PatterLanguages.isASRSupported("Chinese", profile: profile))
+            XCTAssertTrue(PatterLanguages.isASRSupported("Greek", profile: profile))
+            XCTAssertFalse(PatterLanguages.isASRSupported("Cantonese", profile: profile))
+            XCTAssertFalse(PatterLanguages.isASRSupported("Hindi", profile: profile))
+        }
+    }
+
     func testRepositoryInputAndUnsupportedLayouts() throws {
         XCTAssertEqual(try HubModels.repositoryID("https://huggingface.co/example/translation/"), repo)
         for invalid in ["../weights", "https://elsewhere.test/example/translation", "example/../escape", "user/name?token=secret"] {
@@ -25,6 +59,13 @@ final class HubModelTests: XCTestCase {
         XCTAssertThrowsError(try inspect("unsupported", required))
         XCTAssertThrowsError(try inspect("qwen3", required.filter { $0 != "tokenizer.json" }))
         XCTAssertThrowsError(try inspect("llama", Array(required.dropFirst()) + ["model-00001-of-00002.safetensors", "model.safetensors.index.json"]))
+
+        let cohere = try inspect("cohere_asr_v2", required + ["processor_config.json", "modeling_custom.py"])
+        XCTAssertEqual(cohere.kind, "asr")
+        XCTAssertTrue(cohere.isCohere)
+        XCTAssertEqual(Set(cohere.files.map(\.path)), Set(required + ["processor_config.json"]))
+        XCTAssertThrowsError(try inspect("cohere_asr", required))
+        XCTAssertThrowsError(try inspect("cohere_asr_v2", required.filter { $0 != "tokenizer.json" } + ["merges.txt", "vocab.json"]))
 
         // Voxtral Realtime uses tekken.json without tokenizer_config.json.
         let voxtral = try inspect("voxtral_realtime", ["model.safetensors", "config.json", "tekken.json"])

@@ -1,6 +1,23 @@
 import Accelerate
 import Foundation
 import NaturalLanguage
+import PatterLanguageKit
+
+extension CohereTranscription {
+    static func isModel(_ directory: URL) -> Bool {
+        if directory.lastPathComponent.hasPrefix("cohere-transcribe-2-") { return true }
+        guard let data = try? Data(contentsOf: directory.appending(path: "config.json")),
+              let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return config["model_type"] as? String == "cohere_asr_v2"
+    }
+
+    static func preferences(_ defaults: UserDefaults = .standard) -> Self {
+        let code = defaults.string(forKey: "cohereLanguage") ?? "auto"
+        return Self(language: languages.contains(code) ? code : "auto",
+                    clean: defaults.bool(forKey: "cohereClean"),
+                    wordTimestamps: defaults.bool(forKey: "cohereWordTimestamps"))
+    }
+}
 
 struct SpeakerTurn: Codable {
     var start: Double
@@ -23,6 +40,7 @@ struct InferenceResult: Codable {
     var error: String?
     var speakerTurns: [SpeakerTurn]?
     var languages: [String]?
+    var words: [TimedWord]?
 }
 
 struct LocalInferenceInput: Codable {
@@ -42,6 +60,7 @@ struct LocalInferenceInput: Codable {
     var requiresTranslation: Bool?
     var id: String?
     var emitOriginal: Bool?
+    var cohere: CohereTranscription?
 }
 
 /// Both the bundled worker and standard WAV endpoints consume this exact encoding.
@@ -84,6 +103,7 @@ final class InferenceWorker {
     private let output: FileHandle
     private let io = DispatchQueue(label: "app.patter.inference.pipe")
     private var buffer = Data()
+    private let usesCohere: Bool
 
     init(asr: URL, mt: URL?, draftMT: URL? = nil, diarizer: URL? = nil, vad: URL? = nil, separator: URL? = nil,
          separator3: URL? = nil, voiceprint: URL? = nil,
@@ -91,6 +111,7 @@ final class InferenceWorker {
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
             throw PatterError(l("The local inference worker is missing.", "应用内缺少本地推理组件。"))
         }
+        usesCohere = CohereTranscription.isModel(asr)
         process = Process()
         process.executableURL = executable
         var arguments = ["--asr", asr.path]
@@ -119,7 +140,7 @@ final class InferenceWorker {
         let request = LocalInferenceInput(pcm16Base64: InferencePCM.encode(samples).base64EncodedString(),
             targetLanguage: target, alternateTargetLanguage: alternateTarget, nativeLanguage: nativeLanguage,
             allowNativeCaptions: allowNativeCaptions, sourceID: sourceID, cacheScope: cacheScope,
-            isDraft: isDraft, skipLanguages: skipLanguages)
+            isDraft: isDraft, skipLanguages: skipLanguages, cohere: usesCohere ? .preferences() : nil)
         submit(request, original: original, completion: completion)
     }
 

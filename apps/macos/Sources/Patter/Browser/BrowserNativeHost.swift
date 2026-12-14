@@ -225,7 +225,8 @@ final class BrowserNativeHost {
         guard UserDefaults.standard.bool(forKey: "saveTranscripts"), let p = position, let session = sessions[request.session],
               let text = response.text, !text.isEmpty else { return }
         let line = Caption(id: p.key, sourceID: p.key.source, source: session.name, start: p.start, end: p.end,
-                           text: text, translation: response.translation, speakerTurns: response.speakerTurns ?? [], timelineOrigin: session.captureStart)
+                           text: text, translation: response.translation, speakerTurns: response.speakerTurns ?? [],
+                           words: response.words, timelineOrigin: session.captureStart)
         archive.append(line, session: archiveSession, date: archiveDate, updateOnly: p.sentOriginal) { [weak self] error in
             self?.reply(["event":"notice", "session":request.session, "tab":request.tab,
                          "message":l("Transcript history", "转写历史") + " · " + error.localizedDescription])

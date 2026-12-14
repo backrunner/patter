@@ -1,5 +1,6 @@
 import AppKit
 import UniformTypeIdentifiers
+import PatterLanguageKit
 
 enum TranscriptFormat: String, CaseIterable { case txt, srt, vtt }
 
@@ -26,6 +27,31 @@ enum TranscriptExport {
         value.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
     }
+    // WebVTT timestamps must increase strictly inside the cue. Preserve punctuation and
+    // whitespace verbatim and fall back to the ordinary cue after any display conversion.
+    private static func timedPayload(_ row: Caption, text: String, start: UInt64, end: UInt64) -> String? {
+        guard let words = row.words, !words.isEmpty else { return nil }
+        let original = payload(row.text, nil)
+        var cursor = original.startIndex
+        var previous = start
+        var result = ""
+        for word in words {
+            guard !word.word.isEmpty, word.start.isFinite, word.start >= 0,
+                  word.start < Double(end - start) / 1000,
+                  let range = original.range(of: word.word, range: cursor..<original.endIndex)
+            else { return nil }
+            result += escaped(String(original[cursor..<range.lowerBound]))
+            let time = start + UInt64((word.start * 1000).rounded())
+            if time > previous && time < end {
+                result += "<\(timestamp(time))>"
+                previous = time
+            }
+            result += escaped(String(original[range]))
+            cursor = range.upperBound
+        }
+        return result + escaped(String(original[cursor...])) + escaped(String(text.dropFirst(original.count)))
+    }
+
     static func render(_ row: Caption, origin: UInt64, format: TranscriptFormat, index: inout Int) -> String {
         let start = (row.start - min(origin, row.start)) / 1_000_000
         let end = max(start + 1, (row.end - min(origin, row.end)) / 1_000_000)
@@ -39,7 +65,8 @@ enum TranscriptExport {
         func cue(_ text: String, _ begin: UInt64, _ finish: UInt64) -> String {
             index += 1
             let comma = format == .srt
-            return "\(index)\n\(timestamp(begin, comma: comma)) --> \(timestamp(finish, comma: comma))\n\(escaped(text))\n\n"
+            let timed = format == .vtt && turns.isEmpty ? timedPayload(row, text: text, start: begin, end: finish) : nil
+            return "\(index)\n\(timestamp(begin, comma: comma)) --> \(timestamp(finish, comma: comma))\n\(timed ?? escaped(text))\n\n"
         }
         guard !turns.isEmpty else { return cue(original, start, end) }
         let duration = Double(end - start) / 1000

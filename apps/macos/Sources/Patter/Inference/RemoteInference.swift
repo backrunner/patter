@@ -32,6 +32,7 @@ final class RoutedInferenceWorker {
     private let pool: LocalInferencePool
     private let owner = UUID()
     private let route: InferenceRoute
+    private let usesCohere: Bool
     private let lock = NSLock()
     private var task: Task<Void, Never>?
     private var stopped = false
@@ -39,6 +40,7 @@ final class RoutedInferenceWorker {
     init(asr: URL, mt: URL?, route: InferenceRoute, diarizer: URL? = nil,
          executable: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/patter-mlx-worker"),
          pool: LocalInferencePool = .shared) {
+        usesCohere = CohereTranscription.isModel(asr)
         self.route = route
         self.pool = pool
         let root = asr.deletingLastPathComponent()
@@ -91,7 +93,8 @@ final class RoutedInferenceWorker {
                             sourceID: sourceID,
                             cacheScope: cacheScope,
                             isDraft: isDraft,
-                            skipLanguages: understood
+                            skipLanguages: understood,
+                            cohere: usesCohere ? .preferences() : nil
                         )
                         result = try await pool.perform(input, owner: owner, setup: model, original: combined ? original : nil)
                         if combined {

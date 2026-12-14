@@ -5,6 +5,9 @@ import SwiftUI
 struct LanguageSettingsView: View {
     @ObservedObject var state: AppState
     @AppStorage("screenTargetLanguage") private var screenTarget = PatterLanguages.localTarget
+    @AppStorage("cohereLanguage") private var cohereLanguage = "auto"
+    @AppStorage("cohereClean") private var cohereClean = false
+    @AppStorage("cohereWordTimestamps") private var cohereWords = false
     @State private var choosing = false
     @State private var understood = UserDefaults.standard.stringArray(forKey: "understoodLanguages") ?? []
 
@@ -61,6 +64,23 @@ struct LanguageSettingsView: View {
                 }
               }
             .disabled(state.running)
+            if CohereTranscription.isModel(ModelLibrary.selectedURL(for: "asr")) {
+                Section {
+                    Picker(l("Spoken language", "语音语言"), selection: $cohereLanguage) {
+                        Text(l("Detect automatically", "自动识别")).tag("auto")
+                        ForEach(CohereTranscription.languages, id: \.self) { code in
+                            Text(code == "zh" ? l("Mandarin", "普通话") : Locale.current.localizedString(forLanguageCode: code) ?? code).tag(code)
+                        }
+                    }
+                    Toggle(l("Remove filler words and repetitions", "精简语气词与重复内容"), isOn: $cohereClean)
+                    Toggle(l("Word timestamps for WebVTT", "为 WebVTT 保留逐词时间戳"), isOn: $cohereWords)
+                } header: { Text("Cohere Transcribe 2") }
+                  footer: {
+                    SettingsFooter(l("Word alignment takes extra time on final captions. Speaker turns use segment timing.",
+                                     "逐词对齐会增加定稿耗时。分说话人的字幕使用分段时间。"))
+                  }
+                .disabled(state.running)
+            }
             Section {
                 TranslationLanguagePicker(target: $screenTarget, allowOriginal: false)
             } header: { Text(l("Screen and selected text", "屏幕与选中文字")) }
@@ -81,8 +101,8 @@ struct LanguageSettingsView: View {
     }
 
     private var activeASRProfile: PatterLanguages.ASRLanguageProfile {
-        let selected = ModelLibrary.selectedURL(for: "asr").lastPathComponent
-        return PatterLanguages.asrProfile(forSelectedStorage: selected)
+        let selected = ModelLibrary.selectedURL(for: "asr")
+        return PatterLanguages.asrProfile(forSelectedStorage: selected.lastPathComponent, directory: selected)
     }
 
     private var asrUnsupportedSelected: [String] {

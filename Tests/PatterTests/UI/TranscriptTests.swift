@@ -15,6 +15,34 @@ final class TranscriptTests: XCTestCase {
         return dir
     }
 
+    func testWordTimingSurvivesLateTranslationAndEscapesOnlyWebVTT() async throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appending(path: "words.sqlite")
+        let archive = TranscriptArchive(url: url)
+        let session = UUID()
+        var line = row(1, 1, 2 * second, "你，好 <A&B>!")
+        line.words = [.init(word: "你", start: 0, end: 0.24),
+                      .init(word: "好", start: 0.24, end: 0.45),
+                      .init(word: "<A&B>", start: 0.51, end: 0.95)]
+        archive.append(line, session: session, date: Date()) { XCTFail($0.localizedDescription) }
+        let late = row(1, 1, 2 * second, line.text, mt: "<Hello>")
+        archive.append(late, session: session, date: Date(), updateOnly: true) { XCTFail($0.localizedDescription) }
+        archive.drain()
+        let records = try await TranscriptArchive(url: url).lines(in: session.uuidString)
+        var saved = try XCTUnwrap(records.first)
+        XCTAssertEqual(saved.words, line.words)
+        var index = 0
+        func render(_ format: TranscriptFormat) -> String {
+            TranscriptExport.render(saved, origin: second, format: format, index: &index)
+        }
+        XCTAssertTrue(render(.vtt).contains("你，<00:00:01.240>好 <00:00:01.510>&lt;A&amp;B&gt;!\n&lt;Hello&gt;"))
+        XCTAssertTrue(render(.srt).contains("你，好 &lt;A&amp;B&gt;!"))
+        XCTAssertTrue(render(.txt).contains(line.text))
+        saved.words = [.init(word: "Hello", start: 0.2, end: 0.3)]
+        XCTAssertFalse(render(.vtt).contains("<00:"))
+    }
+
     @MainActor func testBoundedLiveWindowKeepsFullHistoryAndNeverRevivesTrimmedCaptions() async throws {
         let dir = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }

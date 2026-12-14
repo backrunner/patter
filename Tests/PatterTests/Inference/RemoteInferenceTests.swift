@@ -1,6 +1,7 @@
 import AVFAudio
 import Foundation
 import Network
+import PatterLanguageKit
 import XCTest
 @testable import Patter
 
@@ -22,6 +23,26 @@ private final class StalledConnections: @unchecked Sendable {
 }
 
 final class RemoteInferenceTests: XCTestCase {
+    func testCoherePreferencesAndLocalWorkerProtocol() throws {
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        XCTAssertEqual(CohereTranscription.preferences(defaults), .init())
+        defaults.set("yue", forKey: "cohereLanguage")
+        XCTAssertEqual(CohereTranscription.preferences(defaults).language, "auto")
+        defaults.set("zh", forKey: "cohereLanguage")
+        defaults.set(true, forKey: "cohereClean")
+        defaults.set(true, forKey: "cohereWordTimestamps")
+        let request = LocalInferenceInput(isDraft: true, cohere: .preferences(defaults))
+        let decoder = JSONDecoder()
+        let decoded = try decoder.decode(LocalInferenceInput.self, from: JSONEncoder().encode(request))
+        XCTAssertEqual(decoded.cohere, .init(language: "zh", clean: true, wordTimestamps: true))
+        let json = #"{"id":"1","text":"你好","words":[{"word":"你好","start":0.1,"end":0.5}]}"#
+        let reply = try decoder.decode(InferenceResult.self, from: Data(json.utf8))
+        XCTAssertEqual(reply.words, [.init(word: "你好", start: 0.1, end: 0.5)])
+        XCTAssertNil(try decoder.decode(InferenceResult.self, from: Data(#"{"id":"1"}"#.utf8)).words)
+    }
+
     func testEndpointsAndWaveEnvelope() throws {
         XCTAssertEqual(try RemoteProfile.address("https://model.local").path,"/v1")
         XCTAssertEqual(try RemoteProfile.address("https://model.local/gateway/v1/").path,"/gateway/v1")

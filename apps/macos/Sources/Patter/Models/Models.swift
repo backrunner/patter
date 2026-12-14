@@ -32,6 +32,8 @@ struct ModelPreset: Codable, Identifiable {
     var repository: String? = nil
     var license: String? = nil
     var adapter: String? = nil
+    var architecture: String? = nil
+    var isCohere: Bool { architecture == "cohere_asr_v2" || id.hasPrefix("cohere-transcribe-2-") }
     var id: String { storage ?? kind }
     var familyKey: String { family ?? id }
     var displayTitle: String { familyName ?? name }
@@ -160,6 +162,8 @@ final class ModelLibrary: ObservableObject {
         "vibevoice-asr-4bit",
         "vibevoice-asr-8bit",
         "vibevoice-asr-bf16",
+        "cohere-transcribe-2-6bit",
+        "cohere-transcribe-2-nano-8bit",
     ]
 
     nonisolated static let preferredMTStorage = [
@@ -448,7 +452,7 @@ final class ModelLibrary: ObservableObject {
     /// model into a compact local 4-bit or 8-bit MLX variant registered under the same model family.
     @discardableResult
     func quantizeInstalled(_ model: ModelPreset, bits: Int = 4, groupSize: Int = 64) -> Task<Void, Never>? {
-        guard ["asr", "mt"].contains(model.kind),
+        guard ["asr", "mt"].contains(model.kind), !model.isCohere,
               installed.contains(model.id),
               bits == 4 || bits == 8,
               model.quantizationBits == nil || (model.quantizationBits ?? 16) > bits else { return nil }

@@ -157,7 +157,7 @@ enum HubModels {
         }
         let kind: String
         switch architecture {
-        case "qwen3_asr", "voxtral_realtime", "vibevoice", "vibevoice_asr": kind = "asr"
+        case "cohere_asr_v2", "qwen3_asr", "voxtral_realtime", "vibevoice", "vibevoice_asr": kind = "asr"
         case "sortformer": kind = "diarization"
         case "silero_vad": kind = "vad"
         case "wespeaker-resnet34-lm", "wespeaker", "campplus": kind = "voiceprint"
@@ -193,7 +193,7 @@ enum HubModels {
                     throw PatterError(l("A compatible tokenizer is missing.", "缺少兼容的分词器。"))
                 }
             } else {
-                let tokenizer = names.contains("tokenizer.json") || (kind == "asr" && names.isSuperset(of: ["merges.txt", "vocab.json"]))
+                let tokenizer = names.contains("tokenizer.json") || (kind == "asr" && architecture != "cohere_asr_v2" && names.isSuperset(of: ["merges.txt", "vocab.json"]))
                 guard tokenizer, names.contains("tokenizer_config.json") else {
                     throw PatterError(l("A compatible tokenizer is missing.", "缺少兼容的分词器。"))
                 }
@@ -205,6 +205,7 @@ enum HubModels {
                                "merges.txt", "vocab.json", "added_tokens.json", "special_tokens_map.json", "chat_template.jinja", "chat_template.json",
                                "tekken.json"])
         }
+        if architecture == "cohere_asr_v2" { allowed.insert("processor_config.json") }
         let files = try metadata.siblings.filter { weights.contains($0.rfilename) || allowed.contains($0.rfilename) }.map { file -> ModelPreset.Asset in
             guard let size = file.size, size > 0, size <= 512_000_000_000 else {
                 throw PatterError(l("Invalid model file size.", "模型文件大小无效。"))
@@ -221,6 +222,6 @@ enum HubModels {
         let id = SHA256.hash(data: Data((repo + "@" + metadata.sha).utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
         let license = repo == hyMTRepository && metadata.sha == hyMTRevision ? "Tencent HY Community License Agreement" : metadata.tags?.filter { $0.hasPrefix("license:") }.map { String($0.dropFirst(8)) }.joined(separator: ", ")
         return ModelPreset(kind: kind, name: String(repo.split(separator: "/").last!), revision: metadata.sha,
-                           files: files, storage: "hub-" + id, repository: repo, license: license)
+                           files: files, storage: "hub-" + id, repository: repo, license: license, architecture: architecture)
     }
 }

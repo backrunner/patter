@@ -171,6 +171,9 @@ struct ModelManagementView: View {
 
     private func singleModelSubtitle(_ model: ModelPreset) -> String {
         let base = subtitle(model)
+        if model.isCohere {
+            return base + " · " + l("14 languages · Verbatim or clean text · Word timing", "14 种语言 · 逐字或精简听写 · 逐词时间戳")
+        }
         switch model.id {
         case "wespeaker-resnet34-lm":
             return base + " · " + l("256-dim multilingual voiceprint (FP16 Metal accelerated)", "256 维多语种声纹（FP16 Metal 加速）")
@@ -339,7 +342,7 @@ struct ModelManagementView: View {
                 Text(HubModels.hyMTTerms).font(.callout).foregroundStyle(.secondary)
                 Link(l("Read the upstream license", "查看原始许可"), destination: HubModels.hyMTLicense)
             }
-            let canLocalQuantize = ["asr", "mt"].contains(model.kind)
+            let canLocalQuantize = ["asr", "mt"].contains(model.kind) && !model.isCohere
                 && (model.quantizationBits == nil || (model.quantizationBits ?? 16) >= 16)
                 && library.installed.contains(model.id)
                 && !group.variants.contains(where: { $0.quantizationBits == 4 && library.installed.contains($0.id) })
@@ -439,8 +442,8 @@ struct ModelManagementView: View {
     private func purpose(_ kind: String) -> String {
         switch kind {
         case "asr": return l(
-            "Turns speech into text. Required for captions. Choose Qwen3-ASR (fast, 30 langs), Voxtral Realtime (native streaming, 13 langs), or Microsoft VibeVoice-ASR (large streaming / 50+ langs) with quantized (4-bit/8-bit) or unquantized (FP16/BF16) weights matched to your Mac's memory.",
-            "把语音转成文字，字幕必需。可按需求与设备内存选择 Qwen3-ASR（30 语种轻量均衡）、Voxtral Realtime（原生流式 13 语种）或微软 VibeVoice-ASR（流式/50+ 语种大模型），支持按本机内存灵活选用量化（4-bit/8-bit）或不量化原版（FP16/BF16）。"
+            "Turns speech into text. Required for captions. Choose Qwen3-ASR (30 languages), Cohere Transcribe 2 (14 languages), Voxtral Realtime (native streaming, 13 langs), or Microsoft VibeVoice-ASR (large streaming / 50+ langs) based on your Mac's memory.",
+            "把语音转成文字，字幕必需。可按需求与设备内存选择 Qwen3-ASR（30 语种）、Cohere Transcribe 2（14 语种）、Voxtral Realtime（原生流式 13 语种）或微软 VibeVoice-ASR（流式/50+ 语种大模型）。"
         )
         case "mt": return l(
             "Translates captions and screen text. Dedicated HY-MT3 models are recommended (102 languages); Qwen3 is available as a general alternative. Choose 4-bit for best speed/memory balance, or 8-bit for near-BF16 accuracy on 24 GB+ Macs. Not needed for Original only.",

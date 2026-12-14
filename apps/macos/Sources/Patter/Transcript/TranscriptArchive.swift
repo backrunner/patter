@@ -1,5 +1,6 @@
 import Foundation
 import SQLite3
+import PatterLanguageKit
 
 struct ArchivedSession: Identifiable {
     let id: String
@@ -41,7 +42,7 @@ final class TranscriptArchive {
         CREATE TABLE IF NOT EXISTS lines (
             session TEXT NOT NULL, created REAL NOT NULL, source INTEGER NOT NULL, epoch INTEGER NOT NULL,
             segment INTEGER NOT NULL, name TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
-            original TEXT NOT NULL, translation TEXT, turns BLOB, origin INTEGER,
+            original TEXT NOT NULL, translation TEXT, turns BLOB, origin INTEGER, words BLOB,
             PRIMARY KEY(session, source, epoch, segment)
         );
         CREATE INDEX IF NOT EXISTS session_time ON lines(session, start);
@@ -61,12 +62,15 @@ final class TranscriptArchive {
             // A second host can open a pre-upgrade database simultaneously.
             // Acquire the writer lock before deciding whether migration is due.
             guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw failure() }
-            let columns = try statement("SELECT 1 FROM pragma_table_info('lines') WHERE name='origin'")
-            let step = sqlite3_step(columns)
-            sqlite3_finalize(columns)
-            if step == SQLITE_DONE {
-                guard sqlite3_exec(db, "ALTER TABLE lines ADD COLUMN origin INTEGER", nil, nil, nil) == SQLITE_OK else { throw failure() }
-            } else if step != SQLITE_ROW { throw failure() }
+            for (name, type) in [("origin", "INTEGER"), ("words", "BLOB")] {
+                let columns = try statement("SELECT 1 FROM pragma_table_info('lines') WHERE name='\(name)'")
+                let step = sqlite3_step(columns)
+                sqlite3_finalize(columns)
+                if step == SQLITE_DONE {
+                    let sql = "ALTER TABLE lines ADD COLUMN \(name) \(type)"
+                    guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw failure() }
+                } else if step != SQLITE_ROW { throw failure() }
+            }
             guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw failure() }
         } catch {
             sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
@@ -92,14 +96,15 @@ final class TranscriptArchive {
             do {
                 guard try open(create: !updateOnly) else { return }
                 let stmt = try statement(updateOnly ? """
-                    UPDATE lines SET translation=COALESCE(?10,translation), turns=COALESCE(?11,turns)
+                    UPDATE lines SET translation=COALESCE(?10,translation), turns=COALESCE(?11,turns), words=COALESCE(?14,words)
                     WHERE session=?1 AND source=?3 AND epoch=?4 AND segment=?5
                     """ : """
-                    INSERT INTO lines(session,created,source,epoch,segment,name,start,end,original,translation,turns,origin)
-                    SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?13
+                    INSERT INTO lines(session,created,source,epoch,segment,name,start,end,original,translation,turns,origin,words)
+                    SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?13,?14
                     WHERE ?12 OR EXISTS(SELECT 1 FROM lines WHERE session=?1)
                     ON CONFLICT(session,source,epoch,segment) DO UPDATE SET
                     translation=COALESCE(excluded.translation,lines.translation),
+                    words=COALESCE(excluded.words,lines.words),
                     turns=CASE WHEN excluded.translation IS NULL THEN COALESCE(lines.turns,excluded.turns)
                                ELSE COALESCE(excluded.turns,lines.turns) END
                     """)
@@ -115,6 +120,10 @@ final class TranscriptArchive {
                 if !line.speakerTurns.isEmpty {
                     let data = try JSONEncoder().encode(line.speakerTurns)
                     _ = data.withUnsafeBytes { sqlite3_bind_blob(stmt, 11, $0.baseAddress, Int32($0.count), transient) }
+                }
+                if let words = line.words, !words.isEmpty {
+                    let data = try JSONEncoder().encode(words)
+                    _ = data.withUnsafeBytes { sqlite3_bind_blob(stmt, 14, $0.baseAddress, Int32($0.count), transient) }
                 }
                 if !updateOnly {
                     sqlite3_bind_int(stmt, 12, writingSession == session ? 0 : 1)
@@ -171,7 +180,7 @@ final class TranscriptArchive {
         guard try open(create: false) else { return }
         let order = bySource ? "source,start,epoch,segment" : "start,source,epoch,segment"
         let useSQLPaging = search.isEmpty && limit != nil
-        let stmt = try statement("SELECT source,epoch,segment,name,start,end,original,translation,turns FROM lines WHERE session=?1"
+        let stmt = try statement("SELECT source,epoch,segment,name,start,end,original,translation,turns,words FROM lines WHERE session=?1"
             + (source == nil ? "" : " AND source=?2") + " ORDER BY " + order + (useSQLPaging ? " LIMIT ?3 OFFSET ?4" : ""))
         defer { sqlite3_finalize(stmt) }
         text(session, 1, stmt)
@@ -191,6 +200,10 @@ final class TranscriptArchive {
             if let bytes = sqlite3_column_blob(stmt, 8) {
                 let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 8)))
                 line.speakerTurns = try JSONDecoder().decode([SpeakerTurn].self, from: data)
+            }
+            if let bytes = sqlite3_column_blob(stmt, 9) {
+                let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 9)))
+                line.words = try JSONDecoder().decode([TimedWord].self, from: data)
             }
             if line.matchesTranscript(search) {
                 if remaining > 0 { remaining -= 1 }
