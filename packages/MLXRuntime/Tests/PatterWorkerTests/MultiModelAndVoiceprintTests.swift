@@ -7,11 +7,26 @@ import MLXLLM
 import MLXLMCommon
 import MLXNN
 import Tokenizers
+import PatterLanguageKit
 import XCTest
 @testable import PatterWorker
 
 final class MultiModelAndVoiceprintTests: XCTestCase {
+    func testCohereProjectionDispatchPreservesReductionOrder() {
+        // Single-token decoder, ambiguous GPU crossover, split-K mismatch and long encoder.
+        let qkv = [768, 768, 768]
+        XCTAssertTrue(CohereProjection.canFuse(rows: 1, input: 768, widths: qkv, group: 64))
+        XCTAssertFalse(CohereProjection.canFuse(rows: 24, input: 768, widths: qkv, group: 64))
+        XCTAssertFalse(CohereProjection.canFuse(rows: 47, input: 768, widths: qkv, group: 64))
+        XCTAssertTrue(CohereProjection.canFuse(rows: 400, input: 768, widths: qkv, group: 64))
+        XCTAssertTrue(CohereProjection.canFuse(rows: 1, input: 1024, widths: [1024, 512, 512], group: 64))
+    }
+
     func testASRModelKindDetection() {
+        XCTAssertEqual(ASRModelKind.detect(fromConfigData: Data(#"{"model_type":"cohere_asr_v2"}"#.utf8)), .cohere2)
+        XCTAssertEqual(ASRModelKind.detect(fromConfigData: Data(#"{"architectures":["CohereAsrV2ForConditionalGeneration"]}"#.utf8)), .cohere2)
+        XCTAssertNil(ASRModelKind.detect(fromConfigData: Data(#"{"model_type":"cohere_asr"}"#.utf8)))
+        XCTAssertEqual(CohereTranscription.languages, CohereTranscribe2Model.languages)
         XCTAssertEqual(
             ASRModelKind.detect(fromConfigData: Data(#"{"model_type":"qwen3_asr"}"#.utf8)),
             .qwen3ASR
@@ -115,8 +130,8 @@ final class MultiModelAndVoiceprintTests: XCTestCase {
             let speech = SpeechTranscription()
             let pcm16 = [Float](repeating: 0.02, count: 64)
             let audio = MLXArray(pcm16)
-            let draft = speech.run(loaded, audio: audio, samples: pcm16, scope: "live-1", isDraft: true)
-            let final = speech.run(loaded, audio: audio, samples: pcm16, scope: "live-1", isDraft: false)
+            let draft = try speech.run(loaded, audio: audio, samples: pcm16, scope: "live-1", isDraft: true)
+            let final = try speech.run(loaded, audio: audio, samples: pcm16, scope: "live-1", isDraft: false)
             XCTAssertFalse(final.text.isEmpty, "Expected decoded tokens for quantized=\(quantized), streaming=\(streaming)")
             XCTAssertTrue(final.text.allSatisfy { $0 == "a" }, "Unexpected token stream: \(final.text) (draft=\(draft.text))")
             XCTAssertEqual(model.isStreamingModel, streaming)
@@ -301,8 +316,8 @@ final class MultiModelAndVoiceprintTests: XCTestCase {
             generationParameters: STTGenerateParameters(maxTokens: 16, temperature: 0.0)
         )
         let speech = SpeechTranscription()
-        let draft = speech.run(loaded, audio: audio, samples: samples, scope: "vox-1", isDraft: true)
-        let final = speech.run(loaded, audio: audio, samples: samples, scope: "vox-1", isDraft: false)
+        let draft = try speech.run(loaded, audio: audio, samples: samples, scope: "vox-1", isDraft: true)
+        let final = try speech.run(loaded, audio: audio, samples: samples, scope: "vox-1", isDraft: false)
         XCTAssertEqual(final.text, upstreamResult.text, "FastVoxtralRunner stream output diverged from upstream (draft=\(draft.text))")
         XCTAssertGreaterThan(fast.config.encoderArgs.nLayers, 0)
     }
@@ -390,7 +405,7 @@ final class MultiModelAndVoiceprintTests: XCTestCase {
         XCTAssertNotNil(fast)
         let speech = SpeechTranscription()
         let pcm16 = [Float](repeating: 0.02, count: 64)
-        let result = speech.run(reloaded, audio: MLXArray(pcm16), samples: pcm16, scope: nil, isDraft: false)
+        let result = try speech.run(reloaded, audio: MLXArray(pcm16), samples: pcm16, scope: nil, isDraft: false)
         XCTAssertFalse(result.text.isEmpty)
     }
 
@@ -464,7 +479,7 @@ final class MultiModelAndVoiceprintTests: XCTestCase {
             for (idx, sec) in [1.5, 2.5, 3.5, 4.5].enumerated() {
                 let n = min(fullSamples.count, Int(sec * 16_000))
                 let slice = Array(fullSamples[0..<n])
-                let specRes = speech.run(asrModel, audio: MLXArray(slice), samples: slice, scope: "spec-scope", isDraft: idx < 3)
+                let specRes = try speech.run(asrModel, audio: MLXArray(slice), samples: slice, scope: "spec-scope", isDraft: idx < 3)
                 specASR.append(specRes.text)
             }
             XCTAssertGreaterThan(speech.specVerifiedTokens, 0, "Expected Qwen3-ASR self-speculative verification hits")
@@ -472,7 +487,7 @@ final class MultiModelAndVoiceprintTests: XCTestCase {
             for (idx, sec) in [1.5, 2.5, 3.5, 4.5].enumerated() {
                 let n = min(fullSamples.count, Int(sec * 16_000))
                 let slice = Array(fullSamples[0..<n])
-                let freshRes = speech.run(asrModel, audio: MLXArray(slice), samples: slice, scope: nil, isDraft: false)
+                let freshRes = try speech.run(asrModel, audio: MLXArray(slice), samples: slice, scope: nil, isDraft: false)
                 XCTAssertEqual(specASR[idx], freshRes.text, "Self-speculative Qwen3-ASR diverged at \(sec)s")
             }
         }

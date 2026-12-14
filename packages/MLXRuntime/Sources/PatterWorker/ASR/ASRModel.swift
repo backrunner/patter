@@ -6,6 +6,7 @@ import MLXAudioSTT
 import Tokenizers
 
 enum ASRModelKind: String, Equatable {
+    case cohere2 = "cohere_asr_v2"
     case qwen3ASR = "qwen3_asr"
     case voxtralRealtime = "voxtral_realtime"
     case vibeVoice = "vibevoice"
@@ -16,6 +17,7 @@ enum ASRModelKind: String, Equatable {
         }
         if let rawType = (json["model_type"] as? String)?.lowercased() {
             switch rawType {
+            case "cohere_asr_v2": return .cohere2
             case "qwen3_asr": return .qwen3ASR
             case "voxtral_realtime": return .voxtralRealtime
             case "vibevoice", "vibevoice_asr": return .vibeVoice
@@ -24,6 +26,7 @@ enum ASRModelKind: String, Equatable {
         }
         if let architectures = json["architectures"] as? [String] {
             for arch in architectures {
+                if arch == "CohereAsrV2ForConditionalGeneration" { return .cohere2 }
                 if arch.contains("VibeVoiceForASR") { return .vibeVoice }
                 if arch.contains("VoxtralRealtime") { return .voxtralRealtime }
                 if arch.contains("Qwen3ASR") { return .qwen3ASR }
@@ -45,6 +48,7 @@ enum ASRModelKind: String, Equatable {
 }
 
 enum ASRModel {
+    case cohere2(CohereRecognizer)
     case qwen3(Qwen3ASRModel)
     case voxtralRealtime(VoxtralRealtimeModel, fastRunner: FastVoxtralRunner?)
     case vibeVoice(VibeVoiceASRModel, tokenizer: Tokenizers.Tokenizer?, fastRunner: FastVibeVoiceRunner?)
@@ -52,6 +56,8 @@ enum ASRModel {
     static func load(from directory: URL) async throws -> ASRModel {
         let kind = ASRModelKind.detect(in: directory) ?? .qwen3ASR
         switch kind {
+        case .cohere2:
+            return .cohere2(try await CohereRecognizer(directory: directory))
         case .qwen3ASR:
             return .qwen3(try await Qwen3ASRModel.fromModelDirectory(directory))
         case .voxtralRealtime:

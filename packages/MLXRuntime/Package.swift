@@ -7,7 +7,7 @@ let package = Package(
     products: [.executable(name: "patter-mlx-worker", targets: ["PatterWorker"])],
     dependencies: [
         .package(path: "../LanguageKit"),
-        .package(url: "https://github.com/Neywa-Labs/mlx-audio-swift", revision: "c7755e2504181a771941bb6f9f26ea79b3cdfce3"),
+        .package(url: "https://github.com/Neywa-Labs/mlx-audio-swift", revision: "ea001a1087a813abd1d73d7267fb9f807bddb319"),
         .package(url: "https://github.com/ml-explore/mlx-swift-lm", revision: "dec056a552caea01ce8992b4c82ca25892d442f7"),
         .package(url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.33.0")),
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.4.0"),

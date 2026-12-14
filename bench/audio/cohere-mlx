@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Paired, warm MLX worker timing and exact text checks on local audio (up to 30 s)."""
+
+import argparse
+import base64
+import json
+import math
+import os
+import statistics
+import subprocess
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+
+def pcm(path):
+    if path.suffix == ".raw":  # signed 16-bit, little endian, mono 16 kHz
+        return path.read_bytes()
+    return subprocess.check_output([
+        "ffmpeg", "-loglevel", "error", "-i", str(path), "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"
+    ])
+
+
+def request(process, key, audio, draft, clean, words=False):
+    data = json.dumps({
+        "id": str(key), "sourceID": str(key % 2), "cacheScope": f"source-{key % 2}",
+        "pcm16Base64": base64.b64encode(audio).decode(), "isDraft": draft, "metrics": True,
+        "cohere": {"language": "auto", "clean": clean, "wordTimestamps": words}
+    }).encode() + b"\n"
+    start = time.perf_counter_ns()
+    process.stdin.write(data)
+    process.stdin.flush()
+    reply = json.loads(process.stdout.readline())
+    elapsed = (time.perf_counter_ns() - start) / 1e6
+    if reply.get("error") or reply.get("id") != str(key):
+        raise RuntimeError(reply)
+    return reply, elapsed
+
+
+def summary(times):
+    return {
+        "medianMs": round(statistics.median(times), 2),
+        "p95Ms": round(sorted(times)[math.ceil(0.95 * len(times)) - 1], 2)
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker", required=True, type=Path)
+    parser.add_argument("--asr", required=True, type=Path)
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--clean", action="store_true")
+    parser.add_argument("--check-words", action="store_true", help="require alignment on the first file")
+    parser.add_argument("audio", type=Path, nargs="+")
+    args = parser.parse_args()
+    clips = [pcm(path) for path in args.audio]
+    if args.repeat < 1 or any(len(x) % 2 or not 320 <= len(x) <= 30 * 32000 for x in clips):
+        parser.error("Use positive repeats and 0.01–30 seconds of audio per file.")
+    modes = ["reference", "optimized"]
+    with ExitStack() as stack:
+        workers = {}
+        for mode in modes:
+            env = dict(os.environ, PATTER_COHERE_REFERENCE=str(int(mode == "reference")))
+            worker = stack.enter_context(subprocess.Popen(
+                [str(args.worker.resolve()), "--asr", str(args.asr.resolve())],
+                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            ))
+            workers[mode] = worker
+            for i in range(3):
+                request(worker, i, clips[0], False, args.clean)
+        errors = []
+        results = {}
+        for draft in [False, True]:
+            timing = {m: [] for m in modes}
+            for i, audio in enumerate(clips * args.repeat):
+                if draft:
+                    audio = audio[:64000]
+                responses = {}
+                for mode in modes if i % 2 == 0 else reversed(modes):
+                    reply, ms = request(workers[mode], i, audio, draft, args.clean, words=draft)
+                    metrics = reply["metrics"]
+                    expected = metrics["asrDecodes"] if mode == "optimized" else 0
+                    if not metrics["asrDecodes"] or metrics["cohereFastCalls"] != expected or reply.get("words"):
+                        raise RuntimeError(f"Unexpected execution path for {mode} at {i}")
+                    timing[mode].append(ms)
+                    responses[mode] = (reply.get("text"), reply.get("languages"))
+                if responses["optimized"] != responses["reference"]:
+                    errors.append({"item": i, "draft": draft})
+            results["draft" if draft else "final"] = {m: summary(times) for m, times in timing.items()}
+        if args.check_words:
+            outputs = [request(p, 0, clips[0], False, args.clean, words=True)[0] for p in workers.values()]
+            words = outputs[0].get("words")
+            if not words or words != outputs[1].get("words") or outputs[0].get("text") != outputs[1].get("text"):
+                raise RuntimeError("Word alignment unavailable or unequal")
+            results["matchedWords"] = len(words)
+        print(json.dumps({"pairsPerStage": len(clips) * args.repeat, **results, "mismatches": errors}, indent=2))
+        if errors:
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

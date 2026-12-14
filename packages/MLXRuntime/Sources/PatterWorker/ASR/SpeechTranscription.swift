@@ -5,10 +5,12 @@ import MLX
 import MLXAudioCore
 import MLXAudioSTT
 import Tokenizers
+import PatterLanguageKit
 
 final class SpeechTranscription {
     private var scopes: [String: [SHA256.Digest: ASRTranscript]] = [:]
     private var recent = [String]()
+    private(set) var cohereFastCalls = 0
     private(set) var cacheHits = 0
     private(set) var decoderCalls = 0
     private(set) var specVerifiedTokens = 0
@@ -125,14 +127,13 @@ final class SpeechTranscription {
         isDraft: Bool = false,
         onPartialText: ((String) -> Void)? = nil
     ) -> ASRTranscript {
-        run(
-            .qwen3(model),
+        runQwen3(
+            model,
             audio: audio,
             samples: samples,
             scope: scope,
             vadSpans: vadSpans,
             allowShortPauseSplit: allowShortPauseSplit,
-            isDraft: isDraft,
             onPartialText: onPartialText
         )
     }
@@ -145,9 +146,16 @@ final class SpeechTranscription {
         vadSpans: [(start: Int, end: Int)]? = nil,
         allowShortPauseSplit: Bool = false,
         isDraft: Bool = false,
-        onPartialText: ((String) -> Void)? = nil
-    ) -> ASRTranscript {
+        onPartialText: ((String) -> Void)? = nil,
+        cohere: CohereTranscription? = nil
+    ) throws -> ASRTranscript {
         switch model {
+        case .cohere2(let recognizer):
+            decoderCalls += 1
+            let output = try recognizer.transcribe(audio, options: cohere ?? .init(), draft: isDraft,
+                                                    onPartial: onPartialText)
+            if output.accelerated { cohereFastCalls += 1 }
+            return output.transcript
         case .qwen3(let qwen):
             return runQwen3(
                 qwen,

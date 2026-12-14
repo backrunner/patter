@@ -39,6 +39,7 @@ private struct Request: Decodable {
     let cacheScope: String?
     let isDraft: Bool?
     let metrics: Bool?
+    let cohere: CohereTranscription?
 
     func loadAudio() throws -> (array: MLXArray, samples: [Float]?) {
         let maxSeconds = 30
@@ -88,6 +89,7 @@ private struct Response: Encodable, Sendable {
     var translationError: String?
     var error: String?
     var metrics: [String: Int]?
+    var words: [TimedWord]?
 
     mutating func displayUnderstood(in target: TranslationTarget) {
         guard target.script != nil, let text else { return }
@@ -249,6 +251,7 @@ private final class Runtime {
             "mtDraftPrefixReusedTokens": translationEngine.draftPrefixReusedTokens + draftTranslationEngine.draftPrefixReusedTokens,
             "mtDraftSpecVerifiedTokens": translationEngine.draftSpecVerifiedTokens + draftTranslationEngine.draftSpecVerifiedTokens,
             "mtBatchedItems": translationEngine.batchedItems,
+            "cohereFastCalls": speech.cohereFastCalls,
             "asrDecodes": speech.decoderCalls,
             "asrCacheHits": speech.cacheHits,
             "asrSpecVerifiedTokens": speech.specVerifiedTokens,
@@ -599,6 +602,7 @@ private final class Runtime {
         let language: String?
         var turns: [SpeakerTurn]?
         var asrLanguages = Set<String>()
+        var timedWords: [TimedWord]?
         if let input = request.text {
             guard request.audioPath == nil, request.pcm16Base64 == nil,
                   request.targetLanguage?.isEmpty == false, input.utf8.count <= 32_768 else {
@@ -650,6 +654,8 @@ private final class Runtime {
                 try leases.hold(directory)
                 usedDiar = true
                 lastDiarUse = now
+                // Speaker turns already have independent sub-segment offsets.
+                let speakerOptions = request.cohere.map { CohereTranscription(language: $0.language, clean: $0.clean) }
                 let spans = try await speakers.regions(audio: audio, source: source, directory: directory)
                 let overlapSeconds = spans.reduce(0.0) { $0 + ($1.speakers.count > 1 ? max(0, $1.end - $1.start) : 0) }
                 let hasAnySeparator = options.separator != nil || options.separator3 != nil
@@ -808,13 +814,14 @@ private final class Runtime {
                     refinedTracks.sort { ($0.start, $0.speaker) < ($1.start, $1.speaker) }
 
                     for track in refinedTracks {
-                        let result = speech.run(
+                        let result = try speech.run(
                             recognizer,
                             audio: track.audio,
                             samples: track.samples,
                             scope: nil,
                             allowShortPauseSplit: allowShortPauseSplit,
-                            isDraft: request.isDraft == true
+                            isDraft: request.isDraft == true,
+                            cohere: speakerOptions
                         )
                         let words = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !words.isEmpty {
@@ -862,14 +869,15 @@ private final class Runtime {
                                 let subBegin = max(0, Int(sub.start * 16_000))
                                 let subEnd = min(audio.dim(0), Int(sub.end * 16_000))
                                 let subVAD = (spans.count == 1 && split.count == 1) ? vadSpans : sliceVAD(subBegin, subEnd)
-                                let result = speech.run(
+                                let result = try speech.run(
                                     recognizer,
                                     audio: sub.audio,
                                     samples: sub.samples,
                                     scope: subScope,
                                     vadSpans: subVAD,
                                     allowShortPauseSplit: allowShortPauseSplit,
-                                    isDraft: request.isDraft == true
+                                    isDraft: request.isDraft == true,
+                                    cohere: speakerOptions
                                 )
                                 let words = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                                 if !words.isEmpty {
@@ -883,14 +891,15 @@ private final class Runtime {
                         let slice = spans.count == 1 ? audio : audio[begin..<end]
                         let sliceSamples = spans.count == 1 ? samples : samples.map { Array($0[begin..<end]) }
                         let sliceVADSpans = spans.count == 1 ? vadSpans : sliceVAD(begin, end)
-                        let result = speech.run(
+                        let result = try speech.run(
                             recognizer,
                             audio: slice,
                             samples: sliceSamples,
                             scope: scope,
                             vadSpans: sliceVADSpans,
                             allowShortPauseSplit: allowShortPauseSplit,
-                            isDraft: request.isDraft == true
+                            isDraft: request.isDraft == true,
+                            cohere: speakerOptions
                         )
                         let words = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !words.isEmpty {
@@ -911,7 +920,7 @@ private final class Runtime {
                 let asrPartialHandler: ((String) -> Void)? = streamASR ? { partial in
                     try? emit(Response(id: reqID, stage: "asr_partial", text: partial))
                 } : nil
-                let result = speech.run(
+                let result = try speech.run(
                     recognizer,
                     audio: audio,
                     samples: samples,
@@ -919,10 +928,12 @@ private final class Runtime {
                     vadSpans: vadSpans,
                     allowShortPauseSplit: allowShortPauseSplit,
                     isDraft: request.isDraft == true,
-                    onPartialText: asrPartialHandler
+                    onPartialText: asrPartialHandler,
+                    cohere: request.cohere
                 )
                 text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 language = result.language
+                timedWords = result.words
                 asrLanguages = result.languages
             }
         }
@@ -979,7 +990,7 @@ private final class Runtime {
                         nativeSkippedMT += 1
                     }
                     var response = Response(id: request.id, text: text, language: language, speakerTurns: turns,
-                                            languages: observed.isEmpty ? nil : observed)
+                                            languages: observed.isEmpty ? nil : observed, words: timedWords)
                     let displayTarget = TranslationTarget(request.targetLanguage?.isEmpty == false ? request.targetLanguage! : native)
                     if displayTarget.script != nil {
                         response.displayUnderstood(in: displayTarget)
@@ -996,7 +1007,7 @@ private final class Runtime {
         let finalLanguage: String? = turns.map { $0.allSatisfy { $0.language != nil } && finalASRLanguages.count == 1 ? finalASRLanguages.first : nil } ?? language
         let detected = finalASRLanguages.union(LanguageDetection.names(in: finalText, reported: finalLanguage)).sorted()
         var response = Response(id: request.id, text: finalText, language: finalLanguage, speakerTurns: turns,
-                                languages: detected.isEmpty ? nil : detected)
+                                languages: detected.isEmpty ? nil : detected, words: timedWords)
         guard let requested = requestedRaw,
               !requested.isEmpty, !finalText.isEmpty else { return response }
         guard let destination = validPrimaryDestination else {
@@ -1490,6 +1501,16 @@ enum Worker {
         try output.write(contentsOf: data)
     }
 
+    static func asrDirectory(_ arguments: [String]) -> URL? {
+        if arguments.count == 3, arguments.prefix(2).elementsEqual(["--validate", "asr"]) {
+            return URL(fileURLWithPath: arguments[2], isDirectory: true)
+        }
+        for i in stride(from: 0, to: arguments.count - 1, by: 2) where arguments[i] == "--asr" {
+            return URL(fileURLWithPath: arguments[i + 1], isDirectory: true)
+        }
+        return nil
+    }
+
     static func main() async {
         // Some MLX loaders print status messages. Keep stdout exclusively for the protocol.
         let saved = dup(STDOUT_FILENO)
@@ -1497,6 +1518,13 @@ enum Worker {
         let output = FileHandle(fileDescriptor: saved, closeOnDealloc: true)
         do {
             let arguments = Array(CommandLine.arguments.dropFirst())
+            // MLX selects its default library once, before the first GPU operation.
+            // Keep the existing library for all non-Cohere workers.
+            if let path = asrDirectory(arguments), ASRModelKind.detect(in: path) == .cohere2,
+               let executable = Bundle.main.executableURL {
+                let precise = executable.deletingLastPathComponent().appending(path: "cohere.metallib")
+                if FileManager.default.fileExists(atPath: precise.path) { GPU.metallib = precise }
+            }
             if arguments == ["--supports-text-config"] {
                 var config = Data()
                 while let chunk = try FileHandle.standardInput.read(upToCount: 16_384), !chunk.isEmpty {

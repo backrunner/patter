@@ -68,6 +68,9 @@ enum ModelQuantizer {
             let quantizedWeights: [String: MLXArray]
             let asrKind = ASRModelKind.detect(fromConfigData: configData) ?? .qwen3ASR
             switch asrKind {
+            case .cohere2:
+                // The CTC and word boundary heads must stay in float32.
+                throw QuantizerError.unsupportedModel("Use a pre-quantized Cohere Transcribe 2 MLX checkpoint.")
             case .qwen3ASR:
                 let model = try await Qwen3ASRModel.fromModelDirectory(inputDirectory)
                 MLXNN.quantize(model: model) { path, mod in

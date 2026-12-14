@@ -1,9 +1,11 @@
 import Foundation
+import PatterLanguageKit
 
 /// Interprets Qwen's decoded protocol at the model boundary, before caching or displaying a caption.
 struct ASRTranscript {
     let text: String
     let languages: Set<String>
+    var words: [TimedWord]?
     private let hasUnidentifiedSpeech: Bool
 
     var language: String? { !hasUnidentifiedSpeech && languages.count == 1 ? languages.first : nil }
