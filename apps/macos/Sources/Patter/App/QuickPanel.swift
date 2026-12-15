@@ -26,6 +26,7 @@ final class QuickPanelModel: ObservableObject {
 struct QuickPanelView: View {
     @ObservedObject var state: AppState
     @ObservedObject var reader: ScreenTranslation
+    @ObservedObject var updater: AppUpdater
     @ObservedObject var model: QuickPanelModel
     private var style = CaptionStyle()
     @AppStorage("captionClickThrough") private var clickThrough = false
@@ -35,6 +36,7 @@ struct QuickPanelView: View {
     init(state: AppState, reader: ScreenTranslation, model: QuickPanelModel) {
         self.state = state
         self.reader = reader
+        self.updater = state.updater
         self.model = model
     }
 
@@ -42,6 +44,7 @@ struct QuickPanelView: View {
         VStack(alignment: .leading, spacing: 14) {
             header
             if let issue = state.issue { notice(issue) }
+            updateBanner
             captions
             captionWindow
             screen
@@ -50,6 +53,35 @@ struct QuickPanelView: View {
         }
         .padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 8)
         .frame(width: 320)
+    }
+
+    @ViewBuilder private var updateBanner: some View {
+        switch updater.state {
+        case .ready(let version):
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                Text(l("Update \(version) ready", "更新 \(version) 已就绪"))
+                    .font(.callout).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                Button(l("Restart", "重启更新")) { Task { await updater.install() } }
+                    .controlSize(.small).buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        case .available(let version):
+            Button { model.perform(.open(.updates)) } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                    Text(l("Version \(version) available", "发现新版本 \(version)"))
+                        .font(.callout).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        default:
+            EmptyView()
+        }
     }
 
     // MARK: Header

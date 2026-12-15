@@ -7,10 +7,10 @@ import SwiftUI
 final class AppState: ObservableObject {
     enum Page: String, CaseIterable, Identifiable {
         case sources, transcript, screen
-        case captions, languages, models, connections, privacy
+        case captions, languages, models, connections, privacy, updates
         var id: Self { self }
         static let workspace: [Page] = [.sources, .transcript, .screen]
-        static let settings: [Page] = [.captions, .languages, .models, .connections, .privacy]
+        static let settings: [Page] = [.captions, .languages, .models, .connections, .privacy, .updates]
         var isSettings: Bool { Self.settings.contains(self) }
         var title: String {
             switch self {
@@ -22,6 +22,7 @@ final class AppState: ObservableObject {
             case .models: return l("Models", "模型")
             case .connections: return l("Connections", "连接")
             case .privacy: return l("Privacy", "隐私")
+            case .updates: return l("Updates", "软件更新")
             }
         }
         var icon: String {
@@ -34,6 +35,7 @@ final class AppState: ObservableObject {
             case .models: return "square.stack.3d.up"
             case .connections: return "link"
             case .privacy: return "hand.raised"
+            case .updates: return "arrow.triangle.2.circlepath"
             }
         }
         /// The settings pane shown by ⌘, and the quick panel's Settings entry: the last one the user visited.
@@ -45,6 +47,7 @@ final class AppState: ObservableObject {
     let library = ModelLibrary()
     let pipeline: LivePipeline
     let inferenceHost = InferenceHostController()
+    let updater: AppUpdater
     @Published var remoteConfiguration = (try? RemoteConfiguration.load()) ?? RemoteConfiguration()
     let screenTranslation = ScreenTranslation()
     let archive: TranscriptArchive
@@ -125,6 +128,8 @@ final class AppState: ObservableObject {
 
     init(archive: TranscriptArchive = TranscriptArchive(), transcriptLimit: Int = 10_000,
          pipeline: LivePipeline = LivePipeline(),
+         updater: AppUpdater? = nil,
+         enableUpdater: Bool = false,
          initialPage: Page = .sources,
          chromeLeaseDirectory: URL = BrowserIntegration.support,
          enumerateSources: @escaping @Sendable () throws -> [AudioProcessSource] = { try AudioSourceCatalog.processes() },
@@ -133,6 +138,7 @@ final class AppState: ObservableObject {
         self.page = initialPage
         self.archive = archive
         self.pipeline = pipeline
+        self.updater = updater ?? AppUpdater(enabled: enableUpdater)
         self.chromeLeaseDirectory = chromeLeaseDirectory
         self.enumerateSources = enumerateSources
         self.enumerateInputs = enumerateInputs

@@ -65,6 +65,14 @@ else
     bundle_id="app.patter.mac"
 fi
 
+default_version=$(/usr/libexec/PlistBuddy -c "Print :PatterReleaseVersion" "$root/apps/macos/Resources/Info.plist" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$root/apps/macos/Resources/Info.plist")
+default_build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$root/apps/macos/Resources/Info.plist")
+release_version="${VERSION:-$default_version}"
+short_version="${release_version%%-*}"
+build_number="${BUILD_NUMBER:-$default_build}"
+sign_identity="${SIGN_IDENTITY:-${APPLE_SIGNING_IDENTITY:-${PATTER_SIGN_ID:--}}}"
+
 export CARGO_TARGET_DIR="$root/target" MACOSX_DEPLOYMENT_TARGET=14.2
 
 staging_parent="$root/dist"
@@ -123,6 +131,11 @@ cp apps/macos/Resources/Info.plist "$app/Contents/"
 cp apps/macos/Resources/Assets/Coast.jpg "$app/Contents/Resources/"
 cp -R apps/macos/Resources/*.lproj "$app/Contents/Resources/"
 
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $short_version" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_number" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Delete :PatterReleaseVersion" "$app/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :PatterReleaseVersion string $release_version" "$app/Contents/Info.plist"
+
 if [[ "$dev" -eq 1 ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleName $app_display_name" "$app/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Delete :CFBundleDisplayName" "$app/Contents/Info.plist" 2>/dev/null || true
@@ -140,7 +153,24 @@ iconutil -c icns "$iconset" -o "$app/Contents/Resources/Patter.icns"
 cp packages/MLXRuntime/models.json "$app/Contents/Resources/"
 packages/MLXRuntime/scripts/build-worker.sh "$app/Contents/Helpers"
 
-codesign --force --deep --sign "${PATTER_SIGN_ID:--}" --identifier "$bundle_id" "$app"
+sign_flags=(--force --sign "$sign_identity")
+bundle_sign_flags=(--force --sign "$sign_identity")
+if [[ "$sign_identity" != "-" ]]; then
+    sign_flags+=(--options runtime --timestamp)
+    bundle_sign_flags+=(--timestamp)
+fi
+
+while IFS= read -r -d '' nested; do
+    codesign "${sign_flags[@]}" "$nested"
+done < <(find "$app/Contents/Helpers" -maxdepth 2 \( -name '*.dylib' -o -name '*.framework' \) -print0)
+
+while IFS= read -r -d '' resource_bundle; do
+    codesign "${bundle_sign_flags[@]}" "$resource_bundle"
+done < <(find "$app/Contents/Helpers" -maxdepth 2 \( -type d -name '*.bundle' -o -type f -name '*.metallib' \) -print0)
+
+codesign "${sign_flags[@]}" --identifier "${bundle_id}.host" "$app/Contents/Helpers/patter-host"
+codesign "${sign_flags[@]}" --identifier "${bundle_id}.mlx-worker" "$app/Contents/Helpers/patter-mlx-worker"
+codesign "${sign_flags[@]}" --identifier "$bundle_id" "$app"
 codesign --verify --deep --strict "$app"
 
 destination="$staging_parent/$app_bundle_name"

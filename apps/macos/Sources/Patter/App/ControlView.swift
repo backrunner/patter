@@ -26,7 +26,7 @@ struct ControlView: View {
 
     var body: some View {
         NavigationSplitView {
-            Sidebar(state: state, reader: state.screenTranslation)
+            Sidebar(state: state, reader: state.screenTranslation, updater: state.updater)
                 .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
         } detail: {
             Group {
@@ -39,6 +39,7 @@ struct ControlView: View {
                 case .models: ModelManagementView(library: state.library, running: state.running)
                 case .connections: ConnectionSettingsView(state: state)
                 case .privacy: PrivacySettingsView(state: state)
+                case .updates: UpdateSettingsView(updater: state.updater)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -59,6 +60,7 @@ struct ControlView: View {
 private struct Sidebar: View {
     @ObservedObject var state: AppState
     @ObservedObject var reader: ScreenTranslation
+    @ObservedObject var updater: AppUpdater
 
     var body: some View {
         List(selection: $state.page) {
@@ -78,6 +80,9 @@ private struct Sidebar: View {
             if activity(page) {
                 Circle().fill(.green).frame(width: 7, height: 7)
                     .accessibilityLabel(l("Active", "进行中"))
+            } else if page == .updates && updater.state.hasPendingUpdate {
+                Circle().fill(Color.accentColor).frame(width: 7, height: 7)
+                    .accessibilityLabel(l("Update available", "有可用更新"))
             }
         }.tag(page)
     }

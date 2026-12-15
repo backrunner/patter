@@ -98,11 +98,14 @@ open dist/Patter.app
 # Build & install development bundle into /Applications/Patter (Dev).app
 ./scripts/build-dev
 
+# Build & verify an ad-hoc arm64 DMG installer into dist/
+SIGN_IDENTITY=- make package-dmg
+
 # Clean all Rust, Swift, Xcode, and dist build artifacts
 ./scripts/clean
 ```
 
-> Development bundles use ad hoc signing by default (override with `PATTER_SIGN_ID`).
+> Development bundles use ad hoc signing by default (override with `PATTER_SIGN_ID`). For signed/notarized GitHub Releases, Homebrew Tap syncing, and in-app automatic updates, see [macOS DMG Release Pipeline](docs/macos-release.md) and [Automatic Updates](docs/auto-updates.md).
 
 ### Quick Workflow
 
@@ -118,6 +121,10 @@ open dist/Patter.app
 2. Click **Reveal in Finder** to locate the bundled MV3 extension folder.
 3. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select that folder.
 4. Use the toolbar popup on any tab to start tab captions, show bilingual webpage translation, replace page text, or restore the original page.
+
+Bilingual mode adds the translation below each original passage as you scroll, including headings, lists, tables and newly loaded paragraphs. Inline code and key names appear verbatim in translations. It reads the tab’s top-level document and skips forms, editors, code blocks, navigation, hidden content and translation opt-outs.
+
+When a player enables its standard captions or subtitles, Patter hides its own inline or fullscreen captions and continues transcribing and translating. Turn off the player’s CC to resume Patter captions. For custom players, cross-origin embeds or burned-in subtitles, uncheck **Show Patter captions on this page** in the popup. Capturing the entire Chrome process from the desktop app and capturing tab audio from the extension are mutually exclusive.
 
 ### Screen & Selection Shortcuts
 
@@ -195,14 +202,14 @@ flowchart LR
 
 | Path | Language | Responsibility |
 | :--- | :--- | :--- |
-| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | Organized by domain (`App`, `Captions`, `Inference`, `Models`, `Screen`, `Browser`, `Transcript`, `Settings`, `Benchmarks`) |
+| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | Organized by domain (`App`, `Captions`, `Inference`, `Models`, `Screen`, `Browser`, `Transcript`, `Settings`, `Updates`, `Benchmarks`) |
 | [`packages/CaptureKit`](packages/CaptureKit) | Swift + Core Audio | Process audio enumeration, hardware/virtual audio inputs, private Core Audio taps, bounded ring buffers |
 | [`packages/LanguageKit`](packages/LanguageKit) | Swift | Target language normalization, Simplified/Traditional Chinese conversion, skip-translation logic |
 | [`packages/MLXRuntime`](packages/MLXRuntime) | Swift + MLX | Isolated `patter-mlx-worker` (`Core`, `ASR`, `Translation`, `Audio`), `models.json`, and worker scripts |
 | [`crates/patter-core`](crates/patter-core) | Rust | C-ABI core engine: session state machine, source policy, segmentation, scheduling |
 | [`crates/patter-host`](crates/patter-host) | Rust | TLS/HTTP LAN inference host with one-time pairing and OpenAI-compatible routes |
 | [`extensions/chrome`](extensions/chrome) | JavaScript (MV3) | Chrome tab audio capture, webpage DOM segmenter, and native messaging bridge |
-| [`scripts`](scripts) | Shell / Swift | App bundler (`build-app`), Dev installer (`build-dev`), artifact cleaner (`clean`), and icon renderer (`render-icon`) |
+| [`scripts`](scripts) | Shell / Swift / Python | App bundler (`build-app`), Dev installer (`build-dev`), release/notarization/DMG pipeline (`release/`), artifact cleaner (`clean`), and icon renderer (`render-icon`) |
 | [`bench`](bench) | Python / Swift | Categorized benchmarks (`audio/`, `translation/`, `session/`, `ui/`, `lib/`) |
 
 ---

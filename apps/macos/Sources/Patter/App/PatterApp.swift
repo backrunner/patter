@@ -113,7 +113,15 @@ struct PatterMain {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
-    private let state = AppState()
+    private let state: AppState
+
+    override init() {
+        let isInstallerMode = CommandLine.arguments.contains("--install-update")
+            || CommandLine.arguments.contains("--install")
+            || AppInstaller.isRunningFromDiskImage(Bundle.main.bundleURL)
+        self.state = AppState(enableUpdater: !isInstallerMode)
+        super.init()
+    }
     private(set) var statusItem: NSStatusItem!
     private let quickPanel = QuickPanelModel()
     private lazy var popover: NSPopover = {
@@ -147,8 +155,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if CommandLine.arguments.contains("--install-update") {
+            Task { await AppInstaller.installPreparedUpdate() }
+            return
+        }
+        if AppInstaller.isRunningFromDiskImage(Bundle.main.bundleURL) || CommandLine.arguments.contains("--install") {
+            Task { await AppInstaller.installFromDiskImage() }
+            return
+        }
         let mainMenu = NSMenu()
         let appMenu = NSMenu()
+        appMenu.addItem(withTitle: l("Check for Updates…", "检查更新…"), action: #selector(checkForUpdates), keyEquivalent: "").target = self
         appMenu.addItem(withTitle: l("Settings…", "设置…"), action: #selector(showSettings), keyEquivalent: ",").target = self
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: l("Quit Patter", "退出 Patter"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -245,6 +262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if state.screenTranslation.busy || !state.screenTranslation.lines.isEmpty {
             menu.addItem(withTitle: l("Dismiss screen translation", "关闭屏幕翻译"), action: #selector(stopScreen), keyEquivalent: "").target = self
         }
+        menu.addItem(withTitle: l("Check for Updates…", "检查更新…"), action: #selector(checkForUpdates), keyEquivalent: "").target = self
         menu.addItem(withTitle: l("Settings…", "设置…"), action: #selector(showSettings), keyEquivalent: ",").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: l("Quit Patter", "退出 Patter"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -379,6 +397,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         showControls()
     }
 
+    @objc private func checkForUpdates() {
+        state.page = .updates
+        showControls()
+        state.updater.check(manual: true)
+    }
+
     @objc private func showSources() {
         state.page = .sources
         showControls()
@@ -474,6 +498,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        state.updater.shutdown()
+        state.inferenceHost.stop()
         BrowserIntegration.stopSessions()
         catalogTimer?.invalidate()
         screenShortcuts.invalidate()

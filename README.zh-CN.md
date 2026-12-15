@@ -98,11 +98,14 @@ open dist/Patter.app
 # 构建开发版并安装至 /Applications/Patter (Dev).app
 ./scripts/build-dev
 
+# 构建并验证本地 ad-hoc 签名的 arm64 DMG 安装包至 dist/
+SIGN_IDENTITY=- make package-dmg
+
 # 清理工作区全部 Rust / Swift / Xcode / dist 构建产物
 ./scripts/clean
 ```
 
-> 开发包默认采用 ad hoc 签名（可通过环境变量 `PATTER_SIGN_ID` 指定签名身份）。
+> 开发包默认采用 ad hoc 签名（可通过环境变量 `PATTER_SIGN_ID` 指定签名身份）。关于签名公证发布、Homebrew Tap 同步与应用内自动更新，参见 [macOS DMG 发布管线](docs/macos-release.md) 与 [自动更新说明](docs/auto-updates.md)。
 
 ### 使用流程
 
@@ -118,6 +121,10 @@ open dist/Patter.app
 2. 点击「在访达中显示」打开随应用打包的 MV3 扩展目录。
 3. 在 Chrome 地址栏打开 `chrome://extensions`，启用右上角「开发者模式」，点击「加载未打包的扩展程序」并选择该目录。
 4. 点击工具栏中的 Patter 图标，即可为当前标签页开启字幕，或进行网页双语对照、译文替换与恢复原文。
+
+「双语」会把译文放在原段下方，随滚动翻译正文、标题、列表和表格，也会处理新加载的段落。行内代码和按键名在译文中原样保留。表单、编辑器、代码块、导航、免译及隐藏内容会跳过。网页翻译只读取当前标签页的顶层文档。
+
+视频播放器开启标准 CC 字幕时，Patter 会收起自己的页内或全屏字幕，听写和翻译继续。关闭播放器 CC 后，Patter 字幕会自动恢复。对于自行绘制字幕、跨域嵌入或视频自带硬字幕的播放器，可在扩展里取消「在本页显示 Patter 字幕」。桌面端的整个 Chrome 进程采集与扩展的标签页音频采集互斥。
 
 ### 屏幕与划词翻译快捷键
 
@@ -195,14 +202,14 @@ flowchart LR
 
 | 路径 | 技术栈 | 职责 |
 | :--- | :--- | :--- |
-| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | 按职责分模块组织（`App`、`Captions`、`Inference`、`Models`、`Screen`、`Browser`、`Transcript`、`Settings`、`Benchmarks`） |
+| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | 按职责分模块组织（`App`、`Captions`、`Inference`、`Models`、`Screen`、`Browser`、`Transcript`、`Settings`、`Updates`、`Benchmarks`） |
 | [`packages/CaptureKit`](packages/CaptureKit) | Swift + Core Audio | 音频进程枚举、硬件/虚拟音频输入、私有 Core Audio tap 与有界环形缓冲 |
 | [`packages/LanguageKit`](packages/LanguageKit) | Swift | 目标语种规范化、简繁字形转换、已懂语种跳译决策 |
 | [`packages/MLXRuntime`](packages/MLXRuntime) | Swift + MLX | 独立 `patter-mlx-worker`（`Core`、`ASR`、`Translation`、`Audio`）、`models.json` 与构建/安装脚本 |
 | [`crates/patter-core`](crates/patter-core) | Rust | C ABI 核心引擎：会话状态机、来源策略、分段与调度 |
 | [`crates/patter-host`](crates/patter-host) | Rust | 基于 TLS/HTTP 的局域网推理主机、一次性配对与 OpenAI 兼容接口 |
 | [`extensions/chrome`](extensions/chrome) | JavaScript (MV3) | Chrome 标签页音频捕获、网页正文分段与 Native Messaging 桥接 |
-| [`scripts`](scripts) | Shell / Swift | 应用打包脚本（`build-app`）、开发版安装脚本（`build-dev`）、产物清理（`clean`）与图标渲染器（`render-icon`） |
+| [`scripts`](scripts) | Shell / Swift / Python | 应用打包脚本（`build-app`）、开发版安装脚本（`build-dev`）、发布/公证/DMG 管线（`release/`）、产物清理（`clean`）与图标渲染器（`render-icon`） |
 | [`bench`](bench) | Python / Swift | 分类基准与测试套件（`audio/`、`translation/`、`session/`、`ui/`、`lib/`） |
 
 ---
