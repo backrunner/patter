@@ -58,8 +58,12 @@ final class ScreenTranslationTests: XCTestCase {
             var reference = [CGRect]()
             for (i, entry) in sentences.enumerated() {
                 let position = CGPoint(x: dark ? 225 : 50, y: height - 80 - 130 * i)
+                // Render kanji and kana in the same Japanese face regardless of the runner's locale.
+                let font = entry.0 == "ja-JP"
+                    ? try XCTUnwrap(NSFont(name: "HiraginoSans-W4", size: fontSize))
+                    : NSFont.systemFont(ofSize: fontSize)
                 let string = NSAttributedString(string: entry.1, attributes: [
-                    .font: NSFont.systemFont(ofSize: fontSize), .foregroundColor: dark ? NSColor.white : NSColor.black])
+                    .font: font, .foregroundColor: dark ? NSColor.white : NSColor.black])
                 let line = CTLineCreateWithAttributedString(string)
                 context.textPosition = position
                 CTLineDraw(line, context)
