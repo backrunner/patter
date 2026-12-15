@@ -104,10 +104,14 @@ struct AppearanceSettingsView: View {
 /// A miniature of the floating window over a landscape, drawn with the same
 /// metrics as `CaptionView` so it matches what appears on screen.
 struct CaptionPreview: View {
-    var height: CGFloat = 150
+    let height: CGFloat
     private var style = CaptionStyle()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private static let landscape = Bundle.main.url(forResource: "Coast", withExtension: "jpg").flatMap(NSImage.init(contentsOf:))
+
+    init(height: CGFloat = 150) {
+        self.height = height
+    }
 
     var body: some View {
         // At large type sizes the pinned preview must still leave room for the controls.

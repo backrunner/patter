@@ -13,6 +13,10 @@ struct CaptionView: View {
     @Environment(\.displayScale) private var scale
     private var style = CaptionStyle()
 
+    init(state: AppState) {
+        self.state = state
+    }
+
     var body: some View {
         let allIDs = state.active.keys.sorted()
         let ids: [UInt64] = if let focused = state.focused {

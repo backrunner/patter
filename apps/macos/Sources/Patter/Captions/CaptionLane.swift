@@ -93,10 +93,17 @@ struct CaptionLane: View {
     let source: String
     let lines: [Line]
     let metrics: CaptionMetrics
-    var singleLine = false
+    let singleLine: Bool
     private var style = CaptionStyle()
     private var ink: Color { style.light ? .black : .white }
     private var alignment: Alignment { style.centered ? .center : .leading }
+
+    init(source: String, lines: [Line], metrics: CaptionMetrics, singleLine: Bool = false) {
+        self.source = source
+        self.lines = lines
+        self.metrics = metrics
+        self.singleLine = singleLine
+    }
 
     var body: some View {
         GeometryReader { proxy in
