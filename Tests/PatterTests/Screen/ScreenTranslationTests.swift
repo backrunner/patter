@@ -51,8 +51,11 @@ final class ScreenTranslationTests: XCTestCase {
         let width = 1200, height = 130 * sentences.count
         var overlaps = [CGFloat]()
         for (dark, fontSize) in [(false, CGFloat(42)), (true, CGFloat(25))] {
-            let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+            // Exercise standard and Retina captures while keeping comparisons in points.
+            let scale = dark ? 2 : 1
+            let context = try XCTUnwrap(CGContext(data: nil, width: width * scale, height: height * scale, bitsPerComponent: 8,
                 bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
             context.setFillColor(gray: dark ? 0.08 : 0.98, alpha: 1)
             context.fill(CGRect(x: 0, y: 0, width: width, height: height))
             var reference = [CGRect]()
@@ -73,7 +76,7 @@ final class ScreenTranslationTests: XCTestCase {
             XCTAssertEqual(predictions.count, sentences.count)
             for (i, line) in predictions.prefix(sentences.count).enumerated() {
                 func normalized(_ s: String) -> String { String(s.filter { $0.isLetter || $0.isNumber }) }
-                XCTAssertEqual(normalized(line.text), normalized(sentences[i].1), line.text)
+                XCTAssertEqual(normalized(line.text), normalized(sentences[i].1), "\(sentences[i].0) \(fontSize)pt @\(scale)x: \(line.text)")
                 let predicted = line.bounds.applying(CGAffineTransform(scaleX: CGFloat(width), y: CGFloat(height)))
                 let expected = reference[i], intersection = predicted.intersection(expected)
                 let area = intersection.width * intersection.height
