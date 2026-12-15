@@ -134,8 +134,6 @@ jobs:
           cargo test --workspace --locked
           cargo build -p patter-core --locked
           swift test --package-path packages/CaptureKit
-          # Include the multilingual Vision fixtures in the hosted runner's preferred languages.
-          defaults write -g AppleLanguages -array en-US ja-JP zh-Hans ar-SA
           swift test -Xlinker -L"$PWD/target/debug"
           python3 -m unittest discover -s Tests/PackagingTests -v
 
