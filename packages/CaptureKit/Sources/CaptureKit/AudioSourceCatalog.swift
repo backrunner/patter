@@ -2,6 +2,15 @@ import AppKit
 import CAudioBuffer
 import CoreAudio
 
+/// The app a process plays for. Browsers and many players emit sound from a nested helper.
+public struct AudioApplication: Hashable, Sendable {
+    public let bundleID: String
+    public let name: String
+    /// The app's declared `LSApplicationCategoryType`.
+    public var category: String?
+    public var path = ""
+}
+
 public struct AudioProcessSource: Identifiable, Hashable, Sendable {
     public let objectID: AudioObjectID
     public let pid: Int32
@@ -9,6 +18,8 @@ public struct AudioProcessSource: Identifiable, Hashable, Sendable {
     public let bundleID: String
     public let name: String
     public let isRunningOutput: Bool
+    public var isRunningInput = false
+    public var application: AudioApplication?
     public var id: AudioObjectID { objectID }
 
     func matchesIdentity(pid: Int32, start: UInt64, bundle: String) -> Bool {
@@ -71,7 +82,20 @@ func property<T>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelecto
 }
 
 public enum AudioSourceCatalog {
+    private static let lock = NSLock()
+    /// The previous catalog by process. An app keeps its name and category while it runs.
+    private static var known: [pid_t: AudioProcessSource] = [:]
+
     public static func processes() throws -> [AudioProcessSource] {
+        let sources = try processObjects().compactMap { try? source($0) }
+        lock.withLock { known = Dictionary(sources.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first }) }
+        return sources.sorted {
+            if $0.isRunningOutput != $1.isRunningOutput { return $0.isRunningOutput }
+            return ($0.name, $0.pid) < ($1.name, $1.pid)
+        }
+    }
+
+    static func processObjects() throws -> [AudioObjectID] {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var key = address(kAudioHardwarePropertyProcessObjectList)
         // The process list can grow between the size query and the data query.
@@ -85,12 +109,7 @@ public enum AudioSourceCatalog {
             }
             if status == kAudioHardwareBadPropertySizeError && attempt < 2 { continue }
             try checked(status, "Listing audio processes", "枚举音频进程")
-            return ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size)
-                .compactMap { try? source($0) }
-                .sorted {
-                    if $0.isRunningOutput != $1.isRunningOutput { return $0.isRunningOutput }
-                    return ($0.name, $0.pid) < ($1.name, $1.pid)
-                }
+            return Array(ids.prefix(Int(size) / MemoryLayout<AudioObjectID>.size))
         }
         throw AudioCaptureError.sourceChanged
     }
@@ -101,11 +120,15 @@ public enum AudioSourceCatalog {
         let birth = PatterProcessStart(pid)
         guard birth != 0 else { throw AudioCaptureError.sourceChanged }
         let bundle = try bundleID(object)
-        let active = try property(object, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0))
-        let application = NSRunningApplication(processIdentifier: pid)
-        let name = application?.localizedName ?? (bundle.isEmpty ? "PID \(pid)" : bundle)
-        return AudioProcessSource(objectID: object, pid: pid, processStart: birth,
-                                  bundleID: bundle, name: name, isRunningOutput: active != 0)
+        let output = try property(object, kAudioProcessPropertyIsRunningOutput, initial: UInt32(0))
+        let input = (try? property(object, kAudioProcessPropertyIsRunningInput, initial: UInt32(0))) ?? 0
+        let previous = lock.withLock { known[pid] }
+        let owner = (previous?.processStart == birth ? previous?.application : nil) ?? application(of: pid, started: birth)
+        // A helper is either unnamed or named after its job. Show the app people know.
+        let name = owner?.name ?? NSRunningApplication(processIdentifier: pid)?.localizedName
+            ?? (bundle.isEmpty ? "PID \(pid)" : bundle)
+        return AudioProcessSource(objectID: object, pid: pid, processStart: birth, bundleID: bundle, name: name,
+                                  isRunningOutput: output != 0, isRunningInput: input != 0, application: owner)
     }
 
     static func bundleID(_ object: AudioObjectID) throws -> String {

@@ -18,7 +18,7 @@ struct CaptionView: View {
     }
 
     var body: some View {
-        let allIDs = state.active.keys.sorted()
+        let allIDs = state.captionLanes
         let ids: [UInt64] = if let focused = state.focused {
             [focused]
         } else if style.maxSources > 0 {
@@ -76,6 +76,9 @@ struct CaptionView: View {
                 ForEach(CaptionLayout.allCases) { Text($0.title).tag($0) }
             }
             Button(l("Stop captions", "停止字幕")) { state.stopAll() }
+            ForEach(state.automaticApplications, id: \.bundleID) { app in
+                Button(l("Never start for \(app.name)", "不再为“\(app.name)”自动开始")) { state.setAutomaticRule(.never, for: app.bundleID) }
+            }
         }
     }
 

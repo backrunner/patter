@@ -124,7 +124,7 @@ final class BrowserNativeHost {
                 switch m.type {
                 case "startAudio":
                     if s.lease == nil {
-                        sessions[m.session]?.lease = try BrowserCaptureLease.acquireTab()
+                        sessions[m.session]?.lease = try BrowserCaptureLease.claimTab()
                         if s.captureStart == nil {
                             sessions[m.session]?.captureStart = UInt64(Date().timeIntervalSince1970 * 1_000_000_000)
                         }

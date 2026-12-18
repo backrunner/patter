@@ -209,22 +209,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         observers.append(NotificationCenter.default.addObserver(forName: ScreenShortcuts.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.applyScreenShortcuts() }
         })
+        state.$automaticCaptions.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.updateStatusGlyph()
+        }.store(in: &activityObservers)
+        DistributedNotificationCenter.default().publisher(for: BrowserIntegration.tabRequestNotification)
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.state.yieldChrome() }.store(in: &activityObservers)
         state.onActivity = { [weak self] active in self?.activity(active) }
         state.onCaption = { [weak self] in self?.captionChanged() }
         state.$page.sink { [weak self] page in self?.refreshVisibleCatalog(page) }.store(in: &activityObservers)
         let work = NSWorkspace.shared.notificationCenter
         for notice in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             observers.append(work.addObserver(forName: notice, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.state.stopAll(); self?.state.screenTranslation.stop() }
+                MainActor.assumeIsolated { self?.state.suspendCapture(); self?.state.screenTranslation.stop() }
             })
         }
         observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.state.stopAll(); self?.state.screenTranslation.stop() }
+            MainActor.assumeIsolated { self?.state.suspendCapture(); self?.state.screenTranslation.stop() }
         })
+        for notice in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            observers.append(work.addObserver(forName: notice, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.resumeAutomaticCaptions() }
+            })
+        }
+        observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.state.resumeAutomaticCaptions() }
+        })
+        resumeAutomaticCaptions()
         if !UserDefaults.standard.bool(forKey: "openedBefore") || CommandLine.arguments.contains("--show-controls") {
             showControls()
             UserDefaults.standard.set(true, forKey: "openedBefore")
         }
+    }
+
+    /// A Mac that wakes to its lock screen waits for the unlock instead.
+    private func resumeAutomaticCaptions() {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        guard session?["CGSSessionScreenIsLocked"] as? Bool != true, session?[kCGSessionOnConsoleKey] as? Bool != false else { return }
+        state.resumeAutomaticCaptions()
     }
 
     func configureStatusItem() {
@@ -248,7 +269,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if state.running || state.screenTranslation.busy || BrowserCaptureLease.hasOpenSessions {
             menu.addItem(withTitle: l("Stop all capture", "停止全部采集"), action: #selector(stop), keyEquivalent: "").target = self
         }
-        if !state.active.isEmpty {
+        let automatic = menu.addItem(withTitle: l("Automatic captions", "自动字幕"), action: #selector(toggleAutomaticCaptions), keyEquivalent: "")
+        automatic.target = self
+        automatic.state = state.automaticCaptions ? .on : .off
+        if !state.captionLanes.isEmpty || transcriptOnly {
             let title = transcriptOnly || overlay?.isVisible == false ? l("Show floating captions", "显示字幕浮窗") : l("Show transcript only", "仅在转写记录中显示")
             menu.addItem(withTitle: title, action: #selector(toggleFloatingCaptions), keyEquivalent: "").target = self
         }
@@ -306,13 +330,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             state.page = page
             showControls()
         case .startCaptions:
-            let page = state.page
-            state.start()
-            // Missing models switch to the Models pane; show it there.
-            if state.page != page {
-                closeQuickPanel()
-                showControls()
-            }
+            showingMissingModels { state.start() }
+        case .automaticCaptions(let enabled):
+            showingMissingModels { state.setAutomaticCaptions(enabled) }
         case .floatingCaptions(let visible):
             setFloatingCaptions(visible)
         case .translate(let request):
@@ -334,7 +354,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 
+    /// Missing models switch to the Models pane; show it there.
+    private func showingMissingModels(_ action: () -> Void) {
+        let page = state.page
+        action()
+        guard state.page != page else { return }
+        closeQuickPanel()
+        showControls()
+    }
+
     @objc private func stop() { state.stopAll(); state.screenTranslation.stop() }
+    @objc private func toggleAutomaticCaptions() { perform(.automaticCaptions(!state.automaticCaptions)) }
     @objc private func showTranscript() { state.page = .transcript; showControls() }
     @objc private func restoreCaptionClicks() {
         UserDefaults.standard.set(false, forKey: "captionClickThrough")
@@ -356,8 +386,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
     private func captionChanged() {
         guard !transcriptOnly, let overlay else { return }
-        if !overlay.isVisible { overlay.orderFrontRegardless() }
         silenceTimer?.invalidate()
+        guard !state.captionLanes.isEmpty else { overlay.orderOut(nil); return }
+        if !overlay.isVisible { overlay.orderFrontRegardless() }
         guard idleSeconds > 0 else { return }
         silenceTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(idleSeconds), repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.overlay?.orderOut(nil) }
@@ -444,6 +475,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             if state.monitoringSystem && state.active.isEmpty {
                 activities.append(l("Waiting for audio", "正在等待音频"))
             } else if state.running { activities.append(l("Captions", "实时字幕")) }
+            else if state.automaticCaptions { activities.append(l("Automatic captions on", "自动字幕已开启")) }
             if screen { activities.append(l("Screen translation", "屏幕翻译")) }
             if browserActive { activities.append(l("Chrome", "Chrome")) }
             button.toolTip = (["Patter"] + activities).joined(separator: " · ")

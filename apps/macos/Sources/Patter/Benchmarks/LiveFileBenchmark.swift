@@ -184,6 +184,9 @@ private final class BenchmarkSession {
         case .issue(let error), .sessionFailure(let error):
             problem = error
             record("error", ["message": error])
+        case .interrupted(_, let name, let error):
+            problem = name + " · " + error.localizedDescription
+            record("error", ["message": problem ?? ""])
         case .emptyFinal: break
         case .powerMode(let mode): record("power_mode", ["mode": mode.rawValue])
         }

@@ -31,6 +31,7 @@ Patter is a native macOS menu bar application built with **Swift**, **Rust**, an
 ## Key Features
 
 - **Multi-Source Live Captions** — Capture one or more audio-producing apps independently via per-process Core Audio taps, follow system audio with pre-capture privacy exclusion rules, transcribe local audio files at 1× speed (no audio capture permission needed), or isolate individual Chrome tabs.
+- **Automatic Captions** — One switch starts captions when a video or call plays and stops them after it ends. There is no app list to maintain: a playing video keeps the display awake, and a call opens the microphone.
 - **Channel & Speaker Awareness** — Split stereo app audio into independent Left/Right speakers, open 2–8 channel interview recordings as per-channel speaker tracks, or enable optional **Sortformer** 4-speaker diarization with overlap markers.
 - **Smart Bilingual & Code-Switching Support** — Per-source language detection keeps mixed-language utterances intact, lets you choose Simplified or Traditional Chinese output, supports **Original Only** mode, and skips translating languages you mark as already understood.
 - **Customizable Floating Overlay & Transcripts** — Preview layout, font, size, line count, tint, and opacity live. Supports position locking, click-through mode, auto-hide on silence, right-click source focus, full searchable transcripts, and export to **TXT**, **SRT**, and **WebVTT**.
@@ -110,10 +111,19 @@ SIGN_IDENTITY=- make package-dmg
 ### Quick Workflow
 
 1. **Download Models** — Open **Settings → Models** and download a transcription (ASR) model; add a translation (MT) model when you want bilingual or translated output.
-2. **Choose Audio Sources** — Select one or more playing apps, toggle **System Audio** (respecting your exclusion list in **Settings → Privacy**), or open a local audio file.
-3. **Start Captions** — Pick a target language (or **Original Only**) and click **Start Captions**.
-   - **Left-click** the menu bar icon for the quick panel (start/stop, system audio, language, layout, font size, click-through, lock position, screen translation, transcripts, settings `⌘,`).
-   - **Right-click / Control-click** the menu bar icon for the classic menu (transcript window, screen translation, restore overlay pointer interaction, stop all capture).
+2. **Choose Audio Sources** — Turn on **Automatic Captions** to caption whichever video or call plays next, or select one or more playing apps, toggle **System Audio** (respecting your exclusion list in **Settings → Privacy**), or open a local audio file.
+3. **Start Captions** — Pick a target language (or **Original Only**) and click **Start Captions**. Automatic captions need no click.
+   - **Left-click** the menu bar icon for the quick panel (automatic captions, start/stop, system audio, language, layout, font size, click-through, lock position, screen translation, transcripts, settings `⌘,`).
+   - **Right-click / Control-click** the menu bar icon for the classic menu (automatic captions, transcript window, screen translation, restore overlay pointer interaction, stop all capture).
+
+### Automatic Captions
+
+Turn on **Automatic captions** in the quick panel, in **Sources**, or in the menu bar icon's right-click menu. While Patter is running, captions follow what plays:
+
+- **Videos and calls start them, in browsers, players and meeting apps.** A video counts when it keeps the display awake. A call counts when the app also uses the microphone. Nothing covers the screen until there are words to show. FaceTime calls are not recognized, because a macOS service plays their sound.
+- **A pause of up to 30 seconds keeps them.** After that, they end by themselves.
+- **Stop applies to what is playing now.** The next video or call starts captions again. To caption other sound that is already playing, click **Start Captions** with no source selected.
+- **Music, games and sound without a video do not start them.** For an app such as a podcast player, add it under **Sources** and captions start whenever it plays sound. Choose **Never** to leave an app out. Apps excluded under **Settings → Privacy** are never captured.
 
 ### Chrome Extension
 
@@ -124,7 +134,7 @@ SIGN_IDENTITY=- make package-dmg
 
 Bilingual mode adds the translation below each original passage as you scroll, including headings, lists, tables and newly loaded paragraphs. Inline code and key names appear verbatim in translations. It reads the tab’s top-level document and skips forms, editors, code blocks, navigation, hidden content and translation opt-outs.
 
-When a player enables its standard captions or subtitles, Patter hides its own inline or fullscreen captions and continues transcribing and translating. Turn off the player’s CC to resume Patter captions. For custom players, cross-origin embeds or burned-in subtitles, uncheck **Show Patter captions on this page** in the popup. Capturing the entire Chrome process from the desktop app and capturing tab audio from the extension are mutually exclusive.
+When a player enables its standard captions or subtitles, Patter hides its own inline or fullscreen captions and continues transcribing and translating. Turn off the player’s CC to resume Patter captions. For custom players, cross-origin embeds or burned-in subtitles, uncheck **Show Patter captions on this page** in the popup. Capturing the entire Chrome process from the desktop app and capturing tab audio from the extension are mutually exclusive. Starting captions in a tab takes over from an automatic capture of Chrome.
 
 ### Screen & Selection Shortcuts
 

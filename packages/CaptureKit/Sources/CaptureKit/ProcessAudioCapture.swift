@@ -55,13 +55,9 @@ private final class HALResources {
     var ioProc: AudioDeviceIOProcID?
     var ring: OpaquePointer?
     var started = false
-    var listeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
+    var listeners: [PropertyListener] = []
 
-    func release(on queue: DispatchQueue, watchQueue: DispatchQueue) {
-        for (object, key, listener) in listeners {
-            var key = key
-            AudioObjectRemovePropertyListenerBlock(object, &key, watchQueue, listener)
-        }
+    func release(on queue: DispatchQueue) {
         listeners.removeAll()
         if started {
             AudioDeviceStop(aggregate, ioProc)
@@ -90,7 +86,7 @@ private final class HALResources {
         }
         // A live HAL callback still owns its context if both detach calls failed.
         if aggregate != 0 || tap != 0 {
-            queue.asyncAfter(deadline: .now() + 5) { self.release(on: queue, watchQueue: watchQueue) }
+            queue.asyncAfter(deadline: .now() + 5) { self.release(on: queue) }
         }
     }
 }
@@ -98,7 +94,6 @@ private final class HALResources {
 /// Owns one private positive-selection tap. The hardware callback only accesses the C ring.
 public final class ProcessAudioCapture: @unchecked Sendable {
     private let lock = NSLock()
-    private let watchQueue = DispatchQueue(label: "Patter.audio-source-events")
     private let validationQueue = DispatchQueue(label: "Patter.validate-source")
     private var hardware: HALResources?
     private let sources: [AudioProcessSource]
@@ -218,15 +213,12 @@ public final class ProcessAudioCapture: @unchecked Sendable {
     }
 
     private func observe(_ hardware: HALResources, _ object: AudioObjectID, _ selector: AudioObjectPropertySelector) throws {
-        var key = address(selector)
-        // Removing a HAL listener can synchronize with its delivery queue. Do not
-        // acquire the teardown lock while running on that queue.
+        // Removing a HAL listener can synchronize with its delivery. Do not
+        // acquire the teardown lock while running on that thread.
         let validation = validationQueue
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+        hardware.listeners.append(try PropertyListener(object, address(selector)) { [weak self] in
             validation.async { [weak self] in self?.checkChange(selector) }
-        }
-        try checked(AudioObjectAddPropertyListenerBlock(object, &key, watchQueue, listener), "Observing audio source changes", "监听音频来源变化")
-        hardware.listeners.append((object, key, listener))
+        })
     }
 
     private func checkChange(_ selector: AudioObjectPropertySelector) {
@@ -333,8 +325,7 @@ public final class ProcessAudioCapture: @unchecked Sendable {
         }
         self.hardware = nil
         let queue = validationQueue
-        let notifications = watchQueue
-        queue.async { hardware.release(on: queue, watchQueue: notifications) }
+        queue.async { hardware.release(on: queue) }
     }
 
     deinit { teardown() }

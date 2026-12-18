@@ -1,34 +1,61 @@
+import AppKit
 import CAudioBuffer
-import Darwin
-import Foundation
 
 extension AudioSourceCatalog {
     /// Resolve the owning bundle from this process incarnation's actual executable.
     /// An unattributable daemon/standalone process cannot enter the system selection.
     public static func policyIdentity(_ source: AudioProcessSource) -> String? {
-        owningBundleIdentifier(of: source.pid, started: source.processStart)
+        source.application?.bundleID ?? owningBundle(of: source.pid, started: source.processStart)?.bundleIdentifier
     }
 
-    /// Resolve a PID supplied by a window server snapshot. Verify the process
+    /// Resolve a PID supplied by a window server or power snapshot. Verify the process
     /// incarnation on both sides of the executable and bundle lookup.
     public static func owningBundleIdentifier(of pid: pid_t) -> String? {
         guard pid > 0 else { return nil }
-        return owningBundleIdentifier(of: pid, started: PatterProcessStart(pid))
+        return owningBundle(of: pid, started: PatterProcessStart(pid))?.bundleIdentifier
     }
 
-    private static func owningBundleIdentifier(of pid: pid_t, started: UInt64) -> String? {
-        guard pid > 0, started != 0, PatterProcessStart(pid) == started else { return nil }
+    static func application(of pid: pid_t, started: UInt64) -> AudioApplication? {
+        guard let bundle = owningBundle(of: pid, started: started), let id = bundle.bundleIdentifier else { return nil }
+        // Only the running app knows the name people see. Its helpers know their own job.
+        let running = [pid, PatterResponsibleProcess(pid)].lazy
+            .compactMap { NSRunningApplication(processIdentifier: $0) }.first { $0.bundleIdentifier == id }
+        let name = running?.localizedName
+            ?? ["CFBundleDisplayName", "CFBundleName"].lazy
+                .compactMap { bundle.object(forInfoDictionaryKey: $0) as? String }.first { !$0.isEmpty }
+            ?? bundle.bundleURL.deletingPathExtension().lastPathComponent
+        return AudioApplication(bundleID: id, name: name,
+                                category: bundle.infoDictionary?["LSApplicationCategoryType"] as? String,
+                                path: bundle.bundlePath)
+    }
+
+    private static func owningBundle(of pid: pid_t, started: UInt64) -> Bundle? {
+        guard pid > 0, started != 0, PatterProcessStart(pid) == started, let executable = executable(of: pid) else { return nil }
+        var app = outerApplication(containing: executable)
+        if app == nil, isWebKitService(executable) {
+            // Safari and every embedded web view play through a shared system service.
+            // Only macOS knows which app each copy works for.
+            app = self.executable(of: PatterResponsibleProcess(pid)).flatMap(outerApplication)
+        }
+        guard let app, let bundle = Bundle(url: app), bundle.bundleIdentifier?.isEmpty == false,
+              PatterProcessStart(pid) == started else { return nil }
+        return bundle
+    }
+
+    private static func executable(of pid: pid_t) -> URL? {
+        guard pid > 0 else { return nil }
         var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         let length = path.withUnsafeMutableBytes {
             proc_pidpath(pid, $0.baseAddress, UInt32($0.count))
         }
         guard length > 0, let executablePath = String(validatingUTF8: path),
               executablePath.hasPrefix("/") else { return nil }
-        let executable = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath().standardizedFileURL
-        guard let app = outerApplication(containing: executable),
-              let owner = Bundle(url: app)?.bundleIdentifier, !owner.isEmpty,
-              PatterProcessStart(pid) == started else { return nil }
-        return owner
+        return URL(fileURLWithPath: executablePath).resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    /// The system volume is sealed, so nothing else can claim this path.
+    static func isWebKitService(_ executable: URL) -> Bool {
+        executable.path.hasPrefix("/System/") && executable.lastPathComponent.hasPrefix("com.apple.WebKit.")
     }
 
     static func outerApplication(containing executable: URL) -> URL? {
@@ -68,7 +95,7 @@ extension AudioSourceCatalog {
                                 claimed: Set<UInt32>, resolveOwner: (AudioProcessSource) -> String?) -> [AudioProcessSource] {
         let reserved = blocked.union([
             "app.patter.mac", "com.apple.coreaudiod", "com.apple.audio",
-            "com.apple.WebKit", "com.apple.AUHostingService", "com.apple.audiohald",
+            "com.apple.AUHostingService", "com.apple.audiohald",
             "com.apple.notificationcenterui", "com.apple.UserNotificationCenter",
             "com.apple.systemuiserver", "com.apple.controlcenter"
         ])

@@ -27,6 +27,8 @@ struct Caption: Identifiable {
 enum PipelineEvent {
     case started(UInt64, UInt64, String)
     case stopped(UInt64, UInt64?)
+    /// The capture broke by itself. Comes before `.stopped`, with the source's name.
+    case interrupted(UInt64, String, Error)
     case caption(Caption)
     case preview(Caption)
     case emptyFinal(Caption.ID)
@@ -307,9 +309,13 @@ final class LivePipeline {
                     guard let self else { return }
                     let waiting = lanes.filter { self.pending[$0.id]?.token == token }
                     guard !waiting.isEmpty else { return }
-                    for lane in waiting { self.remove(lane.id) }
-                    self.emit(.sessionFailure(source.name + " · " + l("Core Audio did not finish starting. Check system audio recording access and retry.",
-                                                                       "Core Audio 启动超时。请检查系统音频录制权限后重试。")))
+                    let error = PatterError(l("Core Audio did not finish starting. Check system audio recording access and retry.",
+                                              "Core Audio 启动超时。请检查系统音频录制权限后重试。"))
+                    for lane in waiting {
+                        self.emit(.interrupted(lane.id, source.name, error))
+                        self.remove(lane.id)
+                    }
+                    self.emit(.sessionFailure(source.name + " · " + error.localizedDescription))
                 }
                 preparation.addOperation { [self] in
                     guard !cancellation.isCancelled else { return }
@@ -346,8 +352,11 @@ final class LivePipeline {
                             }
                             if requests.contains(where: { tracks[$0.0.id] != nil }) { beginPolling() } else { tap.stop() }
                         case .failure(let error):
-                            for (lane, _) in requests { emit(.stopped(lane.id, nil)) }
-                            reportCaptureFailure(error, source: source.name)
+                            for (lane, _) in requests {
+                                emit(.interrupted(lane.id, source.name, error))
+                                emit(.stopped(lane.id, nil))
+                            }
+                            revokeCaptures(after: error, source: source.name)
                         }
                     }
                 }
@@ -488,13 +497,12 @@ final class LivePipeline {
     /// and callbacks from retired epochs can no longer publish.
     func exclude(_ ids: Set<UInt64>) { queue.sync { ids.forEach(remove) } }
 
-    private func reportCaptureFailure(_ error: Error, source: String) {
-        let message = source + " · " + error.localizedDescription
-        if let failure = error as? AudioCaptureError, case .permission = failure {
-            let taps = tracks.compactMap { $0.value.capture == nil ? nil : $0.key }
-            for id in Set(taps).union(pending.keys) { remove(id) }
-            emit(.sessionFailure(message))
-        } else { emit(.issue(message)) }
+    /// Losing access applies to every source, not only to the one that noticed.
+    private func revokeCaptures(after error: Error, source: String) {
+        guard let failure = error as? AudioCaptureError, case .permission = failure else { return }
+        let taps = tracks.compactMap { $0.value.capture == nil ? nil : $0.key }
+        for id in Set(taps).union(pending.keys) { remove(id) }
+        emit(.sessionFailure(source + " · " + error.localizedDescription))
     }
 
     private func remove(_ id: UInt64) {
@@ -559,8 +567,9 @@ final class LivePipeline {
                     }
                 }
             } catch {
+                emit(.interrupted(id, track.name, error))
                 remove(id)
-                reportCaptureFailure(error, source: track.name)
+                revokeCaptures(after: error, source: track.name)
             }
         }
         for (id, job) in busy where Date().timeIntervalSince(job.start) > 120 {

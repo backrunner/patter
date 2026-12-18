@@ -24,3 +24,5 @@ OSStatus PatterInputCaptureIOProc(AudioObjectID device, const AudioTimeStamp *no
                                   const AudioBufferList *input, const AudioTimeStamp *time,
                                   AudioBufferList *output, const AudioTimeStamp *outputTime, void *context);
 uint64_t PatterProcessStart(int32_t pid);
+/* The process a system service is working for, or -1 when macOS cannot tell. */
+int32_t PatterResponsibleProcess(int32_t pid);

@@ -81,27 +81,10 @@ private struct ExcludedSourceRow: View {
     let allow: () -> Void
 
     var body: some View {
-        let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identity)
+        let label = ApplicationLabel(identity: identity)
         LabeledContent {
             Button(l("Allow", "重新允许"), action: allow)
-                .accessibilityLabel(l("Allow ", "重新允许 ") + name(app))
-        } label: {
-            HStack(spacing: 10) {
-                if let app {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: app.path)).resizable().frame(width: 22, height: 22)
-                } else {
-                    Image(systemName: "app.dashed").font(.system(size: 17)).foregroundStyle(.secondary).frame(width: 22)
-                }
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(name(app))
-                    if app != nil { Text(verbatim: identity).font(.caption).foregroundStyle(.secondary) }
-                }
-            }
-        }
-    }
-
-    private func name(_ app: URL?) -> String {
-        guard let app else { return identity }
-        return FileManager.default.displayName(atPath: app.path).replacingOccurrences(of: ".app", with: "")
+                .accessibilityLabel(l("Allow ", "重新允许 ") + label.name)
+        } label: { label }
     }
 }

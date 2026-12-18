@@ -12,6 +12,13 @@ struct SourcesView: View {
     var body: some View {
         List {
             Section {
+                Toggle(isOn: Binding(get: { state.automaticCaptions }, set: { state.setAutomaticCaptions($0) })) {
+                    SettingsLabel(title: l("Automatic captions", "自动字幕"),
+                                  detail: l("Start when a video or call plays, and stop when it ends.", "播放视频或通话时自动开始，结束后自动停止。"),
+                                  icon: "play.rectangle")
+                }
+                .toggleStyle(.switch)
+                if state.automaticCaptions { automaticRules }
                 Toggle(isOn: $state.includeSystem) {
                     SettingsLabel(title: l("System audio", "系统声音"),
                                   detail: l("Follow apps as they start playing, except excluded ones.", "跟随可确认归属且正在播放的应用，遵守排除规则。"),
@@ -85,6 +92,36 @@ struct SourcesView: View {
         .onAppear { state.refresh() }
     }
 
+    /// Videos and calls need no list. This one is for everything else the user wants, or never wants.
+    @ViewBuilder private var automaticRules: some View {
+        HStack {
+            SettingsLabel(title: l("Other apps", "其他应用"),
+                          detail: l("Also start whenever a chosen app plays sound, such as a podcast player.", "所选应用只要播放声音就自动开始，例如播客应用。"),
+                          icon: "plus.app")
+            Spacer()
+            Button(l("Add App…", "添加应用…")) { state.chooseAutomaticApplications() }
+        }
+        ForEach(state.automaticRules.keys.sorted(), id: \.self) { id in
+            HStack {
+                ApplicationLabel(identity: id)
+                Spacer()
+                if state.blocked.contains(id) { StatusBadge(text: l("Excluded", "已排除"), tint: .secondary) }
+                rulePicker(for: id).labelsHidden().fixedSize()
+            }
+            .padding(.leading, 32)
+        }
+    }
+
+    private func rulePicker(for application: String) -> some View {
+        Picker(l("Automatic captions", "自动字幕"), selection: Binding(
+            get: { state.automaticRules[application] }, set: { state.setAutomaticRule($0, for: application) }
+        )) {
+            Text(l("For videos and calls", "仅视频与通话")).tag(AutomaticPlayback.Rule?.none)
+            Text(l("Whenever it plays sound", "播放任何声音时")).tag(AutomaticPlayback.Rule?.some(.always))
+            Text(l("Never", "从不")).tag(AutomaticPlayback.Rule?.some(.never))
+        }
+    }
+
     private var visibleInputDevices: [AudioInputDevice] {
         state.inputDevices.filter {
             search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)
@@ -143,7 +180,8 @@ struct SourcesView: View {
             Toggle(isOn: Binding(get: { state.selected[item.id] != nil || state.isEnrolled(item) }, set: { _ in state.toggle(item) })) {
                 Text(item.name)
             }.labelsHidden().toggleStyle(.checkbox).disabled(state.isBlocked(item))
-            if let icon = NSRunningApplication(processIdentifier: item.pid)?.icon {
+            // A helper has no icon of its own.
+            if let icon = item.application.map({ NSWorkspace.shared.icon(forFile: $0.path) }) ?? NSRunningApplication(processIdentifier: item.pid)?.icon {
                 Image(nsImage: icon).resizable().frame(width: 28, height: 28)
             } else {
                 Image(systemName: "app.dashed").font(.system(size: 20)).foregroundStyle(.secondary).frame(width: 28, height: 28)
@@ -175,6 +213,7 @@ struct SourcesView: View {
                     }
                 }
                 Divider()
+                if state.automaticCaptions, let application = item.application { rulePicker(for: application.bundleID) }
                 Button(l("Exclude this source", "排除此来源")) { state.exclude(item) }
             } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel(l("Options for ", "来源选项，") + item.name)
@@ -210,7 +249,7 @@ struct SourcesView: View {
                     .glassButtonStyle(prominent: true).controlSize(.large)
                     .tint(state.running ? .red : .accentColor)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!state.running && !state.hasSelectedSources)
+                    .disabled(!state.running && !state.canStart)
                 }
             }
         }

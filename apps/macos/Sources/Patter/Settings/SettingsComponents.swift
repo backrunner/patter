@@ -95,6 +95,30 @@ struct StatusBadge: View {
     }
 }
 
+/// An app's icon and name. An identifier without an installed app stands for itself.
+struct ApplicationLabel: View {
+    let identity: String
+    private var app: URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: identity) }
+    var name: String {
+        guard let app else { return identity }
+        return FileManager.default.displayName(atPath: app.path).replacingOccurrences(of: ".app", with: "")
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if let app {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: app.path)).resizable().frame(width: 22, height: 22)
+            } else {
+                Image(systemName: "app.dashed").font(.system(size: 17)).foregroundStyle(.secondary).frame(width: 22)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name)
+                if app != nil { Text(verbatim: identity).font(.caption).foregroundStyle(.secondary) }
+            }
+        }
+    }
+}
+
 /// Copies a value and briefly confirms it in place.
 struct CopyButton: View {
     var title = l("Copy", "复制")

@@ -44,7 +44,7 @@ final class AppState: ObservableObject {
             return page
         }
     }
-    let library = ModelLibrary()
+    let library: ModelLibrary
     let pipeline: LivePipeline
     let inferenceHost = InferenceHostController()
     let updater: AppUpdater
@@ -98,6 +98,21 @@ final class AppState: ObservableObject {
     private let chromeLeaseDirectory: URL
     private var chromeLease: BrowserCaptureLease?
     private var chromeSources = Set<UInt32>()
+    /// Captions start and stop by themselves with videos, calls and the apps in `automaticRules`.
+    @Published private(set) var automaticCaptions = UserDefaults.standard.bool(forKey: "automaticCaptions")
+    @Published private(set) var automaticRules = (UserDefaults.standard.dictionary(forKey: "automaticCaptionRules") as? [String: String] ?? [:])
+        .compactMapValues(AutomaticPlayback.Rule.init)
+    /// Something the user stopped is still playing.
+    @Published private(set) var holdingPlayback = false
+    private var playback = AutomaticPlayback()
+    private var automaticSources = Set<UInt32>()
+    private var playbackObserver: AnyObject?
+    private var playbackTimer: Timer?
+    private var playbackChanged = false
+    private var displayAwake = Set<String>()
+    private let readDisplayWake: @Sendable () -> Set<String>
+    private let observePlayback: (@escaping @Sendable () -> Void) -> AnyObject
+    private let clock: () -> TimeInterval
     @Published var issue: String?
     @Published private(set) var captionPowerMode = CaptionPowerMode.normal
     @Published var nativeLanguage = UserDefaults.standard.string(forKey: "nativeLanguage") ?? "" {
@@ -127,6 +142,7 @@ final class AppState: ObservableObject {
     var onCaption: (() -> Void)?
 
     init(archive: TranscriptArchive = TranscriptArchive(), transcriptLimit: Int = 10_000,
+         library: ModelLibrary? = nil,
          pipeline: LivePipeline = LivePipeline(),
          updater: AppUpdater? = nil,
          enableUpdater: Bool = false,
@@ -134,14 +150,21 @@ final class AppState: ObservableObject {
          chromeLeaseDirectory: URL = BrowserIntegration.support,
          enumerateSources: @escaping @Sendable () throws -> [AudioProcessSource] = { try AudioSourceCatalog.processes() },
          enumerateInputs: @escaping @Sendable () throws -> [AudioInputDevice] = { try AudioInputCatalog.devices() },
+         readDisplayWake: @escaping @Sendable () -> Set<String> = { DisplayWake.applications() },
+         observePlayback: @escaping (@escaping @Sendable () -> Void) -> AnyObject = { PlaybackObserver($0) },
+         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          saveTranscripts: @escaping () -> Bool = { UserDefaults.standard.bool(forKey: "saveTranscripts") }) {
         self.page = initialPage
         self.archive = archive
+        self.library = library ?? ModelLibrary()
         self.pipeline = pipeline
         self.updater = updater ?? AppUpdater(enabled: enableUpdater)
         self.chromeLeaseDirectory = chromeLeaseDirectory
         self.enumerateSources = enumerateSources
         self.enumerateInputs = enumerateInputs
+        self.readDisplayWake = readDisplayWake
+        self.observePlayback = observePlayback
+        self.clock = clock
         self.transcriptLimit = max(1, transcriptLimit)
         self.saveTranscripts = saveTranscripts
         pipeline.onEvent = { [weak self] event in self?.receive(event) }
@@ -149,15 +172,29 @@ final class AppState: ObservableObject {
 
     var running: Bool { monitoringSystem || !active.isEmpty || !starting.isEmpty }
     var hasSelectedSources: Bool { includeSystem || !selected.isEmpty || !selectedInputs.isEmpty }
+    var canStart: Bool { hasSelectedSources || automaticCaptions }
+    /// Captions that start by themselves take up the screen once there is something to read.
+    var captionLanes: [UInt64] {
+        active.keys.filter { id in
+            guard latest[id] == nil, let source = audioObjectForTrack[id], automaticSources.contains(source) else { return true }
+            return playback.isRequested(source)
+        }.sorted()
+    }
+    /// The apps whose captions started by themselves.
+    var automaticApplications: [AudioApplication] {
+        Set(automaticSources.compactMap { enrolled[$0]?.application }).sorted { $0.name < $1.name }
+    }
 
     func refresh() {
         guard !readingCatalog else { return }
         readingCatalog = true
+        playbackChanged = false
         let enumerate = enumerateSources
         let enumerateHardwareInputs = enumerateInputs
+        let readWake = playbackObserver == nil ? nil : readDisplayWake
         Task { [weak self] in
             let snapshot = await Task.detached(priority: .utility) {
-                (Result { try enumerate() }, Result { try enumerateHardwareInputs() })
+                (Result { try enumerate() }, Result { try enumerateHardwareInputs() }, readWake?() ?? [])
             }.value
             guard let self else { return }
             self.readingCatalog = false
@@ -165,6 +202,7 @@ final class AppState: ObservableObject {
             case .success(let items):
                 self.applyCatalog(items)
                 if self.monitoringSystem { self.enrollSystemSources() }
+                self.followPlayback(displayAwake: snapshot.2)
             case .failure(let error):
                 self.issue = error.localizedDescription
                 if let failure = error as? AudioCaptureError, case .permission = failure { self.stopSystemMonitoring() }
@@ -172,6 +210,8 @@ final class AppState: ObservableObject {
             if case .success(let devices) = snapshot.1 {
                 self.applyInputDevices(devices)
             }
+            // This snapshot can predate an event that arrived while it was read.
+            if self.playbackChanged { self.refresh() }
         }
     }
 
@@ -269,7 +309,7 @@ final class AppState: ObservableObject {
             preferredBundles.remove(source.bundleID)
             selected.removeValue(forKey: source.id)
             omitted.insert(instance(source))
-            for (track, object) in audioObjectForTrack where object == source.id { pipeline.stop(track) }
+            stopTracks(of: source.id)
         } else if !isBlocked(source) {
             omitted.remove(instance(source))
             selected[source.id] = source
@@ -322,18 +362,22 @@ final class AppState: ObservableObject {
         return AudioInputLane.lanes(for: device.id, stereo: true).filter { inputDeviceForTrack[$0.id] != nil }
     }
 
+    private func stopTracks(of source: UInt32) {
+        for (track, object) in audioObjectForTrack where object == source { pipeline.stop(track) }
+    }
     private func instance(_ s: AudioProcessSource) -> String { "\(s.id)-\(s.pid)-\(s.processStart)" }
-    private func modelsAvailable(for locations: [StageLocations]) -> Bool {
+    private func modelsAvailable(for locations: [StageLocations], showingPage: Bool = true) -> Bool {
         library.refresh()
         guard locations.allSatisfy({ ($0.asr != nil || library.ready.contains("asr")) &&
             (target.isEmpty || $0.mt != nil || library.ready.contains("mt")) }) else {
-            page = .models
+            if showingPage { page = .models }
             issue = l("Download the models for this session first.", "请先下载本次会话需要的模型。")
             return false
         }
         return true
     }
     func start(_ picks: [AudioProcessSource]? = nil) {
+        if picks == nil && !hasSelectedSources && automaticCaptions { startWhatIsPlaying(); return }
         let picksForSession = (picks ?? Array(selected.values)).filter { !isBlocked($0) }
         let inputsForSession = picks == nil ? Array(selectedInputs.values) : []
         var locations = picksForSession.map { remoteConfiguration.overrides[identity($0)] ?? remoteConfiguration.stages }
@@ -390,11 +434,11 @@ final class AppState: ObservableObject {
         let additions = allowed.filter { !omitted.contains(instance($0)) && systemAttempts.insert(instance($0)).inserted }
         enroll(additions)
     }
-    private func enroll(_ list: [AudioProcessSource]) {
+    private func enroll(_ list: [AudioProcessSource], automatic: Bool = false) {
         let candidates = list.filter { enrolled[$0.id] == nil }
         guard !candidates.isEmpty else { return }
         let locations = candidates.map { remoteConfiguration.overrides[identity($0)] ?? remoteConfiguration.stages }
-        guard modelsAvailable(for:locations) else { return }
+        guard modelsAvailable(for: locations, showingPage: !automatic) else { return }
         var routes = [UInt64:InferenceRoute]()
         do {
             for source in candidates {
@@ -409,7 +453,9 @@ final class AppState: ObservableObject {
                 return true
             } catch {
                 systemAttempts.remove(instance(source))
-                if !monitoringSystem || selected[source.id] != nil { issue = error.localizedDescription }
+                if automatic ? playback.isRequested(source.id) : !monitoringSystem || selected[source.id] != nil {
+                    issue = error.localizedDescription
+                }
                 return false
             }
         }
@@ -417,6 +463,7 @@ final class AppState: ObservableObject {
         let stereo = Set(list.filter(independentChannels).map(\.id))
         for source in list {
             enrolled[source.id] = source
+            if automatic { automaticSources.insert(source.id) }
             enrolledOwners[source.id] = AudioSourceCatalog.policyIdentity(source)
             for lane in ProcessAudioLane.lanes(for: source.id, stereo: stereo.contains(source.id)) {
                 audioObjectForTrack[lane.id] = source.id
@@ -500,8 +547,10 @@ final class AppState: ObservableObject {
     }
     func stopAll() {
         BrowserIntegration.stopSessions()
+        if playbackObserver != nil { playback.stopAll(at: clock()) }
         stopSystemMonitoring()
         pipeline.stopAll()
+        followPlayback(displayAwake: displayAwake)
         if active.isEmpty { onActivity?(false) }
     }
     func clearTranscript() {
@@ -557,6 +606,7 @@ final class AppState: ObservableObject {
             }
         }
         latest[line.sourceID] = display
+        if let source = audioObjectForTrack[line.sourceID] { playback.heard(source, at: clock()) }
         onCaption?()
     }
 
@@ -564,7 +614,10 @@ final class AppState: ObservableObject {
         switch event {
         case let .started(id, epoch, name):
             guard !excludedWhileActive.contains(id) else { return }
-            if active.isEmpty { archiveSession = UUID(); archiveDate = Date(); deletedArchiveSession = nil }
+            if active.isEmpty {
+                archiveSession = UUID(); archiveDate = Date(); deletedArchiveSession = nil
+                if let source = audioObjectForTrack[id], automaticSources.contains(source) { issue = nil }
+            }
             if activeEpochs[id] != epoch { latest.removeValue(forKey: id); trimmedSegments.removeValue(forKey: id) }
             starting.remove(id); active[id] = name
             activeEpochs[id] = epoch
@@ -575,10 +628,11 @@ final class AppState: ObservableObject {
             trimmedSegments.removeValue(forKey: id)
             starting.remove(id); active.removeValue(forKey: id); latest.removeValue(forKey: id)
             if let key = audioObjectForTrack.removeValue(forKey: id), !audioObjectForTrack.values.contains(key) {
-                enrolled.removeValue(forKey: key)
+                let source = enrolled.removeValue(forKey: key)
                 enrolledOwners.removeValue(forKey: key)
                 chromeSources.remove(key)
                 if chromeSources.isEmpty { chromeLease = nil }
+                if let source { leavePlayback(source) }
             }
             if let key = inputDeviceForTrack.removeValue(forKey: id), !inputDeviceForTrack.values.contains(key) {
                 enrolledInputs.removeValue(forKey: key)
@@ -603,6 +657,7 @@ final class AppState: ObservableObject {
             var previous = captions.last { $0.sourceID == key.source && $0.id.epoch == key.epoch }
             previous?.translationPending = false
             latest[key.source] = previous
+            if captionLanes.isEmpty { onCaption?() }
         case .caption(let line):
             guard !excludedWhileActive.contains(line.sourceID), activeEpochs[line.sourceID] == line.id.epoch else { return }
             if let floor = trimmedSegments[line.sourceID], line.id.segment <= floor {
@@ -631,6 +686,10 @@ final class AppState: ObservableObject {
                 present(line)
             }
             trimTranscript()
+        case let .interrupted(id, name, error):
+            // A broken automatic capture reconnects. Speak up only when that does not help.
+            let retrying = audioObjectForTrack[id].map { automaticSources.contains($0) && playback.failed($0, at: clock()) } ?? false
+            if !retrying { issue = name + " · " + error.localizedDescription }
         case .issue(let message): issue = message
         case .powerMode(let mode): captionPowerMode = mode
         case .sessionFailure(let message): issue = message; stopSystemMonitoring()
@@ -640,5 +699,149 @@ final class AppState: ObservableObject {
     static func timestamp(_ value: UInt64, from start: UInt64) -> String {
         let s = Int((value - min(value, start)) / 1_000_000_000)
         return String(format: "%02d:%02d:%02d", s / 3600, s / 60 % 60, s % 60)
+    }
+}
+
+// MARK: - Automatic captions
+
+extension AppState {
+    func setAutomaticCaptions(_ enabled: Bool) {
+        guard enabled != automaticCaptions else { return }
+        if enabled {
+            guard modelsAvailable(for: [remoteConfiguration.stages]) else { return }
+            issue = nil
+        }
+        automaticCaptions = enabled
+        UserDefaults.standard.set(enabled, forKey: "automaticCaptions")
+        if enabled { resumeAutomaticCaptions(); return }
+        suspendAutomaticCaptions()
+        playback = AutomaticPlayback()
+        automaticSources.forEach(stopTracks)
+    }
+
+    /// Begin following playback. The observer reports once at the start, so a video that is
+    /// already playing counts.
+    func resumeAutomaticCaptions() {
+        guard automaticCaptions, playbackObserver == nil else { return }
+        playbackObserver = observePlayback { [weak self] in
+            Task { @MainActor in
+                guard let self, self.playbackObserver != nil else { return }
+                self.playbackChanged = true
+                self.refresh()
+            }
+        }
+    }
+    private func suspendAutomaticCaptions() {
+        playbackObserver = nil
+        playbackTimer?.invalidate()
+        playbackTimer = nil
+        holdingPlayback = false
+    }
+
+    /// Sleep, a locked screen or another user ends every capture. Unlike Stop, this lets
+    /// automatic captions pick up again afterwards.
+    func suspendCapture() {
+        suspendAutomaticCaptions()
+        playback.interrupt(at: clock())
+        stopAll()
+    }
+
+    func setAutomaticRule(_ rule: AutomaticPlayback.Rule?, for application: String) {
+        automaticRules[application] = rule
+        UserDefaults.standard.set(automaticRules.mapValues(\.rawValue), forKey: "automaticCaptionRules")
+        if rule == .never {
+            automaticSources.filter { enrolledOwners[$0] == application }.forEach(stopTracks)
+        } else {
+            playback.reconsider(application)
+        }
+        followPlayback(displayAwake: displayAwake)
+    }
+    func chooseAutomaticApplications() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = true
+        panel.prompt = l("Add", "添加")
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            if let identifier = Bundle(url: url)?.bundleIdentifier, !identifier.isEmpty {
+                setAutomaticRule(.always, for: identifier)
+            } else { issue = l("Could not identify this application.", "无法识别此应用。") }
+        }
+    }
+
+    /// Captions the user starts for a Chrome tab replace a capture that started by itself.
+    func yieldChrome() { automaticSources.intersection(chromeSources).forEach(stopTracks) }
+
+    /// Start, with nothing selected, captions what is playing now and ends when that does.
+    private func startWhatIsPlaying() {
+        guard modelsAvailable(for: [remoteConfiguration.stages]) else { return }
+        issue = playback.request(at: clock()) ? nil
+            : l("No apps are playing audio. Captions start by themselves with the next video or call.",
+                "没有正在播放的应用。下次播放视频或通话时，字幕会自动开始。")
+        followPlayback(displayAwake: displayAwake)
+    }
+
+    private func followPlayback(displayAwake: Set<String>) {
+        guard playbackObserver != nil else { return }
+        self.displayAwake = displayAwake
+        defer {
+            if holdingPlayback != playback.isHolding { holdingPlayback = playback.isHolding }
+            schedulePlaybackCheck()
+        }
+        let now = clock()
+        // The same sources as System audio, except what it or the user captures already.
+        let claimed = Set(enrolled.keys).subtracting(automaticSources)
+        let playing = AudioSourceCatalog.systemSelection(from: sources, excluding: blocked, claimed: claimed)
+        let calling = Set(sources.filter(\.isRunningInput).compactMap { $0.application?.bundleID })
+        let rules = automaticRules
+        let change = playback.update(playing, at: now) { source in
+            AutomaticPlayback.signal(for: source, rule: source.application.flatMap { rules[$0.bundleID] },
+                                     awake: displayAwake, calling: calling)
+        }
+        // System audio captions the rest. Keep track of what the user left out, so that Stop
+        // covers it as well.
+        guard !monitoringSystem else { return }
+        change.ended.forEach(stopTracks)
+        // A source that only just stopped can still be handing back its tap.
+        for source in change.started where enrolled[source.id] != nil { playback.postpone(source.id, until: now + 0.5) }
+        let ready = change.started.filter { enrolled[$0.id] == nil }
+        enroll(ready, automatic: true)
+        // A model is missing or Chrome already captions a tab. Try again with the next playback.
+        for source in ready where enrolled[source.id] == nil { playback.stop(source, at: now) }
+    }
+
+    /// Core Audio announces sound that starts or stops. A video claiming the display and the
+    /// passing of time go unannounced.
+    private func schedulePlaybackCheck() {
+        playbackTimer?.invalidate()
+        playbackTimer = nil
+        guard !monitoringSystem else { return }
+        // A call opens the microphone before its sound, which can join without an event.
+        let joining = sources.contains { $0.isRunningInput && !$0.isRunningOutput && $0.application != nil }
+        guard let delay = [playback.nextCheck(at: clock()), joining ? 5 : nil].compactMap({ $0 }).min() else { return }
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkPlayback(rereading: joining) }
+        }
+        timer.tolerance = delay / 10
+        RunLoop.main.add(timer, forMode: .common)
+        playbackTimer = timer
+    }
+    private func checkPlayback(rereading: Bool) {
+        if rereading { refresh(); return }
+        let readWake = readDisplayWake
+        Task { [weak self] in
+            let awake = await Task.detached(priority: .utility) { readWake() }.value
+            self?.followPlayback(displayAwake: awake)
+        }
+    }
+
+    /// A capture that ended without this policy asking was stopped by the user, or by a fault that
+    /// was already reported. Starting it again at once would be wrong either way.
+    private func leavePlayback(_ source: AudioProcessSource) {
+        let automatic = automaticSources.remove(source.id) != nil
+        guard playbackObserver != nil else { return }
+        if !automatic || playback.isCaptioning(source.id) { playback.stop(source, at: clock()) }
+        followPlayback(displayAwake: displayAwake)
     }
 }

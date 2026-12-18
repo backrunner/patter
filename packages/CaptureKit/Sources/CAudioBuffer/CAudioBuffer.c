@@ -1,4 +1,6 @@
 #include "CAudioBuffer.h"
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <libproc.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -175,6 +177,15 @@ uint64_t PatterProcessStart(int32_t pid) {
     struct proc_bsdinfo info;
     if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) return 0;
     return info.pbi_start_tvsec * 1000000 + info.pbi_start_tvusec;
+}
+
+int32_t PatterResponsibleProcess(int32_t pid) {
+    // libSystem exports this without a header. If it ever goes away the service
+    // simply stays unattributed.
+    static pid_t (*lookup)(pid_t);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lookup = (pid_t (*)(pid_t))dlsym(RTLD_DEFAULT, "responsibility_get_pid_responsible_for_pid"); });
+    return lookup ? lookup(pid) : -1;
 }
 
 OSStatus PatterInstallIOProc(AudioObjectID device, PatterAudioRing *ring, AudioDeviceIOProcID *outProc) {

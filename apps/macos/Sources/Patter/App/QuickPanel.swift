@@ -6,6 +6,7 @@ enum QuickPanelAction {
     case openSettings
     case open(AppState.Page)
     case startCaptions
+    case automaticCaptions(Bool)
     case floatingCaptions(visible: Bool)
     case translate(ScreenShortcuts.Action)
     case dismissScreenTranslation
@@ -106,7 +107,7 @@ struct QuickPanelView: View {
 
     private var statusTint: Color {
         if captioning { return .green }
-        return state.running ? .orange : Color.secondary.opacity(0.5)
+        return state.running || state.automaticCaptions && !state.holdingPlayback ? .orange : Color.secondary.opacity(0.5)
     }
 
     private var statusText: String {
@@ -121,7 +122,10 @@ struct QuickPanelView: View {
         }
         if reader.busy { parts.append(l("Screen translation", "屏幕翻译")) }
         if model.browserActive { parts.append("Chrome") }
-        return parts.isEmpty ? l("Captions are off", "字幕未开启") : parts.joined(separator: " · ")
+        if !parts.isEmpty { return parts.joined(separator: " · ") }
+        guard state.automaticCaptions else { return l("Captions are off", "字幕未开启") }
+        return state.holdingPlayback ? l("Stopped until the next video or call", "已停止，下次播放视频或通话时恢复")
+            : l("Waiting for a video or call", "等待播放视频或通话")
     }
 
     private func notice(_ message: String) -> some View {
@@ -140,6 +144,13 @@ struct QuickPanelView: View {
 
     private var captions: some View {
         VStack(alignment: .leading, spacing: 6) {
+            row(icon: "play.rectangle", title: l("Automatic captions", "自动字幕"),
+                detail: l("When a video or call plays", "播放视频或通话时自动开始")) {
+                Toggle(l("Automatic captions", "自动字幕"), isOn: Binding(
+                    get: { state.automaticCaptions }, set: { model.perform(.automaticCaptions($0)) })).labelsHidden()
+                    .toggleStyle(.switch).controlSize(.mini)
+            }
+            .help(l("Captions start by themselves and stop when the video or call ends.", "字幕会自动开始，并在视频或通话结束后停止。"))
             Button { model.perform(.open(.sources)) } label: {
                 HStack(spacing: 10) {
                     rowIcon("waveform")
@@ -187,7 +198,7 @@ struct QuickPanelView: View {
             .glassButtonStyle(prominent: true).controlSize(.large)
             .tint(state.running ? .red : .accentColor)
             .keyboardShortcut(.return, modifiers: .command)
-            .disabled(!state.running && !state.hasSelectedSources)
+            .disabled(!state.running && !state.canStart)
             .padding(.top, 4)
         }
         .padding(8)
@@ -198,7 +209,8 @@ struct QuickPanelView: View {
         if !state.active.isEmpty { return state.active.values.sorted().joined(separator: ", ") }
         let names = (state.selected.values.map(\.name) + state.selectedInputs.values.map(\.name)).sorted()
         if !names.isEmpty { return names.joined(separator: ", ") }
-        return state.includeSystem ? l("Apps as they start playing", "开始播放的应用") : l("Choose apps or audio inputs", "选择应用或音频输入")
+        if state.includeSystem { return l("Apps as they start playing", "开始播放的应用") }
+        return state.automaticCaptions ? l("Whatever is playing", "正在播放的应用") : l("Choose apps or audio inputs", "选择应用或音频输入")
     }
 
     // MARK: Caption window
@@ -325,10 +337,13 @@ struct QuickPanelView: View {
             .frame(width: 20).accessibilityHidden(true)
     }
 
-    private func row<Trailing: View>(icon: String, title: String, @ViewBuilder trailing: () -> Trailing) -> some View {
+    private func row<Trailing: View>(icon: String, title: String, detail: String? = nil, @ViewBuilder trailing: () -> Trailing) -> some View {
         HStack(spacing: 10) {
             rowIcon(icon)
-            Text(title)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                if let detail { Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+            }
             Spacer(minLength: 8)
             trailing()
         }

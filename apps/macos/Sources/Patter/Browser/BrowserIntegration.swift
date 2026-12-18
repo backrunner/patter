@@ -15,11 +15,15 @@ enum BrowserIntegration {
         .prefix(8).map { String(format: "%02x", $0) }.joined()
     static let stopNotification = Notification.Name("app.patter.mac.stopChromeSessions." + notificationScope)
     static let activityNotification = Notification.Name("app.patter.mac.chromeActivityChanged." + notificationScope)
+    static let tabRequestNotification = Notification.Name("app.patter.mac.chromeTabRequested." + notificationScope)
     static func stopSessions() {
         DistributedNotificationCenter.default().postNotificationName(stopNotification, object: nil, userInfo: nil, deliverImmediately: true)
     }
     static func announceActivity() {
         DistributedNotificationCenter.default().postNotificationName(activityNotification, object: nil, userInfo: nil, deliverImmediately: true)
+    }
+    static func requestTab() {
+        DistributedNotificationCenter.default().postNotificationName(tabRequestNotification, object: nil, userInfo: nil, deliverImmediately: true)
     }
 
     private struct Registration: Codable {
@@ -91,6 +95,17 @@ final class BrowserCaptureLease {
     }
     static func acquireTab(in directory: URL = BrowserIntegration.support) throws -> BrowserCaptureLease {
         try BrowserCaptureLease(exclusive: false, directory: directory)
+    }
+    /// Captions the user starts for a tab outrank a capture of Chrome that started by itself.
+    /// Ask Patter to give way. It keeps a capture the user started, and then this fails as before.
+    static func claimTab(in directory: URL = BrowserIntegration.support, request: () -> Void = BrowserIntegration.requestTab) throws -> BrowserCaptureLease {
+        if let lease = try? acquireTab(in: directory) { return lease }
+        request()
+        for _ in 0..<20 {
+            Thread.sleep(forTimeInterval: 0.05)
+            if let lease = try? acquireTab(in: directory) { return lease }
+        }
+        return try acquireTab(in: directory)
     }
     static func session() throws -> BrowserCaptureLease {
         try BrowserCaptureLease(exclusive: false, directory: BrowserIntegration.support, name: ".chrome-session.lock")
