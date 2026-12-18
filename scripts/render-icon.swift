@@ -35,7 +35,7 @@ private func svg(fill: String) -> String {
         }
     }
     return """
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="192 204 640 640" fill="\(fill)">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="160 160 704 704" fill="\(fill)">
       <title>Patter</title>
       <path d="\(commands.joined(separator: " "))"/>
     </svg>
