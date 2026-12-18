@@ -9,8 +9,10 @@ legend { margin: 0 0 7px; padding: 0; }
 button { cursor: pointer; }
 button:disabled { opacity: .55; cursor: default; }
 #capture { width: 100%; }
+#caption-display { margin-block-start: 7px; font-weight: normal; }
+#caption-display:not([hidden]) { display: block; }
 .modes { display: flex; gap: 4px; }
 .modes button { flex: 1; }
 button[aria-pressed=true] { color: HighlightText; background: Highlight; }
-#status { margin: 4px 0 0; line-height: 1.35; }
+#status, #player-captions { margin: 4px 0 0; line-height: 1.35; }
 #status:empty { display: none; }

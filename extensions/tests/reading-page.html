@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Reading room</title>
+<style>
+  :root { color-scheme: light dark; font: 100%/1.5 system-ui, sans-serif; color: #222a30; background: #faf9f5; }
+  body { max-width: 42rem; padding: 1rem; margin: auto; }
+  header { border-bottom: 1px solid; padding-block: .5rem; }
+  h1 { display: flex; align-items: baseline; gap: .5em; font: 600 2rem/1.2 Georgia, serif; }
+  h1 svg { width: .8em; flex: none; }
+  h2 { display: grid; grid-template-columns: 1fr auto; font-size: 1.2rem; }
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: .75em; }
+  #flex { display: flex; }
+  #clamp { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
+  article { min-width: 0; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { text-align: start; padding: .3em; border-bottom: 1px solid #83929a; }
+  blockquote { margin-inline: 0; padding-inline-start: 1em; border-inline-start: 2px solid; }
+  a { color: #174e71; }
+  nav ul { list-style: none; padding: 0; }
+  .concealed { opacity: 0; }
+  .contents { display: contents; }
+  @media (prefers-color-scheme:dark) {
+    :root { color: #e9e7de; background: #20272d; }
+    a { color: #99c7e8; }
+  }
+</style>
+<header>Reading room <ol class="breadcrumbs" style="display:inline-flex;list-style:none;margin:0;padding:0"><li> / Library</li></ol></header>
+<main><article>
+  <h1 id="title"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="currentColor"/></svg><span>The town library</span></h1>
+  <p id="intro">The <a href="#hours">library</a> opens
+    on Friday.</p>
+  <div id="plain">Every<span>one</span> is welcome.</div>
+  <ul><li id="parent">Bring a book.
+    <ul><li id="child">Pick a story for the children.</li></ul>
+  </li></ul>
+  <h2 id="hours">Opening hours</h2>
+  <table><thead><tr><th>Day</th><th>Hours</th></tr></thead>
+    <tbody><tr><td>Friday</td><td>From noon until sunset</td></tr></tbody></table>
+  <blockquote id="quote">There is a book for every reader.</blockquote>
+  <div role="paragraph" id="role"><span class="contents">Read at your own pace.</span></div>
+  <p dir="rtl" lang="ar" id="rtl">المكتبة مفتوحة للجميع.</p>
+  <div id="linebreak">Come inside.<br>Choose a book.</div>
+  <figure><figcaption>Inside the reading room</figcaption></figure>
+  <div class="cards"><p id="flex">Poetry</p><p id="clamp">Listen to a reading.</p></div>
+  <p id="long"></p>
+  <div id="scope">
+    <nav><ul><li>fixture-secret-navigation</li></ul></nav>
+    <div role="toolbar"><p>fixture-secret-toolbar</p></div>
+    <div role="button"><p>fixture-secret-action</p></div>
+    <div contenteditable="plaintext-only"><p>fixture-secret-editor</p></div>
+    <div inert><p>fixture-secret-inert</p></div>
+    <p class="notranslate">fixture-secret-opt-out</p>
+    <p hidden>fixture-secret-hidden</p>
+    <p aria-hidden="true">fixture-secret-aria</p>
+    <p>Ask a librarian. <span class="sr-only">fixture-secret-accessible-label</span></p>
+    <p class="concealed">fixture-secret-opacity</p>
+    <p id="literal">Press <kbd>Enter</kbd> to inspect <code>fixture-secret-code</code>.</p>
+    <p id="fallback">See <code>fixture-secret-constant</code> for more information.</p>
+    <div id="disclosure"><p class="concealed" id="reveal">A new room is open.</p></div>
+    <details><summary>More information</summary><p>fixture-secret-closed</p></details>
+  </div>
+  <p id="later" style="margin-block-start:120vh">The final chapter.</p>
+</article></main>
+</html>

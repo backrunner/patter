@@ -9,6 +9,10 @@
   "captions": {
     "message": "Tab captions"
   },
+  "playerCaptions": {
+    "message": "The player’s captions are on. Turn off CC in the player to see the Patter translation."
+  },
+  "showCaptions": { "message": "Show Patter captions on this page" },
   "start": {
     "message": "Start captions"
   },

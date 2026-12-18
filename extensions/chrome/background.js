@@ -13,7 +13,8 @@ function remember(tab, message) {
 function alive(s) { return sessions.get(s.tab) === s; }
 function view(tab) {
   const s = sessions.get(tab);
-  return {mode:s?.mode || "original", audio:!!s?.audio, target:s?.target, notice:notices.get(tab)};
+  return {mode:s?.mode || "original", audio:!!s?.audio, displayCaptions:s?.displayCaptions !== false,
+    playerCaptions:!!(s?.audio && s.playerCaptions), target:s?.target, notice:notices.get(tab)};
 }
 function native(type, s, fields = {}) {
   if (!host) {
@@ -70,7 +71,7 @@ async function closeSession(s) {
   }
   if (!sessions.has(s.tab)) void chrome.action.setBadgeText({tabId:s.tab,text:""}).catch(()=>{});
 }
-async function session(tab,target) {
+async function session(tab,target,language) {
   const existing = sessions.get(tab);
   if (existing) return existing;
   const location = await chrome.tabs.get(tab);
@@ -84,7 +85,7 @@ async function session(tab,target) {
     const [result] = await chrome.scripting.executeScript({target:{tabId:tab},files:["content.js"]});
     s.document = result.documentId;
     if (!alive(s)) throw new Error(translate("changed"));
-    await content(s,{action:"bind"});
+    await content(s,{action:"bind",language});
     return s;
   } catch (e) { await closeSession(s); throw e; }
 }
@@ -107,7 +108,7 @@ async function runPopup(m) {
   const {action,tab} = m;
   if (action === "status") return view(tab);
   let s = sessions.get(tab);
-  if (action === "startAudio" || (action === "setMode" && m.mode !== "original")) s = await session(tab,m.target);
+  if (action === "startAudio" || (action === "setMode" && m.mode !== "original")) s = await session(tab,m.target,m.language);
   if (!s) return view(tab);
   try {
     if (action === "startAudio" && !s.audio) {
@@ -117,13 +118,18 @@ async function runPopup(m) {
       if (!alive(s)) throw new Error(translate("changed"));
       const streamId = await chrome.tabCapture.getMediaStreamId({targetTabId:tab});
       s.audio = true;
+      s.displayCaptions = true;
       s.preparingAudio = false;
       const result = await offscreen("start",s,{streamId});
       if (!alive(s)) { await offscreen("stop",s); throw new Error(translate("changed")); }
       if (result?.error) throw new Error(result.error);
-      await content(s,{action:"captions",enabled:true});
+      const display=await content(s,{action:"captions",enabled:true});
+      s.playerCaptions=display.playerCaptions;
+    } else if (action === "displayCaptions" && s.audio) {
+      await content(s,{action:"displayCaptions",enabled:m.enabled});
+      s.displayCaptions = m.enabled;
     } else if (action === "stopAudio") {
-      s.audio = false; s.buffer = null;
+      s.audio = false; s.buffer = null; s.playerCaptions = false;
       await offscreen("stop",s).catch(()=>{});
       void releaseOffscreen();
       await native("stopAudio",s);
@@ -177,6 +183,7 @@ chrome.runtime.onMessage.addListener((m,sender,respond) => {
   const s = sessions.get(sender.tab?.id);
   if (!s || sender.frameId !== 0 || sender.documentId !== s.document || s.key !== m.session) return;
   if (m.action === "leaving") { void closeSession(s); return; }
+  if (m.action === "playerCaptions" && s.audio) { s.playerCaptions = m.showing; return; }
   if (m.action === "translate" && s.mode !== "original" && typeof m.text === "string" && m.text.length <= 1600) {
     native("text",s,{text:m.text}).then(r=>respond({translation:r.translation}),e=>{
       remember(s.tab,translate("partial")); respond({error:e.message});

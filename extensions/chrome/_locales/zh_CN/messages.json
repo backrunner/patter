@@ -9,6 +9,10 @@
   "captions": {
     "message": "标签页字幕"
   },
+  "playerCaptions": {
+    "message": "正在显示播放器字幕。关闭播放器的 CC 即可显示 Patter 译文。"
+  },
+  "showCaptions": { "message": "在本页显示 Patter 字幕" },
   "start": {
     "message": "开始字幕"
   },

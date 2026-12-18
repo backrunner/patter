@@ -3,6 +3,7 @@
 const {chromium}=require(process.env.PATTER_PLAYWRIGHT || "playwright-core");
 const fs=require("node:fs"), path=require("node:path"), os=require("node:os"), http=require("node:http"), assert=require("node:assert/strict");
 const {spawnSync}=require("node:child_process");
+const checkReading=require("./reading-checks.cjs");
 const realApp=process.env.PATTER_APP && path.resolve(process.env.PATTER_APP);
 const evidence=process.env.PATTER_CHROME_EVIDENCE && path.resolve(process.env.PATTER_CHROME_EVIDENCE);
 const ext=realApp ? path.join(realApp,"Contents/Resources/ChromeExtension") : path.resolve(__dirname,"../chrome");
@@ -44,7 +45,11 @@ while True:
  h=r.read(4)
  if len(h)!=4: break
  n=struct.unpack("<I",h)[0]; m=json.loads(r.read(n)); out={"id":m["id"]}
- if m["type"]=="text": out["translation"]="译:"+m["text"]
+ if m["type"]=="text":
+  out["translation"]="هذه مكتبة عامة." if m.get("target")=="Arabic" else "译:"+m["text"]
+  if m["text"]=="Test wrapping.": out["translation"]="W"*240
+  if m["text"]=="See {1} for more information.": out["translation"]="丢失占位符"
+  if m["text"]=="Press {1} to inspect {2}.": out["translation"]="检查 {2} 时按 {1}。"
  if m["type"]=="audio":
   a=array.array("h",base64.b64decode(m["pcm16Base64"])); active=[x for x in a if abs(x)>50]
   crossings=sum((i<0)!=(j<0) for i,j in zip(active,active[1:]))
@@ -82,7 +87,9 @@ while True:
     if(req.url.startsWith("/tone")) {res.setHeader("Content-Type","audio/wav");res.end(realApp ? fs.readFileSync(req.url==="/tone1" ? fixtureA : fixtureB) : tone(req.url==="/tone1" ? 400:900));return;}
     res.setHeader("Content-Type","text/html; charset=utf-8");
     if (req.url==="/media.webm") {res.setHeader("Content-Type","video/webm");res.end(fs.readFileSync(video));return;}
-    if (req.url==="/video") {res.end('<title>Video QA</title><button id=full onclick="document.querySelector(\'video\').requestFullscreen()">Fullscreen</button><video width=360 height=240 controls loop src=/media.webm></video>');return;}
+    if (req.url==="/reading") {res.end(fs.readFileSync(path.join(__dirname,"reading-page.html")));return;}
+    if (req.url==="/captions.vtt") {res.setHeader("Content-Type","text/vtt");res.end("WEBVTT\n\n00:00.000 --> 00:30.000\nThe library opens on Friday.\n");return;}
+    if (req.url==="/video") {res.end('<title>Video QA</title><button id=full onclick="document.querySelector(\'video\').requestFullscreen()">Fullscreen</button><video width=360 height=240 controls loop src=/media.webm><track id=site-cc kind=subtitles label=English srclang=en src=/captions.vtt></video>');return;}
     if (req.url==="/embed") {res.end('<audio loop controls src=/tone2></audio><p>fixture-secret-in-frame</p>');return;}
     const frame=req.url==="/iframe" ? '<iframe src="http://localhost:'+server.address().port+'/embed" allow=autoplay></iframe>' : "";
     res.end('<!doctype html><meta charset=utf-8><title>Local Patter fixture</title><p id=first>The library opens on Friday.</p><p id=link>We <a href="#next">meet</a> there.</p><p translate=no>fixture-secret-no</p><pre>fixture-secret-code</pre><form><p>fixture-secret-form</p><input type=password value=fixture-secret-password></form><div contenteditable=true><p>fixture-secret-edit</p></div>'+frame+'<audio controls loop src="/tone'+(req.url==="/b"?2:1)+'"></audio>');
@@ -309,6 +316,10 @@ while True:
     console.log("PASS: opt-in SQLite history retains distinct bilingual Chrome sources.");
     write(manifest,JSON.stringify(registration));
   }
+  if (evidence) fs.mkdirSync(evidence,{recursive:true});
+  await a.goto(url+"/reading");
+  await checkReading(a,popupFor,evidence,realApp,()=>fs.readFileSync(path.join(scratch,"native-log"),"utf8").trim().split("\n")
+    .map(line=>JSON.parse(line)).filter(row=>row[0]==="text").map(row=>row[3]));
   await Promise.all([a.goto(url+"/video"),b.goto(url+"/iframe")]);
   const embed=await poll(()=>b.frames().find(f=>f.url().startsWith("http://localhost:")),"cross-origin subframe");
   await embed.locator("audio").evaluate(audio=>audio.play());
@@ -326,9 +337,45 @@ while True:
   assert.equal(await b.locator("form p").innerText(),"fixture-secret-form");
   assert.equal(await b.locator("[contenteditable] p").innerText(),"fixture-secret-edit");
   if (!realApp) assert.ok(!fs.readFileSync(path.join(scratch,"native-log"),"utf8").includes("fixture-secret"));
+  await popup.locator("#show-captions").click();
+  await b.locator("[data-patter-owned=captions]").waitFor({state:"hidden"});
+  popup=await popupFor(b);
+  await poll(()=>popup.evaluate("document.querySelector('#caption-display')?.hidden===false && document.querySelector('#show-captions')?.checked===false"),"manual display preference survives reopening popup");
+  assert.ok(await worker.evaluate(async()=>(await chrome.tabCapture.getCapturedTabs()).some(t=>t.status==="active")));
+  await popup.locator("#show-captions").click();
+  await b.locator("[data-patter-owned=captions]").waitFor();
+  console.log("PASS: manually hiding captions for an embedded player keeps its tab capture running and can be reversed from the popup.");
   await a.locator("video").evaluate(video=>video.play());
+  const siteCC=a.locator("#site-cc");
+  await siteCC.evaluate(el=>el.track.mode="showing");
+  await a.waitForFunction(()=>document.querySelector("#site-cc").track.activeCues.length>0);
   popup=await popupFor(a);
   await popup.locator("#capture").click();
+  await poll(()=>popup.evaluate("!document.querySelector('#player-captions').hidden"),"player CC explanation at startup");
+  const overlay=a.locator("[data-patter-owned=captions]");
+  assert.ok(!await overlay.isVisible());
+  assert.equal(await siteCC.evaluate(el=>el.track.mode),"showing");
+  await a.locator("video").evaluate(video=>video.pause());
+  assert.ok(!await overlay.isVisible());
+  await a.evaluate(()=>{ document.body.style.minHeight="220vh"; window.scrollTo(0,innerHeight); });
+  await overlay.waitFor();
+  await a.evaluate(()=>window.scrollTo(0,0));
+  await overlay.waitFor({state:"hidden"});
+  await a.locator("video").evaluate(video=>video.play());
+  await siteCC.evaluate(el=>el.track.mode="hidden");
+  await overlay.waitFor();
+  await poll(()=>popup.evaluate("document.querySelector('#player-captions').hidden"),"Patter resumes for a hidden track");
+  await a.addStyleTag({content:"body div, [data-patter-owned=captions] { display:block !important; }"});
+  await a.locator("video").evaluate(video=>{
+    const track=document.createElement("track");
+    track.id="extra-cc"; track.kind="captions"; track.label="Patter"; track.src="/captions.vtt";
+    video.append(track); track.track.mode="showing";
+  });
+  await overlay.waitFor({state:"hidden"});
+  await a.locator("#extra-cc").evaluate(el=>el.remove());
+  await overlay.waitFor();
+  await a.locator("video").evaluate(video=>video.addTextTrack("metadata","Chapters").mode="showing");
+  await checkCaption(a,realApp ? /library/i : /voice A/i,/station|voice B/i,realApp ? /图书馆|圖書館/ : /音频A/);
   await a.locator("#full").click();
   await poll(()=>a.evaluate(()=>document.fullscreenElement===document.querySelector("video")),"HTML video enters fullscreen");
   await poll(()=>a.evaluate(real=>{
@@ -337,6 +384,17 @@ while True:
     return track?.mode==="showing" && (real ? /library|图书馆|圖書館/i : /voice A/i).test(text);
   },!!realApp),"fullscreen video caption cue",60000);
   if (evidence) await a.screenshot({path:path.join(evidence,"chrome-fullscreen.png")});
+  await siteCC.evaluate(el=>el.track.mode="showing");
+  const ownMode=()=>a.locator("video").evaluate(video=>[...video.textTracks].find(t=>t.label==="Patter")?.mode);
+  await poll(async()=>await ownMode()==="disabled","Patter yields in fullscreen");
+  assert.equal(await siteCC.evaluate(el=>el.track.mode),"showing");
+  assert.ok(!await overlay.isVisible());
+  if (evidence) await a.screenshot({path:path.join(evidence,"chrome-player-cc.png")});
+  await siteCC.evaluate(el=>el.track.mode="disabled");
+  await poll(async()=>await ownMode()==="showing","Patter resumes in fullscreen");
+  await siteCC.evaluate(el=>el.track.mode="showing");
+  await poll(async()=>await ownMode()==="disabled","site track selected before uninstall");
+  console.log("PASS: existing player subtitles take precedence inline and fullscreen, hidden tracks and metadata do not suppress Patter, toggling CC restores the translation.");
   console.log("PASS: fullscreen video shows a native text-track cue while the other tab captions its cross-origin player at the viewport edge.");
   const uninstallAt=Date.now();
   await cdp.send("Extensions.uninstall",{id});
@@ -344,6 +402,7 @@ while True:
   await poll(async()=>!(await a.locator("[data-patter-owned]").count()) && !(await b.locator("[data-patter-owned]").count()),"uninstall cleans both pages");
   await poll(async()=>await b.locator("#first").innerText()==="The library opens on Friday.","uninstall restores original text");
   assert.equal(await a.locator("video").evaluate(video=>[...video.textTracks].find(t=>t.label==="Patter")?.mode),"disabled");
+  assert.equal(await siteCC.evaluate(el=>el.track.mode),"showing");
   await poll(async()=>!(await cdp.send("Target.getTargets",{filter:[{}]})).targetInfos.some(t=>t.url.startsWith("chrome-extension://"+id+"/")),"uninstall tears down extension contexts");
   if (realApp) {
     const support=path.join(prefs,"Patter");
