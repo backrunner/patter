@@ -123,7 +123,8 @@ Turn on **Automatic captions** in the quick panel, in **Sources**, or in the men
 - **Videos and calls start them, in browsers, players and meeting apps.** A video counts when it keeps the display awake. A call counts when the app also uses the microphone. Nothing covers the screen until there are words to show. FaceTime calls are not recognized, because a macOS service plays their sound.
 - **A pause of up to 30 seconds keeps them.** After that, they end by themselves.
 - **Stop applies to what is playing now.** The next video or call starts captions again. To caption other sound that is already playing, click **Start Captions** with no source selected.
-- **Music, games and sound without a video do not start them.** For an app such as a podcast player, add it under **Sources** and captions start whenever it plays sound. Choose **Never** to leave an app out. Apps excluded under **Settings → Privacy** are never captured.
+- **Music, games and sound without a video do not start them.** Dedicated music players (by macOS app category and built-in list) and audio-only playback in video players are ignored automatically. When **Skip music** is on (the default), Patter also uses macOS SoundAnalysis on automatic captures to skip songs and instrumental music (such as music videos in a browser) while keeping narration over background music.
+- **Process & app rules and blacklists.** Under **Sources → Automatic captions**, add apps or process names to **Blacklist…** (`Never`) to skip automatic captions while keeping manual capture available, or to **Always…** (such as a podcast player) to start whenever they play sound. You can also blacklist the active automatic app in one click from the quick panel or overlay context menu. Apps and processes excluded under **Settings → Privacy** are never captured in any mode.
 
 ### Chrome Extension
 

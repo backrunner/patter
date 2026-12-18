@@ -3,6 +3,29 @@ import XCTest
 @testable import CaptureKit
 @testable import Patter
 
+private final class FakeMusicFilter: AudioMusicFilter, @unchecked Sendable {
+    private let lock = NSLock()
+    private let onChange: (Bool) -> Void
+    private var suppressed = false
+    private var finished = false
+    private(set) var fedSampleCount = 0
+
+    init(onChange: @escaping (Bool) -> Void) { self.onChange = onChange }
+    var isSuppressed: Bool { lock.withLock { suppressed } }
+    var isFinished: Bool { lock.withLock { finished } }
+    func setSuppressed(_ value: Bool) {
+        let changed = lock.withLock { () -> Bool in
+            guard suppressed != value else { return false }
+            suppressed = value
+            return true
+        }
+        if changed { onChange(value) }
+    }
+    func feed(_ samples: [Float]) { lock.withLock { fedSampleCount += samples.count } }
+    func shouldSuppress(isDraft: Bool) -> Bool { lock.withLock { suppressed } }
+    func finish() { lock.withLock { finished = true } }
+}
+
 private final class FakeCapture: ProcessAudioInput, @unchecked Sendable {
     private let lock = NSLock()
     private var broken: AudioCaptureError?
@@ -78,7 +101,7 @@ final class AutomaticCaptionsTests: XCTestCase {
 
     override func setUp() {
         folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-        for key in ["automaticCaptions", "automaticCaptionRules", "preferSystemAudio", "preferredAudioApps", "excludedSources"] {
+        for key in ["automaticCaptions", "automaticCaptionRules", "skipAutomaticMusic", "preferSystemAudio", "preferredAudioApps", "excludedSources"] {
             saved[key] = UserDefaults.standard.object(forKey: key)
             UserDefaults.standard.removeObject(forKey: key)
         }
@@ -91,10 +114,12 @@ final class AutomaticCaptionsTests: XCTestCase {
     }
 
     /// Sound comes from a helper, as in every browser.
-    private func app(_ id: UInt32, _ bundle: String, category: String? = nil, microphone: Bool = false) -> AudioProcessSource {
+    private func app(_ id: UInt32, _ bundle: String, category: String? = nil, microphone: Bool = false,
+                     processName: String = "") -> AudioProcessSource {
         AudioProcessSource(objectID: id, pid: Int32(id) + 40_000, processStart: 7, bundleID: bundle + ".helper", name: bundle,
                            isRunningOutput: true, isRunningInput: microphone,
-                           application: AudioApplication(bundleID: bundle, name: bundle, category: category))
+                           application: AudioApplication(bundleID: bundle, name: bundle, category: category),
+                           processName: processName)
     }
     private var browser: AudioProcessSource { app(1, "test.Browser") }
 
@@ -240,11 +265,11 @@ final class AutomaticCaptionsTests: XCTestCase {
 
     @MainActor func testUncheckingTheSourceHoldsOnlyThatSource() async throws {
         let state = try makeState()
-        await play([browser, app(2, "test.Player", category: "public.app-category.video")], awake: ["test.Browser"], state)
+        await play([browser, app(2, "test.Player", category: "public.app-category.video")], awake: ["test.Browser", "test.Player"], state)
         XCTAssertEqual(state.active.count, 2)
         state.toggle(browser)
         await eventually("Unchecking did not stop the source.") { state.active.count == 1 }
-        await play([browser, app(2, "test.Player", category: "public.app-category.video")], awake: ["test.Browser"], after: 5, state)
+        await play([browser, app(2, "test.Player", category: "public.app-category.video")], awake: ["test.Browser", "test.Player"], after: 5, state)
         XCTAssertEqual(Array(state.active.keys), [2])
     }
 
@@ -282,7 +307,7 @@ final class AutomaticCaptionsTests: XCTestCase {
     @MainActor func testLockedScreenEndsCaptureAndUnlockingResumesIt() async throws {
         let state = try makeState()
         let film = app(2, "test.Player", category: "public.app-category.video")
-        await play([browser, film], awake: ["test.Browser"], state)
+        await play([browser, film], awake: ["test.Browser", "test.Player"], state)
         state.toggle(browser)
         await eventually("Unchecking did not stop the source.") { state.active.count == 1 }
         state.suspendCapture()
@@ -295,7 +320,7 @@ final class AutomaticCaptionsTests: XCTestCase {
 
         state.resumeAutomaticCaptions()
         await eventually("Unlocking did not resume the film.") { state.active.keys.contains(2) }
-        await play([browser, film], awake: ["test.Browser"], after: 1, state)
+        await play([browser, film], awake: ["test.Browser", "test.Player"], after: 1, state)
         XCTAssertEqual(Array(state.active.keys), [2], "The user stopped the other one before.")
     }
 
@@ -367,20 +392,20 @@ final class AutomaticCaptionsTests: XCTestCase {
         let state = try makeState()
         let film = app(2, "test.Player", category: "public.app-category.video")
         state.includeSystem = true
-        await play([browser, film], awake: ["test.Browser"], after: 0, state)
+        await play([browser, film], awake: ["test.Browser", "test.Player"], after: 0, state)
         state.stopAll()
         await eventually("Stop did not stop.") { state.active.isEmpty }
         await play([], after: 1, state)
         await play([], after: 31, state)
         state.start()
         XCTAssertTrue(state.monitoringSystem)
-        await play([browser, film], awake: ["test.Browser"], after: 1, state)
+        await play([browser, film], awake: ["test.Browser", "test.Player"], after: 1, state)
         XCTAssertEqual(state.active.count, 2)
         state.toggle(film)
         await eventually("Unchecking did not stop the source.") { state.active.count == 1 }
         state.stopAll()
         await eventually("Stop did not stop.") { state.active.isEmpty }
-        await play([browser, film], awake: ["test.Browser"], after: 1, state)
+        await play([browser, film], awake: ["test.Browser", "test.Player"], after: 1, state)
         XCTAssertFalse(state.running)
     }
 
@@ -503,5 +528,122 @@ final class AutomaticCaptionsTests: XCTestCase {
         }.value
         XCTAssertTrue(refused)
         XCTAssertEqual(state.active.count, 1)
+    }
+
+    @MainActor func testAudioOnlyInVideoPlayerAndBuiltInMusicAppsDoNotAutoStart() async throws {
+        let state = try makeState()
+        let vlc = app(10, "org.videolan.vlc", category: "public.app-category.video", processName: "VLC")
+        let netease = app(11, "com.netease.163music", category: nil, processName: "NeteaseMusic")
+        // Audio-only in VLC (no display wake) and NetEase Music (even WITH display wake for lyrics/MV) stay idle.
+        await play([vlc, netease], awake: ["com.netease.163music"], state)
+        await play([vlc, netease], awake: ["com.netease.163music"], after: 5, state)
+        XCTAssertFalse(state.running)
+
+        // Playing an actual video in VLC claims display wake and starts automatically.
+        await play([vlc, netease], awake: ["org.videolan.vlc", "com.netease.163music"], after: 1, state)
+        XCTAssertEqual(Array(state.active.keys), [10])
+
+        // Explicitly overriding a built-in music app with `.always` still works.
+        state.setAutomaticRule(.always, for: "com.netease.163music")
+        await play([vlc, netease], awake: ["org.videolan.vlc", "com.netease.163music"], after: 2, state)
+        await play([vlc, netease], awake: ["org.videolan.vlc", "com.netease.163music"], after: 2, state)
+        XCTAssertEqual(Set(state.active.keys), [10, 11])
+    }
+
+    @MainActor func testProcessNameBlacklistStopsAutomaticAndGlobalCaptureAndPersists() async throws {
+        let state = try makeState()
+        let player = app(12, "com.custom.MediaPlayer", category: nil, processName: "CustomMusicDaemon")
+        await play([player], awake: ["com.custom.MediaPlayer"], state)
+        XCTAssertEqual(Array(state.active.keys), [12])
+
+        // Blacklist by process name (case-insensitive) immediately stops active automatic capture.
+        XCTAssertTrue(state.setAutomaticRule(.never, forRuleInput: "custommusicdaemon"))
+        await eventually("Process blacklist did not stop automatic captions.") { state.active.isEmpty }
+        XCTAssertEqual(state.automaticBlacklist, ["process:custommusicdaemon"])
+        await play([player], awake: ["com.custom.MediaPlayer"], after: 5, state)
+        XCTAssertFalse(state.running)
+
+        // Persists across AppState reloads.
+        let reloaded = try makeState(enabled: false)
+        XCTAssertEqual(reloaded.automaticRules["process:custommusicdaemon"], .never)
+
+        // Global process-name exclusion also persists across reloads and blocks manual capture.
+        XCTAssertTrue(state.excludeRule(rawInput: "mpv"))
+        XCTAssertTrue(state.blocked.contains("process:mpv"))
+        let reloadedBlocked = try makeState(enabled: false)
+        XCTAssertTrue(reloadedBlocked.blocked.contains("process:mpv"))
+
+        // Case-insensitive rule deduplication prevents conflicting duplicate entries.
+        XCTAssertTrue(state.setAutomaticRule(.always, forRuleInput: "CustomMusicDaemon"))
+        XCTAssertEqual(state.automaticRules.count, 1)
+        XCTAssertEqual(state.automaticRule(forKey: "process:custommusicdaemon"), .always)
+        XCTAssertTrue(state.excludeRule(rawInput: "MPV"))
+        XCTAssertEqual(state.blocked.filter { $0.caseInsensitiveCompare("process:mpv") == .orderedSame }.count, 1)
+    }
+
+    @MainActor func testExcludeAndAllowWhilePlayingUpdatesAutomaticCaptionsImmediately() async throws {
+        let state = try makeState()
+        await play([browser], awake: ["test.Browser"], state)
+        XCTAssertEqual(Array(state.active.keys), [1])
+
+        state.exclude("test.Browser")
+        await eventually("Excluding did not stop active automatic capture.") { state.active.isEmpty }
+        XCTAssertFalse(state.holdingPlayback)
+
+        // Allowing the app back while the video is still playing resumes automatic captions right away.
+        state.allow("test.Browser")
+        await eventually("Allowing excluded app did not resume automatic capture.") { Array(state.active.keys) == [1] }
+    }
+
+    @MainActor func testAutomaticMusicGateTracksSuppressionAndRespondsToToggle() async throws {
+        let mac = self.mac
+        let lock = NSLock()
+        var filters: [FakeMusicFilter] = []
+        let pipeline = LivePipeline(
+            makeMusicFilter: { onChange in
+                let filter = FakeMusicFilter(onChange: onChange)
+                lock.withLock { filters.append(filter) }
+                return filter
+            },
+            prepareCapture: { source, _, _ in mac.capture(source.id) }
+        )
+        let state = AppState(pipeline: pipeline, chromeLeaseDirectory: folder,
+                             enumerateSources: { mac.catalog() }, enumerateInputs: { [] },
+                             readDisplayWake: { mac.readClaims() }, observePlayback: { mac.observe($0) },
+                             clock: { mac.now }, saveTranscripts: { false })
+        let remote = RemoteProfile(name: "Fixture", baseURL: try RemoteProfile.address("http://127.0.0.1:1"))
+        state.remoteConfiguration = RemoteConfiguration(devices: [remote], stages: .init(asr: remote.id, mt: remote.id))
+        addTeardownBlock { @MainActor in state.setAutomaticCaptions(false); state.pipeline.shutdown() }
+        state.setAutomaticCaptions(true)
+
+        XCTAssertTrue(state.skipAutomaticMusic)
+        await play([browser], awake: ["test.Browser"], state)
+        XCTAssertEqual(Array(state.active.keys), [1])
+        let activeFilter = try XCTUnwrap(lock.withLock { filters.last })
+
+        activeFilter.setSuppressed(true)
+        await eventually("State did not reflect music suppression.") { state.isSkippingMusic }
+        XCTAssertEqual(state.captionLanes, [])
+
+        // Switching inference route re-attaches the music filter for the new epoch cleanly.
+        state.pipeline.changeRoutes([1: try state.remoteConfiguration.route()])
+        await eventually("Route switch did not create a fresh music filter.") { lock.withLock { filters.count } >= 2 }
+        let postRouteFilter = try XCTUnwrap(lock.withLock { filters.last })
+        postRouteFilter.setSuppressed(true)
+        await eventually("Post-route music suppression did not update state.") { state.isSkippingMusic }
+
+        // Turning off "Skip music" disables the live music filter and clears skipping state immediately.
+        state.skipAutomaticMusic = false
+        await eventually("Disabling skipAutomaticMusic did not release filter.") { !state.isSkippingMusic && postRouteFilter.isFinished }
+
+        // Manual Start ("requested") never attaches a music filter even when skipAutomaticMusic is on.
+        state.stopAll()
+        await eventually("Stop did not stop.") { state.active.isEmpty }
+        state.skipAutomaticMusic = true
+        let countBeforeManual = lock.withLock { filters.count }
+        await play([browser], awake: [], after: 35, state)
+        state.start()
+        await eventually("Manual start did not start.") { state.active.count == 1 }
+        XCTAssertEqual(lock.withLock { filters.count }, countBeforeManual, "Manual start must allow transcribing music/lyrics.")
     }
 }

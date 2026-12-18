@@ -186,7 +186,8 @@ final class AutomaticPlaybackTests: XCTestCase {
         XCTAssertEqual(signal(), .unknown)
         XCTAssertEqual(signal(awake: true), .video)
         XCTAssertEqual(signal(calling: true), .sound)
-        XCTAssertEqual(signal("public.app-category.video"), .video)
+        XCTAssertEqual(signal("public.app-category.video"), .unknown, "Audio-only playback in a video player does not claim the display.")
+        XCTAssertEqual(signal("public.app-category.video", awake: true), .video)
         XCTAssertEqual(signal("public.app-category.music", awake: true, calling: true), .ignored)
         XCTAssertEqual(signal("public.app-category.role-playing-games", awake: true), .ignored)
         XCTAssertEqual(signal("public.app-category.games"), .ignored)
@@ -194,5 +195,26 @@ final class AutomaticPlaybackTests: XCTestCase {
         XCTAssertEqual(signal("public.app-category.music", rule: .always), .sound)
         XCTAssertEqual(signal("public.app-category.video", rule: .never, awake: true, calling: true), .ignored)
         XCTAssertEqual(signal(rule: .always, awake: true, owned: false), .ignored, "An unattributable process has no app to ask about.")
+    }
+
+    func testBuiltInMusicAppsAndProcessRules() {
+        var netease = source(1)
+        netease.application = AudioApplication(bundleID: "com.netease.163music", name: "NeteaseMusic", category: nil)
+        netease.processName = "NeteaseMusic"
+        XCTAssertEqual(AutomaticPlayback.signal(for: netease, rule: nil, awake: ["com.netease.163music"], calling: []), .ignored)
+        XCTAssertEqual(AutomaticPlayback.signal(for: netease, rule: .always, awake: [], calling: []), .sound)
+
+        var qqMusic = source(2)
+        qqMusic.application = AudioApplication(bundleID: "com.tencent.QQMusicMac", name: "QQ音乐", category: "public.app-category.entertainment")
+        qqMusic.processName = "QQMusic"
+        XCTAssertEqual(AutomaticPlayback.signal(for: qqMusic, rule: nil, awake: ["com.tencent.QQMusicMac"], calling: []), .ignored)
+
+        var browser = source(3)
+        browser.application = AudioApplication(bundleID: "com.example.Browser", name: "Example Browser", category: nil)
+        browser.processName = "BrowserHelper"
+        XCTAssertEqual(AutomaticPlayback.rule(for: browser, in: ["process:browserhelper": .never]), .never)
+        XCTAssertEqual(AutomaticPlayback.rule(for: browser, in: ["com.example.Browser": .always, "process:BrowserHelper": .never]), .never)
+        XCTAssertEqual(AutomaticPlayback.rule(for: browser, in: ["process:Example Browser": .always]), .always)
+        XCTAssertNil(AutomaticPlayback.rule(for: browser, in: ["process:OtherApp": .never]))
     }
 }

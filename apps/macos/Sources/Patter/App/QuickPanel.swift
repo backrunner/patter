@@ -103,7 +103,7 @@ struct QuickPanelView: View {
         }
     }
 
-    private var captioning: Bool { !state.active.isEmpty || reader.busy || model.browserActive }
+    private var captioning: Bool { (!state.active.isEmpty && !state.isSkippingMusic) || reader.busy || model.browserActive }
 
     private var statusTint: Color {
         if captioning { return .green }
@@ -113,7 +113,9 @@ struct QuickPanelView: View {
     private var statusText: String {
         var parts: [String] = []
         let count = state.active.count
-        if count > 0 {
+        if state.isSkippingMusic {
+            parts.append(l("Skipping music", "正在跳过音乐"))
+        } else if count > 0 {
             parts.append(count == 1 ? l("Captioning 1 source", "正在为 1 路生成字幕") : l("Captioning \(count) sources", "正在为 \(count) 路生成字幕"))
         } else if state.monitoringSystem {
             parts.append(l("Waiting for audio", "正在等待音频"))
@@ -186,6 +188,28 @@ struct QuickPanelView: View {
             if model.browserActive {
                 row(icon: "globe.desk", title: l("Chrome tab captions", "Chrome 标签页字幕")) {
                     Button(l("Stop", "停止")) { BrowserIntegration.stopSessions() }.controlSize(.small)
+                }
+            }
+            if !state.automaticApplications.isEmpty {
+                if state.automaticApplications.count == 1, let app = state.automaticApplications.first {
+                    Button { state.setAutomaticRule(.never, for: app.bundleID) } label: {
+                        HStack(spacing: 10) {
+                            rowIcon("nosign")
+                            Text(l("Never auto-caption “\(app.name)”", "不再为“\(app.name)”自动出字幕")).lineLimit(1)
+                            Spacer(minLength: 4)
+                        }
+                    }
+                    .buttonStyle(QuickRowStyle())
+                } else {
+                    row(icon: "nosign", title: l("Blacklist active app", "拉黑当前自动来源")) {
+                        Menu(l("Never…", "从不…")) {
+                            ForEach(state.automaticApplications, id: \.bundleID) { app in
+                                Button(l("Never auto-caption “\(app.name)”", "不再为“\(app.name)”自动出字幕")) {
+                                    state.setAutomaticRule(.never, for: app.bundleID)
+                                }
+                            }
+                        }.fixedSize().controlSize(.small)
+                    }
                 }
             }
             Button {

@@ -29,6 +29,8 @@ enum PipelineEvent {
     case stopped(UInt64, UInt64?)
     /// The capture broke by itself. Comes before `.stopped`, with the source's name.
     case interrupted(UInt64, String, Error)
+    /// Automatic music filtering started or stopped suppressing captions for this track.
+    case musicSuppressed(UInt64, Bool)
     case caption(Caption)
     case preview(Caption)
     case emptyFinal(Caption.ID)
@@ -147,6 +149,7 @@ private final class InputTrack {
     private(set) var earliestHostTime: UInt64 = 0
     var route = InferenceRoute.local
     var runner: RoutedInferenceWorker?
+    var musicFilter: AudioMusicFilter?
 
     init(name: String, epoch: UInt64, capture: ProcessAudioInput, channel: Int?, origin: UInt64) {
         self.name = name
@@ -248,11 +251,13 @@ final class LivePipeline {
     private var nextPowerCheck: UInt64 = 0
     private let prepareCapture: (AudioProcessSource, CaptureCancellation, Bool) throws -> ProcessAudioInput
     private let prepareInputCapture: (AudioInputDevice, CaptureCancellation, Bool) throws -> ProcessAudioInput
+    private let makeMusicFilter: (@escaping (Bool) -> Void) -> AudioMusicFilter
     private var tracks: [UInt64: InputTrack] = [:]
     private struct PendingSource {
         let token: UUID
         let cancellation: CaptureCancellation
         var route: InferenceRoute
+        var filterMusic = false
     }
     private var pending: [UInt64: PendingSource] = [:]
     private let preparation: OperationQueue = {
@@ -278,6 +283,9 @@ final class LivePipeline {
          prepareInputCapture: @escaping (AudioInputDevice, CaptureCancellation, Bool) throws -> ProcessAudioInput = {
              try AudioInputDeviceCapture(device: $0, cancellation: $1, stereo: $2)
          },
+         makeMusicFilter: @escaping (@escaping (Bool) -> Void) -> AudioMusicFilter = {
+             SoundAnalysisMusicGate(onChange: $0)
+         },
          prepareCapture: @escaping (AudioProcessSource, CaptureCancellation, Bool) throws -> ProcessAudioInput = {
              try ProcessAudioCapture(sources: [$0], cancellation: $1, stereo: $2)
          }) {
@@ -285,6 +293,7 @@ final class LivePipeline {
         self.startupTimeout = startupTimeout
         self.readPowerMode = readPowerMode
         self.prepareInputCapture = prepareInputCapture
+        self.makeMusicFilter = makeMusicFilter
         self.prepareCapture = prepareCapture
     }
 
@@ -292,18 +301,21 @@ final class LivePipeline {
 
     func start(_ sources: [AudioProcessSource], models: URL, translation: String?,
                alternateTranslation: String? = nil,
-               routes: [UInt64:InferenceRoute] = [:], stereoSources: Set<UInt32> = []) {
+               routes: [UInt64:InferenceRoute] = [:], stereoSources: Set<UInt32> = [],
+               musicFilteredSources: Set<UInt32> = []) {
         queue.async { [self] in
             if tracks.isEmpty && pending.isEmpty { modelRoot = models; target = translation; alternateTarget = alternateTranslation }
             for source in sources {
                 let stereo = stereoSources.contains(source.id)
+                let filterMusic = musicFilteredSources.contains(source.id)
                 let lanes = ProcessAudioLane.lanes(for: source.id, stereo: stereo)
                 let possible = ProcessAudioLane.lanes(for: source.id, stereo: true)
                 guard possible.allSatisfy({ tracks[$0.id] == nil && pending[$0.id] == nil }) else { continue }
                 let token = UUID()
                 let cancellation = CaptureCancellation()
                 for lane in lanes {
-                    pending[lane.id] = PendingSource(token: token, cancellation: cancellation, route: routes[UInt64(source.id)] ?? .local)
+                    pending[lane.id] = PendingSource(token: token, cancellation: cancellation,
+                                                     route: routes[UInt64(source.id)] ?? .local, filterMusic: filterMusic)
                 }
                 queue.asyncAfter(deadline: .now() + startupTimeout) { [weak self] in
                     guard let self else { return }
@@ -321,9 +333,9 @@ final class LivePipeline {
                     guard !cancellation.isCancelled else { return }
                     let outcome = Result { try prepareCapture(source, cancellation, stereo) }
                     queue.async { [self] in
-                        var requests = [(ProcessAudioLane, InferenceRoute)]()
+                        var requests = [(ProcessAudioLane, InferenceRoute, Bool)]()
                         for lane in lanes where pending[lane.id]?.token == token {
-                            if let entry = pending.removeValue(forKey: lane.id) { requests.append((lane, entry.route)) }
+                            if let entry = pending.removeValue(forKey: lane.id) { requests.append((lane, entry.route, entry.filterMusic)) }
                         }
                         guard !requests.isEmpty else {
                             if case .success(let tap) = outcome { tap.stop() }
@@ -336,7 +348,7 @@ final class LivePipeline {
                             for lane in lanes where !requests.contains(where: { $0.0.id == lane.id }) {
                                 tap.discardChannel(lane.channel ?? 0)
                             }
-                            for (lane, route) in requests {
+                            for (lane, route, shouldFilterMusic) in requests {
                                 let epoch = patter_core_start(core, lane.id)
                                 guard epoch != 0 else {
                                     tap.discardChannel(lane.channel ?? 0)
@@ -347,12 +359,13 @@ final class LivePipeline {
                                 let track = InputTrack(name: lane.name(source.name), epoch: epoch, capture: tap,
                                                        channel: lane.channel, origin: origin)
                                 track.route = route
+                                if shouldFilterMusic { attachMusicFilter(to: track, id: lane.id, epoch: epoch) }
                                 tracks[lane.id] = track
                                 emit(.started(lane.id, epoch, track.name))
                             }
                             if requests.contains(where: { tracks[$0.0.id] != nil }) { beginPolling() } else { tap.stop() }
                         case .failure(let error):
-                            for (lane, _) in requests {
+                            for (lane, _, _) in requests {
                                 emit(.interrupted(lane.id, source.name, error))
                                 emit(.stopped(lane.id, nil))
                             }
@@ -481,7 +494,43 @@ final class LivePipeline {
                     continue
                 }
                 track.changeRoute(route, epoch: epoch)
+                if track.musicFilter != nil {
+                    attachMusicFilter(to: track, id: id, epoch: epoch)
+                }
                 emit(.started(id, epoch, track.name))
+            }
+        }
+    }
+
+    /// Enable or disable live music suppression on pending or active automatic tracks.
+    func setMusicFilter(_ enabled: Bool, for ids: Set<UInt64>) {
+        guard !ids.isEmpty else { return }
+        queue.async { [self] in
+            for id in ids {
+                if pending[id] != nil {
+                    pending[id]?.filterMusic = enabled
+                    continue
+                }
+                guard let track = tracks[id] else { continue }
+                if enabled {
+                    if track.musicFilter == nil {
+                        attachMusicFilter(to: track, id: id, epoch: track.epoch)
+                    }
+                } else if track.musicFilter != nil {
+                    track.musicFilter?.finish()
+                    track.musicFilter = nil
+                    emit(.musicSuppressed(id, false))
+                }
+            }
+        }
+    }
+
+    private func attachMusicFilter(to track: InputTrack, id: UInt64, epoch: UInt64) {
+        track.musicFilter?.finish()
+        track.musicFilter = makeMusicFilter { [weak self] suppressed in
+            self?.queue.async { [weak self] in
+                guard let self, self.tracks[id]?.epoch == epoch else { return }
+                self.emit(.musicSuppressed(id, suppressed))
             }
         }
     }
@@ -517,6 +566,8 @@ final class LivePipeline {
             else { tap.stop() }
         }
         busy.removeValue(forKey: id)
+        track.musicFilter?.finish()
+        track.musicFilter = nil
         track.runner?.stop()
         track.runner = nil
         if tracks.isEmpty {
@@ -545,6 +596,7 @@ final class LivePipeline {
                     // HAL may still hold audio captured before the route changed.
                     guard chunk.hostTime >= track.earliestHostTime else { continue }
                     let (start, pcm) = try track.resample(chunk)
+                    track.musicFilter?.feed(pcm)
                     let time = AudioConvertHostTimeToNanos(chunk.hostTime)
                     guard pcm.withUnsafeBufferPointer({
                         patter_core_push(core, id, track.epoch, start, time, $0.baseAddress, $0.count)
@@ -587,13 +639,17 @@ final class LivePipeline {
             let updated = tracks.values.contains { $0.route.asr == nil } ? readPowerMode() : .normal
             if updated != powerMode { powerMode = updated; emit(.powerMode(updated)) }
         }
+        var suppressedDrafts = Set<UInt64>()
         while busy.count < maxInFlight {
             let excluded = Array(busy.keys)
             func next(_ draft: Bool) -> UnsafeMutablePointer<PatterSegment>? {
                 var skipped = excluded
-                if draft && powerMode != .normal {
-                    skipped += tracks.compactMap { id, track in
-                        track.route.asr == nil && !powerMode.allowsDraft(last: track.lastDraftAt, now: now) ? id : nil
+                if draft {
+                    skipped += suppressedDrafts
+                    if powerMode != .normal {
+                        skipped += tracks.compactMap { id, track in
+                            track.route.asr == nil && !powerMode.allowsDraft(last: track.lastDraftAt, now: now) ? id : nil
+                        }
                     }
                 }
                 return skipped.withUnsafeBufferPointer {
@@ -608,6 +664,14 @@ final class LivePipeline {
             let id = segment.source_id, epoch = segment.epoch, start = segment.start_ns, end = segment.end_ns
             let key = Caption.ID(source: id, epoch: epoch, segment: segment.segment_id)
             guard let track = tracks[id], let root = modelRoot else { break }
+            if let filter = track.musicFilter, filter.shouldSuppress(isDraft: isDraft) {
+                if isDraft {
+                    suppressedDrafts.insert(id)
+                } else {
+                    emit(.emptyFinal(key))
+                }
+                continue
+            }
             track.lastDraftAt = isDraft ? now : nil
             let name = track.name
             let token = UUID()
@@ -623,6 +687,7 @@ final class LivePipeline {
                 guard let self, let text = reply.text, !text.isEmpty else { return }
                 self.queue.async {
                     guard self.busy[id]?.token == token, patter_core_is_current(self.core, id, epoch) else { return }
+                    if self.tracks[id]?.musicFilter?.isSuppressed == true { return }
                     // Under `.hot` thermal throttling, suppress speculative partial churn and deliver final captions cleanly.
                     if self.powerMode == .hot && (isDraft || reply.stage == "asr_partial" || reply.stage == "partial") {
                         return
@@ -650,6 +715,10 @@ final class LivePipeline {
                     guard self.busy[id]?.token == token else { return }
                     self.busy.removeValue(forKey: id)
                     guard patter_core_is_current(self.core, id, epoch) else { return }
+                    if self.tracks[id]?.musicFilter?.isSuppressed == true {
+                        if !isDraft { self.emit(.emptyFinal(key)) }
+                        return
+                    }
                     switch result {
                     case .success(let reply):
                         if let text = reply.text, !text.isEmpty {

@@ -8,6 +8,7 @@ struct SourcesView: View {
     @State private var search = ""
     @State private var showExcluded = false
     @State private var showInactive = false
+    @State private var manualRuleTarget: AutomaticPlayback.Rule?
 
     var body: some View {
         List {
@@ -79,34 +80,98 @@ struct SourcesView: View {
                   .help(l("Caption audio files", "为音频文件生成字幕"))
                 Button { state.refresh() } label: { Label(l("Refresh", "刷新"), systemImage: "arrow.clockwise") }
                     .help(l("Refresh audio processes", "刷新音频进程"))
-                Button { showExcluded.toggle() } label: { Label(l("Excluded Sources", "已排除的来源"), systemImage: "nosign") }
-                    .help(l("Excluded sources", "已排除的来源"))
+                Button { showExcluded.toggle() } label: { Label(l("Blacklist & Excluded", "黑名单与已排除"), systemImage: "nosign") }
+                    .help(l("Excluded sources and automatic captions blacklist", "已排除的来源与自动字幕黑名单"))
                     .popover(isPresented: $showExcluded) {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text(l("Excluded sources", "已排除的来源")).font(.headline)
+                            Text(l("Blacklist & excluded sources", "黑名单与已排除的来源")).font(.headline)
                             exclusionRows
-                        }.padding().frame(minWidth: 280)
+                            Divider()
+                            HStack {
+                                Button(l("Privacy Settings…", "前往隐私设置…")) {
+                                    showExcluded = false
+                                    state.page = .privacy
+                                }.buttonStyle(.link)
+                                Spacer()
+                            }
+                        }.padding().frame(minWidth: 320, maxWidth: 400)
                     }
+            }
+        }
+        .sheet(item: $manualRuleTarget) { rule in
+            ManualRuleSheet(
+                title: rule == .never ? l("Add Blacklisted Process", "添加自动字幕黑名单进程") : l("Add Always-Captioned Process", "添加总是自动开始的进程"),
+                message: rule == .never
+                    ? l("Enter an app Bundle ID or process executable name. Automatic captions will skip it, while manual capture remains available.",
+                        "输入应用的 Bundle ID 或进程可执行文件名。自动字幕将跳过它，但你仍可手动勾选采集。")
+                    : l("Enter an app Bundle ID or process executable name. Automatic captions will start whenever it plays sound.",
+                        "输入应用的 Bundle ID 或进程可执行文件名。该应用或进程只要播放声音就会自动开始字幕。"),
+                confirmTitle: rule == .never ? l("Add to Blacklist", "加入黑名单") : l("Add", "添加")
+            ) { input in
+                state.setAutomaticRule(rule, forRuleInput: input)
             }
         }
         .onAppear { state.refresh() }
     }
 
-    /// Videos and calls need no list. This one is for everything else the user wants, or never wants.
+    /// Music suppression and per-app/process overrides (blacklist or always-on) for automatic captions.
     @ViewBuilder private var automaticRules: some View {
-        HStack {
-            SettingsLabel(title: l("Other apps", "其他应用"),
-                          detail: l("Also start whenever a chosen app plays sound, such as a podcast player.", "所选应用只要播放声音就自动开始，例如播客应用。"),
-                          icon: "plus.app")
-            Spacer()
-            Button(l("Add App…", "添加应用…")) { state.chooseAutomaticApplications() }
+        Toggle(isOn: $state.skipAutomaticMusic) {
+            SettingsLabel(title: l("Skip music", "跳过音乐播放"),
+                          detail: l("Ignore songs and instrumental music when captions start automatically, while keeping speech over background music.",
+                                    "自动开始字幕时跳过歌曲与纯音乐，保留带背景音乐的人声讲解。"),
+                          icon: "music.note")
         }
-        ForEach(state.automaticRules.keys.sorted(), id: \.self) { id in
-            HStack {
+        .toggleStyle(.switch)
+        .padding(.leading, 24)
+        HStack {
+            SettingsLabel(title: l("App & process rules", "应用与进程规则"),
+                          detail: l("Blacklist apps or processes that should never auto-caption, or add ones like podcasts to always start.",
+                                    "将不希望自动出字幕的应用或进程加入黑名单，或为播客等应用设置播放即开始。"),
+                          icon: "slider.horizontal.3")
+            Spacer()
+            HStack(spacing: 6) {
+                ProcessRuleMenu(
+                    title: l("Blacklist…", "添加黑名单…"),
+                    state: state,
+                    existing: Set(state.automaticBlacklist),
+                    allowTransientPID: false,
+                    chooseApplications: { state.chooseAutomaticApplications(rule: .never) },
+                    onSelectIdentity: { state.setAutomaticRule(.never, for: $0) },
+                    onSelectSource: { state.setAutomaticRule(.never, for: state.identity($0)) },
+                    onManualEntry: { manualRuleTarget = .never }
+                )
+                ProcessRuleMenu(
+                    title: l("Always…", "总是开始…"),
+                    state: state,
+                    existing: Set(state.automaticRules.filter { $0.value == .always }.keys),
+                    allowTransientPID: false,
+                    chooseApplications: { state.chooseAutomaticApplications(rule: .always) },
+                    onSelectIdentity: { state.setAutomaticRule(.always, for: $0) },
+                    onSelectSource: { state.setAutomaticRule(.always, for: state.identity($0)) },
+                    onManualEntry: { manualRuleTarget = .always }
+                )
+            }
+        }
+        .padding(.leading, 24)
+        let sortedRules = state.automaticRules.keys.sorted { lhs, rhs in
+            let leftNever = state.automaticRules[lhs] == .never
+            let rightNever = state.automaticRules[rhs] == .never
+            if leftNever != rightNever { return leftNever }
+            return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
+        }
+        ForEach(sortedRules, id: \.self) { id in
+            HStack(spacing: 8) {
                 ApplicationLabel(identity: id)
                 Spacer()
-                if state.blocked.contains(id) { StatusBadge(text: l("Excluded", "已排除"), tint: .secondary) }
+                if state.isGloballyExcluded(ruleKey: id) { StatusBadge(text: l("Excluded", "已彻底排除"), tint: .secondary) }
                 rulePicker(for: id).labelsHidden().fixedSize()
+                Button { state.setAutomaticRule(nil, for: id) } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help(l("Remove rule", "移除规则"))
+                .accessibilityLabel(l("Remove rule for ", "移除规则，") + id)
             }
             .padding(.leading, 32)
         }
@@ -114,11 +179,11 @@ struct SourcesView: View {
 
     private func rulePicker(for application: String) -> some View {
         Picker(l("Automatic captions", "自动字幕"), selection: Binding(
-            get: { state.automaticRules[application] }, set: { state.setAutomaticRule($0, for: application) }
+            get: { state.automaticRule(forKey: application) }, set: { state.setAutomaticRule($0, for: application) }
         )) {
             Text(l("For videos and calls", "仅视频与通话")).tag(AutomaticPlayback.Rule?.none)
             Text(l("Whenever it plays sound", "播放任何声音时")).tag(AutomaticPlayback.Rule?.some(.always))
-            Text(l("Never", "从不")).tag(AutomaticPlayback.Rule?.some(.never))
+            Text(l("Never (Blacklist)", "从不（黑名单）")).tag(AutomaticPlayback.Rule?.some(.never))
         }
     }
 
@@ -170,7 +235,12 @@ struct SourcesView: View {
 
     private var visibleSources: [AudioProcessSource] {
         state.sources.filter {
-            if !search.isEmpty { return $0.name.localizedCaseInsensitiveContains(search) || String($0.pid).contains(search) }
+            if !search.isEmpty {
+                return $0.name.localizedCaseInsensitiveContains(search)
+                    || $0.processName.localizedCaseInsensitiveContains(search)
+                    || $0.bundleID.localizedCaseInsensitiveContains(search)
+                    || String($0.pid).contains(search)
+            }
             return showInactive || $0.isRunningOutput || state.selected[$0.id] != nil || state.isEnrolled($0)
         }
     }
@@ -213,8 +283,9 @@ struct SourcesView: View {
                     }
                 }
                 Divider()
-                if state.automaticCaptions, let application = item.application { rulePicker(for: application.bundleID) }
-                Button(l("Exclude this source", "排除此来源")) { state.exclude(item) }
+                let ruleKey = state.identity(item)
+                if state.automaticCaptions, !ruleKey.hasPrefix("pid:") { rulePicker(for: ruleKey) }
+                Button(l("Exclude completely", "彻底排除此来源")) { state.exclude(item) }
             } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                 .accessibilityLabel(l("Options for ", "来源选项，") + item.name)
         }
@@ -257,15 +328,30 @@ struct SourcesView: View {
     }
 
     @ViewBuilder private var exclusionRows: some View {
-        if state.blocked.isEmpty {
-            Text(l("No exclusions", "暂无排除项")).foregroundStyle(.secondary)
+        let blacklist = state.automaticBlacklist
+        if state.blocked.isEmpty && blacklist.isEmpty {
+            Text(l("No blacklisted or excluded processes", "暂无黑名单或已排除的进程")).foregroundStyle(.secondary)
         }
-        ForEach(state.blocked.sorted(), id: \.self) { id in
-            HStack {
-                Text(verbatim: id)
-                Spacer()
-                Button(l("Allow", "重新允许")) { state.allow(id) }
-                    .accessibilityLabel(l("Allow ", "重新允许 ") + id)
+        if !blacklist.isEmpty {
+            Text(l("Automatic captions blacklist", "自动字幕黑名单")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            ForEach(blacklist, id: \.self) { id in
+                HStack(spacing: 10) {
+                    ApplicationLabel(identity: id)
+                    Spacer()
+                    Button(l("Remove", "移除")) { state.setAutomaticRule(nil, for: id) }
+                        .accessibilityLabel(l("Remove ", "移除 ") + id)
+                }
+            }
+        }
+        if !state.blocked.isEmpty {
+            Text(l("Globally excluded (Privacy)", "全局排除（隐私）")).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            ForEach(state.blocked.sorted(), id: \.self) { id in
+                HStack(spacing: 10) {
+                    ApplicationLabel(identity: id)
+                    Spacer()
+                    Button(l("Allow", "重新允许")) { state.allow(id) }
+                        .accessibilityLabel(l("Allow ", "重新允许 ") + id)
+                }
             }
         }
     }

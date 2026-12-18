@@ -102,6 +102,14 @@ final class AppState: ObservableObject {
     @Published private(set) var automaticCaptions = UserDefaults.standard.bool(forKey: "automaticCaptions")
     @Published private(set) var automaticRules = (UserDefaults.standard.dictionary(forKey: "automaticCaptionRules") as? [String: String] ?? [:])
         .compactMapValues(AutomaticPlayback.Rule.init)
+    @Published var skipAutomaticMusic = UserDefaults.standard.object(forKey: "skipAutomaticMusic") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(skipAutomaticMusic, forKey: "skipAutomaticMusic")
+            syncAutomaticMusicFilters()
+        }
+    }
+    /// Automatic tracks currently suppressed because SoundAnalysis classifies them as music.
+    @Published private(set) var musicSuppressedTracks = Set<UInt64>()
     /// Something the user stopped is still playing.
     @Published private(set) var holdingPlayback = false
     private var playback = AutomaticPlayback()
@@ -184,6 +192,42 @@ final class AppState: ObservableObject {
     var automaticApplications: [AudioApplication] {
         Set(automaticSources.compactMap { enrolled[$0]?.application }).sorted { $0.name < $1.name }
     }
+    /// True when every active automatic track is currently being skipped as music with no visible captions yet.
+    var isSkippingMusic: Bool {
+        !active.isEmpty && captionLanes.isEmpty && active.keys.allSatisfy { musicSuppressedTracks.contains($0) }
+    }
+    /// Apps/processes explicitly blacklisted from Automatic Captions (`.never`).
+    var automaticBlacklist: [String] {
+        automaticRules.filter { $0.value == .never }.keys.sorted()
+    }
+    func automaticRule(forKey key: String) -> AutomaticPlayback.Rule? {
+        if let exact = automaticRules[key] { return exact }
+        return automaticRules.first { $0.key.caseInsensitiveCompare(key) == .orderedSame }?.value
+    }
+    func isGloballyExcluded(ruleKey key: String) -> Bool {
+        blocked.contains { $0.caseInsensitiveCompare(key) == .orderedSame }
+    }
+
+    struct RunningApplicationOption: Identifiable, Hashable {
+        let bundleID: String
+        let name: String
+        let path: String
+        var id: String { bundleID }
+    }
+
+    /// Regular macOS apps currently open (even if silent right now), for quick blacklist/rule selection.
+    func runningApplications() -> [RunningApplicationOption] {
+        let own = Bundle.main.bundleIdentifier?.lowercased() ?? "app.patter.mac"
+        var seen = Set<String>()
+        return NSWorkspace.shared.runningApplications.compactMap { app -> RunningApplicationOption? in
+            guard app.activationPolicy == .regular,
+                  let id = app.bundleIdentifier, !id.isEmpty,
+                  id.lowercased() != own,
+                  seen.insert(id.lowercased()).inserted else { return nil }
+            let name = app.localizedName ?? id
+            return RunningApplicationOption(bundleID: id, name: name, path: app.bundleURL?.path ?? "")
+        }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
 
     func refresh() {
         guard !readingCatalog else { return }
@@ -251,6 +295,7 @@ final class AppState: ObservableObject {
     func identity(_ source: AudioProcessSource) -> String {
         if let owner = AudioSourceCatalog.policyIdentity(source) { return owner }
         if !source.bundleID.isEmpty { return source.bundleID }
+        if !source.processName.isEmpty { return AudioSourceCatalog.processRule(for: source.processName) }
         return "pid:\(source.pid)@\(source.processStart)"
     }
     func isBlocked(_ source: AudioProcessSource) -> Bool {
@@ -259,6 +304,12 @@ final class AppState: ObservableObject {
     }
     func exclude(_ source: AudioProcessSource) {
         exclude(identity(source))
+    }
+    @discardableResult
+    func excludeRule(rawInput: String) -> Bool {
+        guard let normalized = AudioSourceCatalog.normalizeRuleInput(rawInput) else { return false }
+        exclude(normalized)
+        return true
     }
     func chooseExcludedApplications() {
         let panel = NSOpenPanel()
@@ -273,7 +324,9 @@ final class AppState: ObservableObject {
             } else { issue = l("Could not identify this application.", "无法识别此应用。") }
         }
     }
-    private func exclude(_ identifier: String) {
+    func exclude(_ identifier: String) {
+        let existing = blocked.filter { $0.caseInsensitiveCompare(identifier) == .orderedSame }
+        existing.forEach { blocked.remove($0) }
         blocked.insert(identifier)
         var affected = Set<UInt64>()
         for item in Array(selected.values) + Array(enrolled.values) {
@@ -298,10 +351,15 @@ final class AppState: ObservableObject {
         preferredBundles.remove(identifier)
         UserDefaults.standard.set(Array(preferredBundles), forKey: "preferredAudioApps")
         UserDefaults.standard.set(Array(blocked.filter { !$0.hasPrefix("pid:") }), forKey: "excludedSources")
+        followPlayback(displayAwake: displayAwake)
     }
     func allow(_ id: String) {
-        blocked.remove(id)
+        let matching = blocked.filter { $0.caseInsensitiveCompare(id) == .orderedSame }
+        matching.forEach { blocked.remove($0) }
         UserDefaults.standard.set(Array(blocked.filter { !$0.hasPrefix("pid:") }), forKey: "excludedSources")
+        playback.reconsider(id)
+        if monitoringSystem { enrollSystemSources() }
+        followPlayback(displayAwake: displayAwake)
     }
 
     func toggle(_ source: AudioProcessSource) {
@@ -461,6 +519,9 @@ final class AppState: ObservableObject {
         }
         guard !list.isEmpty else { return }
         let stereo = Set(list.filter(independentChannels).map(\.id))
+        let musicFiltered: Set<UInt32> = automatic && skipAutomaticMusic
+            ? Set(list.filter { !playback.isRequested($0.id) }.map(\.id))
+            : []
         for source in list {
             enrolled[source.id] = source
             if automatic { automaticSources.insert(source.id) }
@@ -472,7 +533,8 @@ final class AppState: ObservableObject {
         }
         onActivity?(!active.isEmpty)
         pipeline.start(list, models: ModelLibrary.root, translation: target.isEmpty ? nil : target,
-                       alternateTranslation: effectiveAlternateTarget, routes:routes, stereoSources:stereo)
+                       alternateTranslation: effectiveAlternateTarget, routes:routes, stereoSources:stereo,
+                       musicFilteredSources: musicFiltered)
     }
 
     func addFiles(_ files: [URL], independentChannels: Bool = false) {
@@ -619,6 +681,7 @@ final class AppState: ObservableObject {
                 if let source = audioObjectForTrack[id], automaticSources.contains(source) { issue = nil }
             }
             if activeEpochs[id] != epoch { latest.removeValue(forKey: id); trimmedSegments.removeValue(forKey: id) }
+            musicSuppressedTracks.remove(id)
             starting.remove(id); active[id] = name
             activeEpochs[id] = epoch
             onActivity?(true)
@@ -626,6 +689,7 @@ final class AppState: ObservableObject {
             guard excludedWhileActive.remove(id) != nil || activeEpochs[id] == epoch else { return }
             activeEpochs.removeValue(forKey: id)
             trimmedSegments.removeValue(forKey: id)
+            musicSuppressedTracks.remove(id)
             starting.remove(id); active.removeValue(forKey: id); latest.removeValue(forKey: id)
             if let key = audioObjectForTrack.removeValue(forKey: id), !audioObjectForTrack.values.contains(key) {
                 let source = enrolled.removeValue(forKey: key)
@@ -690,6 +754,9 @@ final class AppState: ObservableObject {
             // A broken automatic capture reconnects. Speak up only when that does not help.
             let retrying = audioObjectForTrack[id].map { automaticSources.contains($0) && playback.failed($0, at: clock()) } ?? false
             if !retrying { issue = name + " · " + error.localizedDescription }
+        case let .musicSuppressed(id, suppressed):
+            guard active[id] != nil else { return }
+            if suppressed { musicSuppressedTracks.insert(id) } else { musicSuppressedTracks.remove(id) }
         case .issue(let message): issue = message
         case .powerMode(let mode): captionPowerMode = mode
         case .sessionFailure(let message): issue = message; stopSystemMonitoring()
@@ -747,27 +814,47 @@ extension AppState {
     }
 
     func setAutomaticRule(_ rule: AutomaticPlayback.Rule?, for application: String) {
+        for key in automaticRules.keys where key.caseInsensitiveCompare(application) == .orderedSame {
+            automaticRules.removeValue(forKey: key)
+        }
         automaticRules[application] = rule
-        UserDefaults.standard.set(automaticRules.mapValues(\.rawValue), forKey: "automaticCaptionRules")
+        let persisted = automaticRules.filter { !$0.key.hasPrefix("pid:") }.mapValues(\.rawValue)
+        UserDefaults.standard.set(persisted, forKey: "automaticCaptionRules")
         if rule == .never {
-            automaticSources.filter { enrolledOwners[$0] == application }.forEach(stopTracks)
+            automaticSources.filter {
+                guard let source = enrolled[$0] else { return false }
+                return AudioSourceCatalog.matchesRule(application, source: source, owner: enrolledOwners[$0])
+            }.forEach(stopTracks)
         } else {
             playback.reconsider(application)
         }
         followPlayback(displayAwake: displayAwake)
     }
-    func chooseAutomaticApplications() {
+    @discardableResult
+    func setAutomaticRule(_ rule: AutomaticPlayback.Rule?, forRuleInput rawInput: String) -> Bool {
+        guard let normalized = AudioSourceCatalog.normalizeRuleInput(rawInput) else { return false }
+        setAutomaticRule(rule, for: normalized)
+        return true
+    }
+    func chooseAutomaticApplications(rule: AutomaticPlayback.Rule = .always) {
         let panel = NSOpenPanel()
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
         panel.allowedContentTypes = [.applicationBundle]
         panel.allowsMultipleSelection = true
-        panel.prompt = l("Add", "添加")
+        panel.prompt = rule == .never ? l("Blacklist", "加入黑名单") : l("Add", "添加")
         guard panel.runModal() == .OK else { return }
         for url in panel.urls {
             if let identifier = Bundle(url: url)?.bundleIdentifier, !identifier.isEmpty {
-                setAutomaticRule(.always, for: identifier)
+                setAutomaticRule(rule, for: identifier)
             } else { issue = l("Could not identify this application.", "无法识别此应用。") }
         }
+    }
+
+    private func syncAutomaticMusicFilters() {
+        let automaticTracks = Set(audioObjectForTrack.compactMap { trackID, sourceID in
+            automaticSources.contains(sourceID) && !playback.isRequested(sourceID) ? trackID : nil
+        })
+        pipeline.setMusicFilter(skipAutomaticMusic, for: automaticTracks)
     }
 
     /// Captions the user starts for a Chrome tab replace a capture that started by itself.
@@ -796,7 +883,7 @@ extension AppState {
         let calling = Set(sources.filter(\.isRunningInput).compactMap { $0.application?.bundleID })
         let rules = automaticRules
         let change = playback.update(playing, at: now) { source in
-            AutomaticPlayback.signal(for: source, rule: source.application.flatMap { rules[$0.bundleID] },
+            AutomaticPlayback.signal(for: source, rule: AutomaticPlayback.rule(for: source, in: rules),
                                      awake: displayAwake, calling: calling)
         }
         // System audio captions the rest. Keep track of what the user left out, so that Stop

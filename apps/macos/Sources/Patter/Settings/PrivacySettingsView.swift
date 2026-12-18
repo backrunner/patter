@@ -9,6 +9,7 @@ struct PrivacySettingsView: View {
     @AppStorage("saveTranscripts") private var archive = false
     @State private var screenAllowed = CGPreflightScreenCaptureAccess()
     @State private var accessibilityAllowed = AXIsProcessTrusted()
+    @State private var showManualExclude = false
 
     var body: some View {
         Form {
@@ -48,23 +49,35 @@ struct PrivacySettingsView: View {
               footer: { SettingsFooter(l("Audio stays in memory.", "原始音频仅在内存中处理。")) }
             Section {
                 if state.blocked.isEmpty {
-                    Text(l("No excluded apps", "暂无排除的应用")).foregroundStyle(.secondary)
+                    Text(l("No excluded apps or processes", "暂无排除的应用或进程")).foregroundStyle(.secondary)
                 }
                 ForEach(state.blocked.sorted(), id: \.self) { identity in
                     ExcludedSourceRow(identity: identity) { state.allow(identity) }
                 }
-                Menu(l("Exclude a Source…", "排除来源…")) {
-                    Button(l("Choose Applications…", "选择应用…")) { state.chooseExcludedApplications() }
-                    if !state.sources.isEmpty { Divider() }
-                    ForEach(state.sources) { source in
-                        Button("\(source.name) · PID \(source.pid)") { state.exclude(source) }.disabled(state.isBlocked(source))
-                    }
-                }.fixedSize()
-            } header: { Text(l("Excluded sources", "已排除的来源")) }
-              footer: { SettingsFooter(l("Patter never captures these apps, including when following system audio.",
-                               "Patter 不会采集这些应用，包括跟随系统声音时。")) }
+                ProcessRuleMenu(
+                    title: l("Exclude a Process or App…", "排除进程或应用…"),
+                    state: state,
+                    existing: state.blocked,
+                    chooseApplications: { state.chooseExcludedApplications() },
+                    onSelectIdentity: { state.exclude($0) },
+                    onSelectSource: { state.exclude($0) },
+                    onManualEntry: { showManualExclude = true }
+                )
+            } header: { Text(l("Excluded processes & apps", "已排除的进程与应用")) }
+              footer: { SettingsFooter(l("Patter never captures these apps or processes in any mode, including Automatic Captions and System Audio.",
+                               "Patter 在任何模式下都不会采集这些应用或进程，包括自动字幕与系统声音。")) }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $showManualExclude) {
+            ManualRuleSheet(
+                title: l("Exclude Process or App", "排除进程或应用"),
+                message: l("Enter an app Bundle ID or process executable name. Patter will never capture audio from it in any mode.",
+                           "输入应用的 Bundle ID 或进程可执行文件名。Patter 在任何模式下都不会采集其声音。"),
+                confirmTitle: l("Exclude", "排除")
+            ) { input in
+                state.excludeRule(rawInput: input)
+            }
+        }
         .onAppear { state.refresh(); refreshPermissions() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshPermissions() }
     }

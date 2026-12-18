@@ -187,7 +187,7 @@ private final class BenchmarkSession {
         case .interrupted(_, let name, let error):
             problem = name + " · " + error.localizedDescription
             record("error", ["message": problem ?? ""])
-        case .emptyFinal: break
+        case .emptyFinal, .musicSuppressed: break
         case .powerMode(let mode): record("power_mode", ["mode": mode.rawValue])
         }
     }

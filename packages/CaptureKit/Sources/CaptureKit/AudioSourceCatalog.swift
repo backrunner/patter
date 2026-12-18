@@ -20,6 +20,8 @@ public struct AudioProcessSource: Identifiable, Hashable, Sendable {
     public let isRunningOutput: Bool
     public var isRunningInput = false
     public var application: AudioApplication?
+    /// Executable filename of this process (e.g. "mpv" or "QQMusic"), used for process-name rules.
+    public var processName = ""
     public var id: AudioObjectID { objectID }
 
     func matchesIdentity(pid: Int32, start: UInt64, bundle: String) -> Bool {
@@ -124,11 +126,14 @@ public enum AudioSourceCatalog {
         let input = (try? property(object, kAudioProcessPropertyIsRunningInput, initial: UInt32(0))) ?? 0
         let previous = lock.withLock { known[pid] }
         let owner = (previous?.processStart == birth ? previous?.application : nil) ?? application(of: pid, started: birth)
+        let processName = (previous?.processStart == birth && !(previous?.processName.isEmpty ?? true) ? previous?.processName : nil)
+            ?? executableName(of: pid, started: birth) ?? ""
         // A helper is either unnamed or named after its job. Show the app people know.
         let name = owner?.name ?? NSRunningApplication(processIdentifier: pid)?.localizedName
-            ?? (bundle.isEmpty ? "PID \(pid)" : bundle)
+            ?? (!processName.isEmpty ? processName : (bundle.isEmpty ? "PID \(pid)" : bundle))
         return AudioProcessSource(objectID: object, pid: pid, processStart: birth, bundleID: bundle, name: name,
-                                  isRunningOutput: output != 0, isRunningInput: input != 0, application: owner)
+                                  isRunningOutput: output != 0, isRunningInput: input != 0, application: owner,
+                                  processName: processName)
     }
 
     static func bundleID(_ object: AudioObjectID) throws -> String {

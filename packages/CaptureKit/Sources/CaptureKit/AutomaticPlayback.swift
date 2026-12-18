@@ -16,8 +16,11 @@ public struct AutomaticPlayback {
         public static func < (left: Self, right: Self) -> Bool { left.rawValue < right.rawValue }
     }
 
-    /// The user's choice for one app. Without one, its videos and calls are captioned.
-    public enum Rule: String, Sendable { case always, never }
+    /// The user's choice for one app or process. Without one, its videos and calls are captioned.
+    public enum Rule: String, Sendable, Identifiable {
+        case always, never
+        public var id: String { rawValue }
+    }
 
     /// Long enough to skip an alert, short enough to catch the start of a call.
     static let settle: TimeInterval = 2
@@ -54,13 +57,70 @@ public struct AutomaticPlayback {
 
     public init() {}
 
+    /// Well-known desktop music players that often omit `public.app-category.music`
+    /// or declare a generic category while still holding display assertions (e.g. lyrics/MV views).
+    public static let builtInMusicBundleIDs: Set<String> = [
+        "com.apple.music",
+        "com.spotify.client",
+        "com.netease.163music",
+        "com.tencent.qqmusicmac",
+        "com.tencent.qqmusic",
+        "com.kugou.mac",
+        "com.kugou.kugoumusic",
+        "com.kuwo.mac",
+        "com.kuwo.kwplayer",
+        "com.luna.music",
+        "com.bytedance.luna",
+        "com.sodamusic.mac",
+        "com.qier222.yesplaymusic",
+        "com.electron.yesplaymusic",
+        "com.listen1.desktop",
+        "cn.toside.music.desktop",
+        "com.tidal.desktop",
+        "com.qobuz.qobuzdesktop",
+        "com.deezer.deezer-desktop",
+        "com.amazon.music",
+        "com.github.th-ch.youtube-music",
+        "sh.cider.electron",
+        "sh.cider.cider",
+        "com.audirvana.audirvana",
+        "com.audirvana.audirvana-studio",
+        "com.audirvana.audirvana-origin",
+        "com.roonlabs.roon",
+        "com.foobar2000.mac",
+        "com.swinsian.swinsian",
+        "org.cogx.cog",
+        "com.coppertino.vox",
+        "com.dopamine.desktop",
+        "com.plexamp.plexamp",
+        "tv.plex.plexamp",
+    ]
+
+    public static func isBuiltInMusic(_ application: AudioApplication) -> Bool {
+        if application.category == "public.app-category.music" { return true }
+        let id = application.bundleID.lowercased()
+        return builtInMusicBundleIDs.contains { id == $0 || id.hasPrefix($0 + ".") }
+    }
+
+    /// Resolves any matching user rule (by bundle ID or `process:<name>`). `.never` takes precedence.
+    public static func rule(for source: AudioProcessSource, in rules: [String: Rule]) -> Rule? {
+        var matched: Rule?
+        let owner = source.application?.bundleID
+        for (key, value) in rules {
+            guard AudioSourceCatalog.matchesRule(key, source: source, owner: owner) else { continue }
+            if value == .never { return .never }
+            matched = value
+        }
+        return matched
+    }
+
     /// An app's power claim reveals a video and an open microphone reveals a call.
-    /// Neither needs a list of known apps.
+    /// Video players playing audio-only tracks do not claim the display and stay `.unknown`.
     public static func signal(for source: AudioProcessSource, rule: Rule?, awake: Set<String>, calling: Set<String>) -> Signal {
         guard rule != .never, let application = source.application else { return .ignored }
         let category = application.category ?? ""
-        if rule == nil, category == "public.app-category.music" || category.hasSuffix("games") { return .ignored }
-        if awake.contains(application.bundleID) || category == "public.app-category.video" { return .video }
+        if rule == nil, isBuiltInMusic(application) || category.hasSuffix("games") { return .ignored }
+        if awake.contains(application.bundleID) { return .video }
         return rule == .always || calling.contains(application.bundleID) ? .sound : .unknown
     }
 
@@ -185,9 +245,12 @@ public struct AutomaticPlayback {
         }
     }
 
-    /// The user chose a rule for this app, which outweighs an earlier Stop.
-    public mutating func reconsider(_ application: String) {
-        playbacks = playbacks.filter { $0.value.phase != .stopped || $0.value.source.application?.bundleID != application }
+    /// The user chose a rule for this app or process, which outweighs an earlier Stop.
+    public mutating func reconsider(_ ruleKey: String) {
+        playbacks = playbacks.filter {
+            $0.value.phase != .stopped
+                || !AudioSourceCatalog.matchesRule(ruleKey, source: $0.value.source, owner: $0.value.source.application?.bundleID)
+        }
     }
 
     public mutating func heard(_ id: UInt32, at now: TimeInterval) { playbacks[id]?.lastReason = now }

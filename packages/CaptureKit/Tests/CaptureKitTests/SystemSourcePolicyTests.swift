@@ -134,4 +134,32 @@ final class SystemSourcePolicyTests: XCTestCase {
         XCTAssertTrue(AudioSourceCatalog.isBlocked(fixture, owner: nil, by: ["pid:27@42"]))
         XCTAssertFalse(AudioSourceCatalog.isBlocked(fixture, owner: nil, by: ["pid:27@41"]))
     }
+
+    func testPersistentProcessNameRulesAndNormalization() {
+        XCTAssertEqual(AudioSourceCatalog.normalizeRuleInput("  com.netease.163music  "), "com.netease.163music")
+        XCTAssertEqual(AudioSourceCatalog.normalizeRuleInput("io.mpv"), "io.mpv")
+        XCTAssertEqual(AudioSourceCatalog.normalizeRuleInput("QQMusic"), "process:QQMusic")
+        XCTAssertEqual(AudioSourceCatalog.normalizeRuleInput("QQMusic.app"), "process:QQMusic")
+        XCTAssertEqual(AudioSourceCatalog.normalizeRuleInput("python3.12"), "process:python3.12")
+        XCTAssertEqual(AudioSourceCatalog.normalizeRuleInput("/opt/homebrew/bin/mpv"), "process:mpv")
+        XCTAssertEqual(AudioSourceCatalog.normalizeRuleInput("process: mpv "), "process:mpv")
+        XCTAssertNil(AudioSourceCatalog.normalizeRuleInput("   "))
+        XCTAssertNil(AudioSourceCatalog.normalizeRuleInput("process:"))
+        XCTAssertEqual(AudioSourceCatalog.processRuleName(from: "process:QQMusic"), "QQMusic")
+        XCTAssertNil(AudioSourceCatalog.processRuleName(from: "com.tencent.QQMusicMac"))
+
+        var player = AudioProcessSource(objectID: 18, pid: 28, processStart: 99,
+                                        bundleID: "com.example.player.helper", name: "Example Player",
+                                        isRunningOutput: true,
+                                        application: AudioApplication(bundleID: "com.example.player", name: "Example Player"),
+                                        processName: "mpv")
+        XCTAssertTrue(AudioSourceCatalog.isBlocked(player, owner: "com.example.player", by: ["process:MPV"]))
+        XCTAssertTrue(AudioSourceCatalog.isBlocked(player, owner: "com.example.player", by: ["process:example player"]))
+        XCTAssertFalse(AudioSourceCatalog.isBlocked(player, owner: "com.example.player", by: ["process:vlc"]))
+        let selected = AudioSourceCatalog.systemSelection(from: [player], excluding: ["process:mpv"], claimed: []) { _ in "com.example.player" }
+        XCTAssertTrue(selected.isEmpty)
+
+        player.processName = ""
+        XCTAssertTrue(AudioSourceCatalog.isBlocked(player, owner: nil, by: ["process:Example Player"]))
+    }
 }

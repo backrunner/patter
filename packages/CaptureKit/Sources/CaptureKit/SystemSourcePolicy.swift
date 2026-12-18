@@ -42,6 +42,13 @@ extension AudioSourceCatalog {
         return bundle
     }
 
+    static func executableName(of pid: pid_t, started: UInt64) -> String? {
+        guard pid > 0, started != 0, PatterProcessStart(pid) == started,
+              let path = executable(of: pid), PatterProcessStart(pid) == started else { return nil }
+        let name = path.lastPathComponent
+        return name.isEmpty ? nil : name
+    }
+
     private static func executable(of pid: pid_t) -> URL? {
         guard pid > 0 else { return nil }
         var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
@@ -67,21 +74,74 @@ extension AudioSourceCatalog {
                    isDirectory: true)
     }
 
-    /// Bundle rules include nested helpers. A single-incarnation exclusion never
-    /// follows a recycled PID.
-    public static func isBlocked(_ source: AudioProcessSource, owner: String?, by rules: Set<String>) -> Bool {
-        rules.contains("pid:\(source.pid)@\(source.processStart)")
-            || matchesBundleRule(source.bundleID, rules: rules)
-            || (owner.map { matchesBundleRule($0, rules: rules) } ?? false)
+    public static let processRulePrefix = "process:"
+
+    /// Persistent rule identifier matching a process by executable or display name.
+    public static func processRule(for name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix(processRulePrefix) {
+            return processRulePrefix + trimmed.dropFirst(processRulePrefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return processRulePrefix + trimmed
     }
 
-    private static func matchesBundleRule(_ bundle: String, rules: Set<String>) -> Bool {
-        guard !bundle.isEmpty else { return false }
-        let id = bundle.lowercased()
-        return rules.contains { rule in
-            let key = rule.lowercased()
-            return id == key || id.hasPrefix(key + ".")
+    /// Returns the process name if `rule` is a `process:<name>` rule.
+    public static func processRuleName(from rule: String) -> String? {
+        let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix(processRulePrefix) else { return nil }
+        let name = trimmed.dropFirst(processRulePrefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+
+    /// Normalizes free-form user input into either a bundle ID rule or a `process:<name>` rule.
+    public static func normalizeRuleInput(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let name = processRuleName(from: trimmed) { return processRulePrefix + name }
+        if trimmed.lowercased().hasPrefix(processRulePrefix) { return nil }
+        if trimmed.hasPrefix("pid:") { return trimmed }
+        let candidate = trimmed.contains("/") ? URL(fileURLWithPath: trimmed).lastPathComponent : trimmed
+        guard !candidate.isEmpty else { return nil }
+        if candidate.lowercased().hasSuffix(".app") {
+            let base = String(candidate.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+            return base.isEmpty ? nil : processRulePrefix + base
         }
+        let parts = candidate.split(separator: ".", omittingEmptySubsequences: false)
+        let firstAllLetters = parts.first.map { !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isLetter } } ?? false
+        let lastNotAllDigits = parts.last.map { !$0.isEmpty && !$0.allSatisfy { $0.isASCII && $0.isNumber } } ?? false
+        let validParts = parts.allSatisfy {
+            !$0.isEmpty && $0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+        }
+        let looksLikeBundleID = !trimmed.contains("/") && parts.count >= 2 && validParts && firstAllLetters && lastNotAllDigits
+        return looksLikeBundleID ? candidate : processRulePrefix + candidate
+    }
+
+    /// Matches one exclusion or automatic-caption rule against a process source.
+    /// Supports single-incarnation `pid:<pid>@<start>`, persistent `process:<name>`,
+    /// and bundle ID rules (covering nested helpers).
+    public static func matchesRule(_ rule: String, source: AudioProcessSource, owner: String? = nil) -> Bool {
+        if rule == "pid:\(source.pid)@\(source.processStart)" { return true }
+        if let expected = processRuleName(from: rule)?.lowercased() {
+            let candidates = [source.processName, source.name, source.application?.name ?? ""]
+            return candidates.contains { !$0.isEmpty && $0.lowercased() == expected }
+        }
+        let resolvedOwner = owner ?? source.application?.bundleID
+        return matchesBundleRule(source.bundleID, rule: rule)
+            || (resolvedOwner.map { matchesBundleRule($0, rule: rule) } ?? false)
+    }
+
+    /// Bundle rules include nested helpers. Process-name rules persist across launches,
+    /// while single-incarnation PID exclusions never follow a recycled PID.
+    public static func isBlocked(_ source: AudioProcessSource, owner: String?, by rules: Set<String>) -> Bool {
+        rules.contains { matchesRule($0, source: source, owner: owner) }
+    }
+
+    private static func matchesBundleRule(_ bundle: String, rule: String) -> Bool {
+        guard !bundle.isEmpty, !rule.isEmpty,
+              !rule.hasPrefix("pid:"), !rule.lowercased().hasPrefix(processRulePrefix) else { return false }
+        let id = bundle.lowercased()
+        let key = rule.lowercased()
+        return id == key || id.hasPrefix(key + ".")
     }
 
     /// HAL snapshots are filtered before their explicit positive taps are prepared.
