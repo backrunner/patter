@@ -82,6 +82,102 @@ final class ScreenTranslationTests: XCTestCase {
         if !overlaps.isEmpty { XCTAssertGreaterThanOrEqual(overlaps.sorted()[overlaps.count / 2], 0.8) }
     }
 
+    func testJapaneseRecoveryGuardsPreserveSpacedChineseAndSiblingColumns() {
+        XCTAssertTrue(ScreenReader.needsJapaneseRetry("書館 金曜日 開館 。"))
+        XCTAssertTrue(ScreenReader.needsJapaneseRetry("東京駅 到着 。"))
+        XCTAssertTrue(ScreenReader.needsJapaneseRetry("明日の会議 午前十時 。"))
+        XCTAssertTrue(ScreenReader.needsJapaneseRetry("図書館 開館"))
+        XCTAssertFalse(ScreenReader.needsJapaneseRetry("図書館は金曜日に開館します。"))
+        XCTAssertFalse(ScreenReader.needsJapaneseRetry("图书馆星期五开放。"))
+        XCTAssertFalse(ScreenReader.needsJapaneseRetry("The library opens on Friday."))
+        XCTAssertFalse(ScreenReader.needsJapaneseRetry("تفتح المكتبة أبوابها يوم الجمعة."))
+
+        let shiftedBox = CGRect(x: 0.208, y: 0.327, width: 0.248, height: 0.062)
+        let fullBox = CGRect(x: 0.188, y: 0.327, width: 0.268, height: 0.062)
+        let chineseBox = CGRect(x: 0.187, y: 0.577, width: 0.172, height: 0.062)
+        let merged = ScreenReader.mergeJapaneseRecovery(
+            [
+                .init(text: "图书馆 星期五 开放", confidence: 0.5, bounds: chineseBox),
+                .init(text: "書館 金曜日 開館 。", confidence: 0.3, bounds: shiftedBox)
+            ],
+            candidates: [
+                .init(text: "圏ギ倌 星期五 开放", confidence: 0.3, bounds: chineseBox),
+                .init(text: "図書館は金曜日に開館します。", confidence: 1.0, bounds: fullBox)
+            ]
+        )
+        XCTAssertEqual(merged[0].text, "图书馆 星期五 开放")
+        XCTAssertEqual(merged[1].text, "図書館は金曜日に開館します。")
+        XCTAssertEqual(merged[1].bounds, fullBox)
+
+        // Preserves genuine spaced Chinese even if a higher-confidence ja-JP candidate strips spaces without recovering Kana.
+        let preservedChinese = ScreenReader.mergeJapaneseRecovery(
+            [.init(text: "繁體中文 測試 項目", confidence: 0.5, bounds: chineseBox)],
+            candidates: [.init(text: "繁體中文測試項目", confidence: 1.0, bounds: chineseBox)]
+        )
+        XCTAssertEqual(preservedChinese[0].text, "繁體中文 測試 項目")
+
+        // Rejects a candidate box that would swallow an adjacent column on the same row.
+        let leftCol = CGRect(x: 0.05, y: 0.5, width: 0.25, height: 0.06)
+        let rightCol = CGRect(x: 0.50, y: 0.5, width: 0.25, height: 0.06)
+        let mergedCols = ScreenReader.mergeJapaneseRecovery(
+            [
+                .init(text: "图书馆星期五开放。", confidence: 1.0, bounds: leftCol),
+                .init(text: "書館 金曜日 開館 。", confidence: 0.5, bounds: rightCol)
+            ],
+            candidates: [
+                .init(text: "図書館は金曜日に開館します。", confidence: 1.0, bounds: leftCol.union(rightCol))
+            ]
+        )
+        XCTAssertEqual(mergedCols[1].text, "書館 金曜日 開館 。")
+    }
+
+    @MainActor func testDarkSurfaceKanjiHeavyJapaneseAndTraditionalChineseOCR() async throws {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        let available = Set(try request.supportedRecognitionLanguages())
+        guard available.contains("ja-JP"), available.contains("zh-Hant") else {
+            throw XCTSkip("Vision ja-JP and zh-Hant models are required.")
+        }
+        let samples = [
+            "東京駅に到着しました。",
+            "明日の会議は午前十時からです。",
+            "図書館は金曜日に開館します。",
+            "音声認識と翻訳を開始します。"
+        ]
+        let width = 1200, height = 130 * samples.count
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        context.setFillColor(gray: 0.08, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        for (i, text) in samples.enumerated() {
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+                .font: NSFont.systemFont(ofSize: 25), .foregroundColor: NSColor.white
+            ]))
+            context.textPosition = CGPoint(x: 225, y: height - 80 - 130 * i)
+            CTLineDraw(line, context)
+        }
+        let recognized = try await ScreenReader.recognize(try XCTUnwrap(context.makeImage()))
+        func normalized(_ s: String) -> String { String(s.filter { $0.isLetter || $0.isNumber }) }
+        XCTAssertEqual(recognized.map { normalized($0.text) }, samples.map(normalized))
+
+        // Ensure Traditional Chinese lines are not degraded or dropped.
+        let zhSamples = ["圖書館準備開門，讀者可以借書。", "我們今天去台北看電影。"]
+        let zhHeight = 130 * zhSamples.count
+        let zhContext = try XCTUnwrap(CGContext(data: nil, width: width, height: zhHeight, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        zhContext.setFillColor(gray: 0.08, alpha: 1)
+        zhContext.fill(CGRect(x: 0, y: 0, width: width, height: zhHeight))
+        for (i, text) in zhSamples.enumerated() {
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+                .font: NSFont.systemFont(ofSize: 25), .foregroundColor: NSColor.white
+            ]))
+            zhContext.textPosition = CGPoint(x: 225, y: zhHeight - 80 - 130 * i)
+            CTLineDraw(line, zhContext)
+        }
+        let zhRecognized = try await ScreenReader.recognize(try XCTUnwrap(zhContext.makeImage()))
+        XCTAssertEqual(zhRecognized.map { normalized($0.text) }, zhSamples.map(normalized))
+    }
+
     @MainActor private func sampleImage(x: CGFloat = 40) throws -> CGImage {
         let size = CGSize(width: 820, height: 140)
         let scene = NSImage(size: size, flipped: false) { rect in
