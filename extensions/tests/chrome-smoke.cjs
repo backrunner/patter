@@ -173,6 +173,18 @@ while True:
   const nativeCodes=JSON.parse(fs.readFileSync(path.resolve(__dirname,"../../apps/macos/Sources/Patter/Captions/CaptionStyle.swift"),"utf8").match(/static let codes = (\[[^\]]+\])/)[1]);
   assert.deepEqual(codes,nativeCodes);
   assert.ok(await popup.evaluate("(async()=>document.querySelector('#language').value===new Intl.DisplayNames('en',{type:'language'}).of(new Intl.Locale((await chrome.i18n.getAcceptLanguages())[0]).language))()"));
+  // The menu that draws the picker: search, keyboard, and Escape leaves the choice alone.
+  const press=key=>`document.querySelector('#language-search').dispatchEvent(new KeyboardEvent('keydown',{key:'${key}',bubbles:true,cancelable:true}))`;
+  const search=text=>`(()=>{const s=document.querySelector('#language-search');s.value='${text}';s.dispatchEvent(new Event('input'));return [...document.querySelectorAll('#language-list li:not([hidden])')].map(r=>r.dataset.value).join();})()`;
+  await popup.locator("#language-button").click();
+  assert.equal(await popup.evaluate("document.activeElement.id"),"language-search");
+  assert.equal(await popup.evaluate(search("francais")),"French","accents are optional");
+  assert.equal(await popup.evaluate(search("chinese")),"Chinese,zh-Hans,zh-Hant");
+  await popup.evaluate(press("ArrowDown")); await popup.evaluate(press("Enter"));
+  assert.deepEqual(await popup.evaluate("[document.querySelector('#language').value,document.querySelector('#language-panel').hidden,document.activeElement.id]"),["zh-Hans",true,"language-button"]);
+  await popup.locator("#language-button").click(); await popup.evaluate(search("korean")); await popup.evaluate(press("Escape"));
+  assert.deepEqual(await popup.evaluate("[document.querySelector('#language').value,document.querySelector('#language-panel').hidden]"),["zh-Hans",true]);
+  console.log("PASS: the language menu searches in any spelling, works from the keyboard and cancels cleanly.");
   await popup.locator("#language").selectOption("Chinese");
   await popup.locator("[data-mode=bilingual]").click();
   try { await a.locator("#first [data-patter-owned=translation]").waitFor({timeout:45000}); }

@@ -18,10 +18,10 @@
     "message": "在本页显示 Patter 字幕"
   },
   "start": {
-    "message": "开始字幕"
+    "message": "开始"
   },
   "stop": {
-    "message": "停止字幕"
+    "message": "停止"
   },
   "page": {
     "message": "当前网页"
@@ -92,16 +92,8 @@
   "onThisMac": {
     "message": "在此 Mac 上翻译"
   },
-  "pageLanguage": {
-    "message": "此网页使用$LANGUAGE$。",
-    "placeholders": {
-      "language": {
-        "content": "$1"
-      }
-    }
-  },
   "alreadyTarget": {
-    "message": "此网页已经是$LANGUAGE$，只会翻译其中的其他语言。",
+    "message": "已经是$LANGUAGE$，只会翻译页面中的其他语言。",
     "placeholders": {
       "language": {
         "content": "$1"
@@ -184,11 +176,27 @@
     }
   },
   "selectionHint": {
-    "message": "选中文字后按 $KEY$ 即可翻译。",
-    "placeholders": {
-      "key": {
-        "content": "$1"
-      }
-    }
+    "message": "翻译选中的文字"
+  },
+  "audioOn": {
+    "message": "正在为此标签页生成字幕"
+  },
+  "audioOff": {
+    "message": "为此标签页播放的声音生成字幕"
+  },
+  "pageOriginal": {
+    "message": "网页未翻译"
+  },
+  "pageTranslated": {
+    "message": "网页已翻译"
+  },
+  "captionsOn": {
+    "message": "字幕已开启"
+  },
+  "searchLanguages": {
+    "message": "搜索语言"
+  },
+  "noLanguages": {
+    "message": "没有匹配的语言"
   }
 }

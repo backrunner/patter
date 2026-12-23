@@ -70,16 +70,22 @@
     const style = element("style");
     style.textContent = `
       :host { color-scheme: light dark; }
-      .box { box-sizing: border-box; max-inline-size: min(420px,calc(100vw - 24px)); min-inline-size: 180px; padding: 11px 13px 9px; border-radius: 10px;
-        font: 15px/1.5 system-ui, sans-serif; color: light-dark(#1c2226,#eceae3); background: light-dark(#fff,#262c31);
-        border: 1px solid light-dark(rgba(0,0,0,.13),rgba(255,255,255,.16)); box-shadow: 0 6px 22px rgba(0,0,0,.2); }
+      .box { box-sizing: border-box; max-inline-size: min(420px,calc(100vw - 24px)); min-inline-size: 200px; padding: 12px 16px 10px; border-radius: 18px;
+        font: 15px/1.5 system-ui, sans-serif; color: light-dark(rgba(0,0,0,.86),rgba(255,255,255,.92)); background: light-dark(rgba(248,248,248,.76),rgba(40,40,40,.72));
+        -webkit-backdrop-filter: blur(24px) saturate(1.8); backdrop-filter: blur(24px) saturate(1.8);
+        border: 1px solid light-dark(rgba(0,0,0,.1),rgba(255,255,255,.18));
+        box-shadow: inset 0 1px 0 light-dark(rgba(255,255,255,.85),rgba(255,255,255,.12)), 0 10px 32px rgba(0,0,0,.2), 0 1px 3px rgba(0,0,0,.12); }
       .value { white-space: pre-wrap; overflow-wrap: anywhere; max-block-size: 40vh; overflow-y: auto; }
-      .value.quiet { opacity: .68; }
-      .foot { display: flex; align-items: center; gap: 4px; margin-block-start: 7px; font-size: 12px; }
-      .note { flex: 1; opacity: .68; padding-inline-end: 8px; }
-      button { font: inherit; color: inherit; background: none; border: 0; border-radius: 6px; padding: 3px 8px; cursor: pointer; }
-      button:hover { background: light-dark(rgba(0,0,0,.07),rgba(255,255,255,.12)); }
-      button:focus-visible { outline: 2px solid light-dark(#1f6fbf,#7db8f0); }`;
+      .value.quiet { opacity: .74; }
+      .foot { display: flex; align-items: center; gap: 6px; margin-block-start: 8px; margin-inline-end: -6px; font-size: 12px; }
+      .foot:not(:has(button)) .note:empty { display: none; }
+      .note { flex: 1; opacity: .74; padding-inline-end: 8px; }
+      button { font: inherit; font-weight: 500; color: inherit; background: light-dark(rgba(0,0,0,.07),rgba(255,255,255,.12)); border: 0; border-radius: 7px; min-block-size: 24px; padding: 0 11px; cursor: default; }
+      button:hover { background: light-dark(rgba(0,0,0,.12),rgba(255,255,255,.2)); }
+      button.main { color: #fff; background: light-dark(#066e57,#138568); }
+      button.main:hover { filter: brightness(1.12); }
+      button:focus-visible { outline: 2px solid light-dark(#066e57,#138568); }
+      @media (prefers-reduced-transparency: reduce) { .box { background: light-dark(#fff,#2b2b2b); -webkit-backdrop-filter: none; backdrop-filter: none; } }`;
     const box = element("div","box"), value = element("div","value quiet",text("translating")), foot = element("div","foot");
     box.setAttribute("role","status"); value.dir = "auto";
     foot.append(element("span","note"));
@@ -123,17 +129,17 @@
       say(text("fieldChanged") + "\n\n" + reply.translation);
     } else say(reply.translation);
     view.note.textContent = [reply.source && reply.source + " → " + reply.targetTitle,reply.engine].filter(Boolean).join(" · ");
-    if (found.editable && !rewrite) {
-      const button = element("button","",text("replaceSelection"));
-      button.addEventListener("click",()=>{ if (replace(found,reply.translation)) close(); else say(text("fieldChanged") + "\n\n" + reply.translation); });
-      view.foot.append(button);
-    }
     const copy = element("button","",text("copy"));
     copy.addEventListener("click",async()=>{
       try { await navigator.clipboard.writeText(reply.translation); copy.textContent = text("copied"); }
       catch { const range = document.createRange(); range.selectNodeContents(view.value); getSelection().removeAllRanges(); getSelection().addRange(range); document.execCommand("copy"); copy.textContent = text("copied"); }
     });
     view.foot.append(copy);
+    if (found.editable && !rewrite) {
+      const button = element("button","main",text("replaceSelection"));
+      button.addEventListener("click",()=>{ if (replace(found,reply.translation)) close(); else say(text("fieldChanged") + "\n\n" + reply.translation); });
+      view.foot.append(button);
+    }
     place(found.rect);
     return {translation:reply.translation};
   }

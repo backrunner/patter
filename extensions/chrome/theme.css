@@ -1,0 +1,10 @@
+/* The Mac app's look: neutral surfaces and the jade of the icon (App/Theme.swift). */
+:root {
+  color-scheme: light dark;
+  --accent: light-dark(#066e57,#138568); --on-accent: #fff;
+  --window: light-dark(#fff,#1e1e1e); --menu: light-dark(#fff,#2b2b2b);
+  --text: light-dark(rgba(0,0,0,.86),rgba(255,255,255,.9)); --quiet: light-dark(rgba(0,0,0,.6),rgba(255,255,255,.62)); --faint: light-dark(rgba(0,0,0,.42),rgba(255,255,255,.42));
+  --group: light-dark(rgba(0,0,0,.045),rgba(255,255,255,.055)); --well: light-dark(rgba(0,0,0,.07),rgba(255,255,255,.1)); --well-hover: light-dark(rgba(0,0,0,.11),rgba(255,255,255,.16));
+  --thumb: light-dark(#fff,rgba(255,255,255,.24)); --line: light-dark(rgba(0,0,0,.1),rgba(255,255,255,.12));
+  --orange: light-dark(#f08300,#ff9f0a); --orange-text: light-dark(#a24e00,#ffb340); --red: light-dark(#d70015,#ff453a); --green: light-dark(#34c759,#30d158);
+}

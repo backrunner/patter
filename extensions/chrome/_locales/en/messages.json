@@ -15,13 +15,13 @@
     "message": "The player’s captions are on. Turn off CC in the player to see the Patter translation."
   },
   "showCaptions": {
-    "message": "Show Patter captions on this page"
+    "message": "Show captions on page"
   },
   "start": {
-    "message": "Start captions"
+    "message": "Start"
   },
   "stop": {
-    "message": "Stop captions"
+    "message": "Stop"
   },
   "page": {
     "message": "This page"
@@ -92,16 +92,8 @@
   "onThisMac": {
     "message": "On this Mac"
   },
-  "pageLanguage": {
-    "message": "This page is in $LANGUAGE$.",
-    "placeholders": {
-      "language": {
-        "content": "$1"
-      }
-    }
-  },
   "alreadyTarget": {
-    "message": "This page is already in $LANGUAGE$. Other languages in it will be translated.",
+    "message": "Already in $LANGUAGE$. Other languages on the page will be translated.",
     "placeholders": {
       "language": {
         "content": "$1"
@@ -112,7 +104,7 @@
     "message": "Translating what’s on screen…"
   },
   "always": {
-    "message": "Always translate pages in $LANGUAGE$",
+    "message": "Always translate $LANGUAGE$",
     "placeholders": {
       "language": {
         "content": "$1"
@@ -128,10 +120,10 @@
     }
   },
   "alwaysAccess": {
-    "message": "Chrome will ask for access to all sites so Patter can recognize these pages when they open."
+    "message": "Chrome will ask for access to all sites, so Patter can recognize the language."
   },
   "look": {
-    "message": "Translation style"
+    "message": "Style"
   },
   "plain": {
     "message": "Plain"
@@ -184,11 +176,27 @@
     }
   },
   "selectionHint": {
-    "message": "Select text and press $KEY$ to translate it.",
-    "placeholders": {
-      "key": {
-        "content": "$1"
-      }
-    }
+    "message": "Translate selected text"
+  },
+  "audioOn": {
+    "message": "Captioning this tab"
+  },
+  "audioOff": {
+    "message": "Caption what this tab plays"
+  },
+  "pageOriginal": {
+    "message": "Page not translated"
+  },
+  "pageTranslated": {
+    "message": "Page translated"
+  },
+  "captionsOn": {
+    "message": "Captions on"
+  },
+  "searchLanguages": {
+    "message": "Search languages"
+  },
+  "noLanguages": {
+    "message": "No matching language"
   }
 }
