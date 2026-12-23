@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
+# Build tools and package plugins do not need notarization credentials.
+unset APPLE_ID APPLE_PASSWORD APPLE_API_KEY_PATH APPLE_API_KEY_ID APPLE_API_ISSUER
 
 mode="release"
 dev=0

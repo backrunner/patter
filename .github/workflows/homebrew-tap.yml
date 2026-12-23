@@ -1,4 +1,4 @@
-name: Update Homebrew Tap
+name: Verify Published Update and Sync Homebrew
 
 on:
   release:
@@ -15,20 +15,62 @@ permissions:
   contents: read
 
 jobs:
-  update-homebrew-tap:
-    if: github.event_name == 'workflow_dispatch' || github.event.release.prerelease == false
-    runs-on: ubuntu-latest
+  verify-update:
+    name: Download and stage the public release with the macOS updater
+    runs-on: macos-26
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      sha256: ${{ steps.check.outputs.sha256 }}
+      latest_stable: ${{ steps.check.outputs.latest_stable }}
     steps:
-      - name: Generate Casks/patter.rb
-        id: cask
-        env:
-          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: 'latest-stable'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build update tests
         run: |
           set -euo pipefail
-          VERSION="${TAG#v}"
-          DMG_URL="https://github.com/backrunner/patter/releases/download/${TAG}/Patter-${VERSION}-arm64.dmg"
-          curl -fsSL "$DMG_URL" -o Patter.dmg
-          DMG_SHA="$(sha256sum Patter.dmg | awk '{print $1}')"
+          cargo build -p patter-core --locked
+          swift build --build-tests -Xlinker -L"$PWD/target/debug"
+      - name: Verify release discovery, download, signatures, tickets and checksum
+        id: check
+        env:
+          PATTER_PUBLIC_RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          PATTER_VERIFIED_RELEASE: ${{ runner.temp }}/verified-release
+        run: |
+          set -euo pipefail
+          : "${APPLE_TEAM_ID:?Missing APPLE_TEAM_ID}"
+          # Allow the public API and asset CDN to catch up with a new publication.
+          for delay in 0 15 45; do
+            sleep "$delay"
+            rm -f "$PATTER_VERIFIED_RELEASE"
+            if swift test --skip-build --filter testPublicReleaseUpdate && [[ -s "$PATTER_VERIFIED_RELEASE" ]]; then
+              cat "$PATTER_VERIFIED_RELEASE" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          exit 1
+
+  update-homebrew-tap:
+    needs: verify-update
+    if: needs.verify-update.outputs.latest_stable == 'true'
+    runs-on: ubuntu-latest
+    concurrency: patter-homebrew-tap
+    steps:
+      - name: Generate Casks/patter.rb from the verified stable DMG
+        id: cask
+        env:
+          VERSION: ${{ needs.verify-update.outputs.version }}
+          DMG_SHA: ${{ needs.verify-update.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$DMG_SHA" =~ ^[a-f0-9]{64}$ ]]
           mkdir -p Casks
           cat <<EOF > Casks/patter.rb
           cask "patter" do

@@ -63,3 +63,11 @@ jobs:
           SIGN_IDENTITY: '-'
           ARCHS: arm64
         run: scripts/release/package-dmg.sh
+
+      - name: Exercise the updater on the packaged disk image
+        shell: zsh -e {0}
+        run: |
+          set -euo pipefail
+          source scripts/release/env.sh
+          PATTER_TEST_PACKAGED_DMG="$PWD/dist/Patter-$VERSION-arm64.dmg" \
+            swift test --skip-build --filter testPackagedImageMountAndCancellationCleanup

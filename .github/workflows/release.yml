@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing release tag, e.g. v0.1.0 or v0.1.0-beta.1'
-        required: true
+        description: 'Existing vX.Y.Z or vX.Y.Z-beta.N tag. Leave empty on main for a signed rehearsal without a release.'
+        required: false
         type: string
 
 permissions:
@@ -21,16 +21,54 @@ jobs:
   macos:
     name: Sign and notarize Apple Silicon DMG
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 150
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
+      revision: ${{ steps.source.outputs.revision }}
     steps:
+      - name: Resolve release version
+        id: version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -z "$RELEASE_TAG" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::Run rehearsals from main."; exit 1; }
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            version=0.0.0-beta.2
+          elif [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$ ]]; then
+            echo '::error::Expected vX.Y.Z or vX.Y.Z-beta.N.'
+            exit 1
+          elif [[ "$RELEASE_TAG" == v0.0.0-beta.1 ]]; then
+            echo "::error::This version is reserved for the older installation fixture."
+            exit 1
+          else
+            version="${RELEASE_TAG#v}"
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            else
+              echo "ref=refs/tags/$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+          {
+            echo "tag=$RELEASE_TAG"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "VERSION=$version"
+            echo "BUILD_NUMBER=$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
         with:
-          # Manual dispatch accepts a tag, never an arbitrary branch.
-          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          ref: ${{ steps.version.outputs.ref }}
           persist-credentials: false
+
+      - name: Record the exact build revision
+        id: source
+        run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: maxim-lobanov/setup-xcode@v1
         with:
@@ -46,27 +84,6 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Resolve release version
-        id: version
-        shell: bash
-        env:
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$ ]]; then
-            echo '::error::Expected vX.Y.Z or vX.Y.Z-beta.N.'
-            exit 1
-          fi
-          version="${RELEASE_TAG#v}"
-          {
-            echo "tag=$RELEASE_TAG"
-            echo "version=$version"
-          } >> "$GITHUB_OUTPUT"
-          {
-            echo "VERSION=$version"
-            echo "BUILD_NUMBER=$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT"
-          } >> "$GITHUB_ENV"
-
       - name: Validate signing and Apple notarization secrets
         env:
           RELEASE: '1'
@@ -80,6 +97,24 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
         run: scripts/release/validate-secrets.sh
+
+      - name: Ensure Metal toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+          if ! xcrun -f metal >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Test Rust, Swift, and packaging failure gates
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked
+          cargo build -p patter-core --locked
+          swift test --package-path packages/CaptureKit
+          swift test -Xlinker -L"$PWD/target/debug"
+          python3 -m unittest discover -s Tests/PackagingTests -v
 
       # Uses a temporary keychain and cleans it up in its post step.
       - name: Import Developer ID certificate
@@ -119,24 +154,6 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
         run: zsh -euo pipefail -c 'source scripts/release/env.sh; configure_signing; configure_notary; xcrun notarytool history "${NOTARY_ARGS[@]}" --output-format json >/dev/null'
 
-      - name: Ensure Metal toolchain
-        run: |
-          set -euo pipefail
-          xcodebuild -version
-          swift --version
-          if ! xcrun -f metal >/dev/null 2>&1; then
-            xcodebuild -downloadComponent MetalToolchain
-          fi
-
-      - name: Test Rust, Swift, and packaging failure gates
-        run: |
-          set -euo pipefail
-          cargo test --workspace --locked
-          cargo build -p patter-core --locked
-          swift test --package-path packages/CaptureKit
-          swift test -Xlinker -L"$PWD/target/debug"
-          python3 -m unittest discover -s Tests/PackagingTests -v
-
       - name: Build, sign, notarize, staple, and verify app and DMG
         env:
           RELEASE: '1'
@@ -161,7 +178,9 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
         run: scripts/release/test-update-installation.sh
 
-      - uses: actions/upload-artifact@v4
+      - name: Retain release assets only for tagged builds
+        if: steps.version.outputs.tag != ''
+        uses: actions/upload-artifact@v4
         with:
           name: patter-macos-${{ steps.version.outputs.tag }}
           path: |
@@ -188,6 +207,7 @@ jobs:
   release:
     name: Assemble draft GitHub Release
     needs: macos
+    if: needs.macos.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -202,19 +222,45 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.macos.outputs.tag }}
+          REVISION: ${{ needs.macos.outputs.revision }}
         shell: bash
         run: |
           set -euo pipefail
           cd artifacts
-          sha256sum --check --strict ./*.sha256
-          if draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
-            if [[ "$draft" != true ]]; then
-              echo '::error::Refusing to overwrite an already published release.'
+          dmg="Patter-${RELEASE_TAG#v}-arm64.dmg"
+          files=("$dmg" "$dmg.sha256" Patter-update.json)
+          sha256sum --check --strict "$dmg.sha256"
+          hash=$(sha256sum "$dmg" | cut -d' ' -f1)
+          beta=false
+          if [[ "$RELEASE_TAG" == *-beta.* ]]; then beta=true; fi
+          jq -e --arg dmg "$dmg" --arg hash "$hash" --arg tag "$RELEASE_TAG" --argjson beta "$beta" \
+            --argjson size "$(stat -c %s "$dmg")" '
+              .schemaVersion == 1 and ("v" + .version) == $tag and .fileName == $dmg and
+              .sha256 == $hash and .size == $size and .channel == (if $beta then "beta" else "stable" end)
+            ' Patter-update.json >/dev/null
+          if [[ "$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)" != "$REVISION" ]]; then
+            echo "::error::The release tag changed since checkout."
+            exit 1
+          fi
+          if release="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft,isPrerelease 2>/dev/null)"; then
+            if ! jq -e --argjson beta "$beta" '.isDraft and .isPrerelease == $beta' <<< "$release" >/dev/null; then
+              echo '::error::Refusing to modify a published release or a draft on the wrong channel.'
               exit 1
             fi
           else
             flags=(--draft --verify-tag --generate-notes --title "Patter $RELEASE_TAG")
-            if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" "${flags[@]}"
+            if [[ "$beta" == true ]]; then flags+=(--prerelease); fi
+            gh release create "$RELEASE_TAG" --repo "$GH_REPO" "${flags[@]}"
           fi
-          gh release upload "$RELEASE_TAG" ./*.dmg ./*.sha256 ./Patter-update.json --clobber
+          gh release upload "$RELEASE_TAG" --repo "$GH_REPO" "${files[@]}" --clobber
+          id=$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json databaseId --jq .databaseId)
+          gh api "repos/$GH_REPO/releases/$id" > "$RUNNER_TEMP/draft.json"
+          for file in "${files[@]}"; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            jq -e --arg tag "$RELEASE_TAG" --argjson beta "$beta" --arg file "$file" --arg digest "$digest" \
+              --argjson size "$(stat -c %s "$file")" '
+                .draft and .tag_name == $tag and .prerelease == $beta and
+                ([.assets[] | select(.name == $file and .state == "uploaded" and
+                                    .size == $size and .digest == $digest)] | length == 1)
+              ' "$RUNNER_TEMP/draft.json" >/dev/null || { echo "::error::Draft verification failed for $file"; exit 1; }
+          done

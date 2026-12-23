@@ -93,8 +93,11 @@ class ReleaseTests(unittest.TestCase):
             exe.parent.mkdir(parents=True, exist_ok=True)
             exe.touch(mode=0o755)
         (self.app / 'Contents/Helpers/cohere.metallib').write_bytes(b'metal')
-        (self.app / 'Contents/Helpers/mlx-swift_Cmlx.bundle/Contents').mkdir(parents=True)
+        mlx = self.app / 'Contents/Helpers/mlx-swift_Cmlx.bundle/Contents/Resources'
+        mlx.mkdir(parents=True)
+        (mlx / 'default.metallib').write_bytes(b'metal')
         (self.app / 'Contents/Resources/ChromeExtension').mkdir(parents=True)
+        (self.app / 'Contents/Resources/Assets.car').write_bytes(b'catalog')
         (self.app / 'Contents/Resources/models.json').write_text('{}')
         (self.app / 'Contents/Resources/Patter.icns').write_bytes(b'icns')
         (self.app / 'Contents/Resources/ChromeExtension/manifest.json').write_text('{}')
@@ -269,6 +272,21 @@ class ReleaseTests(unittest.TestCase):
                     APPLE_SIGNING_IDENTITY=IDENTITY, **{name: ''},
                 )
                 self.assertIn(f'Missing GitHub secret: {name}', result.stderr)
+
+    def test_partial_api_key_never_masks_a_configuration_error(self):
+        self.run_script('validate-secrets.sh', success=False,
+                        APPLE_CERTIFICATE='dummy', APPLE_CERTIFICATE_PASSWORD='dummy',
+                        APPLE_SIGNING_IDENTITY=IDENTITY, APPLE_API_KEY_BASE64='partial')
+
+    def test_installation_smoke_refuses_local_or_self_hosted_machines(self):
+        for runner in ('', 'self-hosted'):
+            self.run_script('test-update-installation.sh', success=False,
+                            GITHUB_ACTIONS='true', RUNNER_ENVIRONMENT=runner)
+        self.assertEqual(self.calls(), [])
+
+    def test_empty_metal_library_blocks_release(self):
+        (self.app / 'Contents/Helpers/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib').write_bytes(b'')
+        self.run_script('verify-app.sh', self.app, success=False)
 
     def test_local_keychain_profile_remains_supported(self):
         self.run_script('notarize.sh', self.app, NOTARY_PROFILE='packaging-test',

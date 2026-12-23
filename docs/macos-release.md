@@ -1,8 +1,8 @@
 # macOS DMG Release Pipeline
 
-Patter distributes signed and notarized Apple Silicon (`arm64`) DMGs via GitHub Releases and `backrunner/homebrew-tap`.
+Patter distributes signed and notarized Apple Silicon (`arm64`) DMGs via GitHub Releases. The optional Homebrew integration targets `backrunner/homebrew-tap`.
 
-The pipeline builds `Patter.app` (Swift menu bar app, Rust `patter-core` & `patter-host`, Swift/MLX `patter-mlx-worker`, Metal libraries, and Chrome MV3 extension), signs every nested binary and the outer bundle inside-out with Hardened Runtime and a secure timestamp, submits a ZIP of the app to Apple notarization, and staples the accepted ticket to `Patter.app` **before** building the DMG. It then packages a HiDPI Finder-layout DMG, signs, notarizes, and staples the DMG separately, verifies both tickets and Gatekeeper assessments offline, computes the post-stapling SHA-256, and emits `Patter-update.json`.
+The pipeline builds `Patter.app` (Swift menu bar app, Rust `patter-core` & `patter-host`, Swift/MLX `patter-mlx-worker`, Metal libraries, and Chrome MV3 extension), signs every nested binary and the outer bundle inside-out with Hardened Runtime and a secure timestamp, submits a ZIP of the app to Apple notarization, and staples the accepted ticket to `Patter.app` **before** building the DMG. It then packages a HiDPI Finder-layout DMG, signs, notarizes, and staples the DMG separately, validates both tickets and runs Gatekeeper assessments, computes the post-stapling SHA-256, and emits `Patter-update.json`.
 
 ## GitHub Actions Setup
 
@@ -23,6 +23,16 @@ Configure these repository secrets under **Settings â†’ Secrets and variables â†
 
 `CSC_LINK` and `CSC_KEY_PASSWORD` are accepted as fallbacks for `APPLE_CERTIFICATE` and `APPLE_CERTIFICATE_PASSWORD`. Incomplete credentials fail before compilation.
 
+## Rehearsing without publishing
+
+Dispatch **Release DMG** from `main` with an empty tag. This uses the exact dispatch revision and submits real builds to Apple. The job verifies a signed and notarized `0.0.0-beta.2` DMG and upgrades a private `0.0.0-beta.1` fixture in both Applications directories on a disposable GitHub-hosted Mac. It uploads only notarization reports. No tag, installable artifact, release or cask is created on GitHub.
+
+```sh
+gh workflow run release.yml --repo backrunner/patter --ref main -f tag=''
+```
+
+The fixture version `0.0.0-beta.1` is reserved. The smoke test stops if either destination is occupied. The job requires a completion marker for the requested version, so a skipped test cannot authorize a draft.
+
 ## Triggering a Release
 
 Push a semantic version tag (`vX.Y.Z` for stable or `vX.Y.Z-beta.N` for beta), or manually dispatch **Release DMG** with an existing tag:
@@ -37,8 +47,10 @@ git push origin v0.1.0
   - `Patter-<version>-arm64.dmg`
   - `Patter-<version>-arm64.dmg.sha256`
   - `Patter-update.json`
-- Beta tags are marked as prereleases. Reruns may update draft assets; already published releases are never overwritten.
-- Once a stable release is published on GitHub, **Update Homebrew Tap** automatically updates `Casks/patter.rb` in `backrunner/homebrew-tap`.
+- The workflow checks the tag revision before uploading, then verifies the draft channel and GitHub digest and size of each asset. Reruns can update a matching draft. A published release or a draft with a mismatched channel blocks the job.
+- Review and publish the draft in GitHub. Keep the prerelease flag enabled for beta tags and disabled for stable tags. The updater ignores drafts.
+- **Verify Published Update and Sync Homebrew** runs for both channels after publication. It uses the app's unauthenticated GitHub client to discover the tag, download the assets, and verify the exact checksum, Developer ID team, Gatekeeper assessments, tickets and staged app. To repeat the check, dispatch `homebrew-tap.yml` with the published tag.
+- Only the highest verified stable version generates `Casks/patter.rb`. Without `HOMEBREW_TAP_TOKEN` the cask remains a workflow artifact and the push is skipped. A failing public check does not unpublish the release. Inspect the failing step and issue a corrected higher version if needed.
 
 ## Local Packaging Commands
 
@@ -66,9 +78,9 @@ make release-dmg
 ## Verification Gates
 
 - Rust tests (`cargo test --workspace --locked`), Swift tests (`CaptureKit` + `PatterTests`), and Python failure-gate tests (`make test-packaging`).
-- Inside-out `codesign --verify --deep --strict` and Hardened Runtime / Team ID / timestamp verification on `Patter.app`, `Contents/Helpers/patter-host`, and `Contents/Helpers/patter-mlx-worker`.
+- Ordinary CI also mounts the ad-hoc DMG using the app updater and verifies detach on cancellation.\n- Inside-out `codesign --verify --deep --strict` and Hardened Runtime / Team ID / timestamp verification on `Patter.app`, `Contents/Helpers/patter-host`, and `Contents/Helpers/patter-mlx-worker`.
 - `otool -L` verification that no non-system (`/opt/homebrew`, `/usr/local`) dynamic libraries are linked.
-- Offline `xcrun stapler validate` and Gatekeeper `spctl --assess` on both `Patter.app` and the DMG.
+- `xcrun stapler validate` and Gatekeeper `spctl --assess` on both `Patter.app` and the DMG.
 - Read-only DMG mount verification of the `Applications` symlink, HiDPI `.background.tiff`, `.DS_Store` Finder window geometry, and icon coordinates (without Finder automation permission).
 - Release CI builds a private `0.0.0-beta.1` fixture app and executes `scripts/release/test-update-installation.sh` to verify real notarized replacement and relaunch in both `/Applications` and `~/Applications` before creating the draft release.
 
