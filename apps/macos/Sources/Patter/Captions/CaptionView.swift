@@ -1,3 +1,4 @@
+import PatterLanguageKit
 import SwiftUI
 
 extension SpeakerTurn {
@@ -19,7 +20,7 @@ struct CaptionView: View {
 
     var body: some View {
         let allIDs = state.captionLanes
-        let ids: [UInt64] = if let focused = state.focused {
+        let ids: [UInt64] = if let focused = state.focused, allIDs.contains(focused) {
             [focused]
         } else if style.maxSources > 0 {
             Array(allIDs.prefix(style.maxSources))
@@ -29,9 +30,8 @@ struct CaptionView: View {
         // Idle sources and partials without a language must not toggle the other
         // sources between single-line and bilingual on every decoding pass.
         let languages = ids.compactMap { id -> Set<String>? in
-            guard let line = state.latest[id] else { return nil }
-            if line.languages.isEmpty && line.translationPending && line.translation == nil { return nil }
-            return Set(line.languages.map { $0.lowercased() })
+            guard let line = state.latest[id], !line.languages.isEmpty else { return nil }
+            return Set(line.languages.map(LanguageDetection.languageName))
         }
         let sameLanguage = languages.first?.count == 1 && languages.allSatisfy { $0 == languages.first }
         let singleLine = ids.count > 1 && !languages.isEmpty && !sameLanguage

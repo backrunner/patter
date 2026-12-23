@@ -85,6 +85,29 @@ final class HubModelTests: XCTestCase {
         let wespeaker = try inspect("wespeaker-resnet34-lm", ["config.json", "model.safetensors"])
         XCTAssertEqual(wespeaker.kind, "voiceprint")
         XCTAssertEqual(Set(wespeaker.files.map(\.path)), ["config.json", "model.safetensors"])
+
+        // Google TranslateGemma ("model_type": "gemma3") maps to kind="mt", tags adapter="translategemma",
+        // and retains standalone chat_template.jinja + sharded or single safetensors weights.
+        let tgFiles = [
+            "config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
+            "special_tokens_map.json", "added_tokens.json", "chat_template.jinja",
+            "model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors",
+        ].map { HubModels.Metadata.File(rfilename: $0, size: 100, blobId: String(repeating: "c", count: 40), lfs: nil) }
+        let tgPreset = try HubModels.manifest(
+            repo: "mlx-community/translategemma-12b-it-4bit",
+            metadata: .init(sha: String(repeating: "b", count: 40), siblings: tgFiles, tags: ["license:gemma"]),
+            config: JSONSerialization.data(withJSONObject: [
+                "model_type": "gemma3",
+                "architectures": ["Gemma3ForConditionalGeneration"],
+                "quantization": ["bits": 4, "group_size": 64],
+            ]),
+            base: base
+        )
+        XCTAssertEqual(tgPreset.kind, "mt")
+        XCTAssertEqual(tgPreset.adapter, "translategemma")
+        XCTAssertEqual(tgPreset.license, "gemma")
+        XCTAssertTrue(HubModels.isTranslateGemma(tgPreset))
+        XCTAssertTrue(tgPreset.files.contains(where: { $0.path == "chat_template.jinja" }))
     }
 
     func testHYMTProvenanceDoesNotClassifyOtherHunyuanModelsAsSpecialists() throws {

@@ -1,3 +1,4 @@
 "NSAudioCaptureUsageDescription" = "Patter 使用你选定的音频来源生成本地字幕。";
+"NSMicrophoneUsageDescription" = "Patter 从你选定的麦克风与输入设备采集音频以生成实时字幕。";
 "NSScreenCaptureUsageDescription" = "Patter 识别你选择的屏幕区域中的文字并翻译。";
 "NSLocalNetworkUsageDescription" = "Patter 连接你指定的推理设备，以进行听写或翻译。";

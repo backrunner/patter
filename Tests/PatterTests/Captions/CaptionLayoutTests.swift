@@ -181,6 +181,10 @@ final class CaptionLayoutTests: XCTestCase {
             XCTAssertTrue(idle == before)
             XCTAssertTrue(partial == before)
             XCTAssertTrue(before == after)
+            for labels in [["en-US"], ["English", "en"], []] {
+                state.latest[1]?.languages = labels
+                XCTAssertTrue(try ink(render(state, width: 740, height: 142), in: second) == before)
+            }
         }
     }
 }

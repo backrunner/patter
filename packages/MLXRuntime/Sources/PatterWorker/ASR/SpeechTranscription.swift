@@ -71,6 +71,12 @@ final class SpeechTranscription {
         var committedRawText: String
         var prefixDigest: SHA256.Digest
     }
+    private struct VibeVoiceResampleCache {
+        var raw16kCount: Int
+        var raw16kDigest: SHA256.Digest
+        var resampled24k: [Float]
+    }
+    private var vibeVoiceResampleScopes: [String: VibeVoiceResampleCache] = [:]
     private var vibeVoiceScopes: [String: VibeVoiceScopeState] = [:]
     private var vibeVoiceRecent = [String]()
     private var vibeVoiceLongFormRunnerID: ObjectIdentifier?
@@ -89,6 +95,7 @@ final class SpeechTranscription {
         qwen3AudioScopes.removeValue(forKey: scope)
         voxtralScopes.removeValue(forKey: scope)
         voxtralRecent.removeAll { $0 == scope }
+        vibeVoiceResampleScopes.removeValue(forKey: scope)
         vibeVoiceScopes.removeValue(forKey: scope)
         vibeVoiceRecent.removeAll { $0 == scope }
     }
@@ -100,6 +107,7 @@ final class SpeechTranscription {
         qwen3AudioScopes.removeAll()
         voxtralScopes.removeAll()
         voxtralRecent.removeAll()
+        vibeVoiceResampleScopes.removeAll()
         vibeVoiceScopes.removeAll()
         vibeVoiceRecent.removeAll()
         vibeVoiceLongFormCache = nil
@@ -460,7 +468,46 @@ final class SpeechTranscription {
         let count16k = audio.dim(0)
         guard count16k > 0 else { return ASRTranscript.fromPlainText("") }
         let pcm16k = (samples?.count == count16k ? samples : nil) ?? audio.asType(.float32).asArray(Float.self)
-        let pcm24k = model.sampleRate == 24_000 ? AudioResampler.resample16kTo24k(pcm16k) : pcm16k
+        let pcm24k: [Float]
+        if model.sampleRate == 24_000 {
+            if let scope {
+                if var cached = vibeVoiceResampleScopes[scope],
+                   pcm16k.count >= cached.raw16kCount,
+                   Self.prefixSignature(pcm16k, length: cached.raw16kCount) == cached.raw16kDigest {
+                    if pcm16k.count > cached.raw16kCount {
+                        AudioResampler.appendIncremental16kTo24k(
+                            samples: pcm16k,
+                            previous16kCount: cached.raw16kCount,
+                            into: &cached.resampled24k
+                        )
+                        cached.raw16kCount = pcm16k.count
+                        cached.raw16kDigest = Self.prefixSignature(pcm16k, length: pcm16k.count)
+                    }
+                    pcm24k = cached.resampled24k
+                    if isDraft {
+                        vibeVoiceResampleScopes[scope] = cached
+                    } else {
+                        vibeVoiceResampleScopes.removeValue(forKey: scope)
+                    }
+                } else {
+                    let full = AudioResampler.resample16kTo24k(pcm16k)
+                    if isDraft {
+                        vibeVoiceResampleScopes[scope] = VibeVoiceResampleCache(
+                            raw16kCount: pcm16k.count,
+                            raw16kDigest: Self.prefixSignature(pcm16k, length: pcm16k.count),
+                            resampled24k: full
+                        )
+                    } else {
+                        vibeVoiceResampleScopes.removeValue(forKey: scope)
+                    }
+                    pcm24k = full
+                }
+            } else {
+                pcm24k = AudioResampler.resample16kTo24k(pcm16k)
+            }
+        } else {
+            pcm24k = pcm16k
+        }
         guard !pcm24k.isEmpty else { return ASRTranscript.fromPlainText("") }
 
         guard let fast = fastRunner else {
@@ -540,9 +587,9 @@ final class SpeechTranscription {
             }
             generated.append(token)
 
-            if let onPartialRaw, generated.count - lastPartialCount >= 6 {
+            if let onPartialRaw, lastPartialCount == 0 || generated.count - lastPartialCount >= 3 {
                 let partialRaw = fast.tokenizer.decode(tokens: generated, skipSpecialTokens: true)
-                if !partialRaw.contains("\u{FFFD}") {
+                if !partialRaw.isEmpty, !partialRaw.contains("\u{FFFD}") {
                     lastPartialCount = generated.count
                     onPartialRaw(partialRaw)
                 }
@@ -607,7 +654,9 @@ final class SpeechTranscription {
             vibeVoiceRecent.removeAll { $0 == scope }
             vibeVoiceRecent.append(scope)
             if vibeVoiceRecent.count > 4 {
-                vibeVoiceScopes.removeValue(forKey: vibeVoiceRecent.removeFirst())
+                let evicted = vibeVoiceRecent.removeFirst()
+                vibeVoiceScopes.removeValue(forKey: evicted)
+                vibeVoiceResampleScopes.removeValue(forKey: evicted)
             }
 
             var state: VibeVoiceScopeState
@@ -688,7 +737,8 @@ final class SpeechTranscription {
             if isDraft {
                 vibeVoiceScopes[scope] = state
             } else {
-                vibeVoiceScopes.removeValue(forKey: scope)
+                vibeVoiceResampleScopes.removeValue(forKey: scope)
+        vibeVoiceScopes.removeValue(forKey: scope)
                 vibeVoiceRecent.removeAll { $0 == scope }
                 Memory.clearCache()
             }
@@ -767,7 +817,7 @@ final class SpeechTranscription {
             }
             generated.append(token)
 
-            if let onPartialText, generated.count >= 8, generated.count - lastPartialCount >= 8 {
+            if let onPartialText, lastPartialCount == 0 || generated.count - lastPartialCount >= 4 {
                 let rawPartial = fast.tokenizer.decode(tokens: generated, skipSpecialTokens: true)
                 let clean = VibeVoiceTranscriptParser.extractText(from: rawPartial)
                     .replacingOccurrences(of: "\u{FFFD}", with: "")
@@ -1113,7 +1163,7 @@ final class SpeechTranscription {
                     }
                 }
                 let trimCount = k - matched
-                if !hitEOS && trimCount > 0 {
+                if trimCount > 0 {
                     _ = trimPromptCache(cache, numTokens: trimCount)
                 }
                 specVerifiedTokens += matched

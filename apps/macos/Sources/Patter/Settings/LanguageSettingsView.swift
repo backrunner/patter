@@ -47,10 +47,11 @@ struct LanguageSettingsView: View {
                 }
                 if !asrUnsupportedSelected.isEmpty {
                     let profile = activeASRProfile
+                    let mtSummary = PatterLanguages.activeMTSummary()
                     let unsupportedList = ListFormatter.localizedString(byJoining: asrUnsupportedSelected)
                     Text(l(
-                        "Local speech recognition (\(profile.modelName)) supports \(profile.languageCountLabel) languages and does not cover \(unsupportedList) yet; screen and text translation (Hy-MT3) still supports 102 languages.",
-                        "本地听写（\(profile.modelName)）支持 \(profile.languageCountLabel) 种语言，暂未覆盖 \(unsupportedList)；屏幕与文本翻译（Hy-MT3）仍完整支持 102 种语言。"
+                        "Local speech recognition (\(profile.modelName)) supports \(profile.languageCountLabel) languages and does not cover \(unsupportedList) yet; screen and text translation (\(mtSummary.en)) still covers additional languages.",
+                        "本地听写（\(profile.modelName)）支持 \(profile.languageCountLabel) 种语言，暂未覆盖 \(unsupportedList)；屏幕与文本翻译（\(mtSummary.zh)）仍支持更多语种。"
                     ))
                     .font(.caption)
                     .foregroundStyle(.orange)

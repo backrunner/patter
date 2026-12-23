@@ -281,3 +281,144 @@ fn long_phrase_break_prevents_a_split_word_and_preserves_short_replies() {
         2880
     );
 }
+
+#[test]
+fn gradual_crystal_clock_drift_reanchors_without_false_gaps_or_mid_word_cuts() {
+    let r = Replay::new();
+    let epoch = unsafe { patter_core_start(r.0, 9) };
+    let base_ns = 10_000_000_000u64;
+    let mut sample = 0u64;
+
+    // Simulate a fast USB DAC crystal (-350 ms cumulative skew across speech + silence)
+    // followed by a slow crystal (+350 ms cumulative skew), all with contiguous sample indices.
+    let push_skewed = |start: u64, skew_ns: i64, pcm: &[f32]| -> bool {
+        let nominal = base_ns + start * 62_500;
+        let ns = if skew_ns >= 0 {
+            nominal + skew_ns as u64
+        } else {
+            nominal - (-skew_ns) as u64
+        };
+        unsafe { patter_core_push(r.0, 9, epoch, start, ns, pcm.as_ptr(), pcm.len()) }
+    };
+
+    // Utterance 1 while drift crosses -250 ms mid-speech: must NOT cut mid-word or reject!
+    assert!(push_skewed(sample, 0, &[0.0; 3200]));
+    sample += 3200;
+    assert!(push_skewed(sample, -120_000_000, &[0.25; 8000]));
+    sample += 8000;
+    assert!(push_skewed(sample, -260_000_000, &[0.25; 8000]));
+    sample += 8000;
+    assert!(push_skewed(sample, -300_000_000, &[0.0; 6400]));
+    sample += 6400;
+
+    let first_ptr = unsafe { patter_core_next(r.0) };
+    assert!(!first_ptr.is_null());
+    let first_end_ns = unsafe {
+        let seg = &*first_ptr;
+        assert_eq!(seg.end_ns - seg.start_ns, seg.count as u64 * 62_500);
+        let voiced = std::slice::from_raw_parts(seg.samples, seg.count)
+            .iter()
+            .filter(|&&v| v == 0.25)
+            .count();
+        assert_eq!(voiced, 16_000);
+        let end_ns = seg.end_ns;
+        patter_segment_free(first_ptr);
+        end_ns
+    };
+
+    // Silence re-anchors the clock cleanly (preserving pre-roll) even at -350 ms skew.
+    assert!(push_skewed(sample, -350_000_000, &[0.0; 3200]));
+    sample += 3200;
+    assert!(push_skewed(sample, -360_000_000, &[0.4; 6400]));
+    sample += 6400;
+    assert!(push_skewed(sample, -370_000_000, &[0.0; 6400]));
+    sample += 6400;
+
+    let second_ptr = unsafe { patter_core_next(r.0) };
+    assert!(!second_ptr.is_null());
+    let second_end_ns = unsafe {
+        let seg = &*second_ptr;
+        assert!(seg.start_ns >= first_end_ns);
+        assert_eq!(seg.end_ns - seg.start_ns, seg.count as u64 * 62_500);
+        let end_ns = seg.end_ns;
+        patter_segment_free(second_ptr);
+        end_ns
+    };
+
+    // Now drift in the positive direction (+300 ms relative to nominal).
+    assert!(push_skewed(sample, 300_000_000, &[0.0; 3200]));
+    sample += 3200;
+    assert!(push_skewed(sample, 320_000_000, &[0.3; 6400]));
+    sample += 6400;
+    assert!(push_skewed(sample, 340_000_000, &[0.0; 6400]));
+
+    let third_ptr = unsafe { patter_core_next(r.0) };
+    assert!(!third_ptr.is_null());
+    unsafe {
+        let seg = &*third_ptr;
+        assert!(seg.start_ns >= second_end_ns);
+        assert_eq!(seg.end_ns - seg.start_ns, seg.count as u64 * 62_500);
+        patter_segment_free(third_ptr);
+    }
+
+    let stats = r.stats(9, epoch);
+    assert_eq!(stats.discontinuities, 0);
+    assert_eq!(stats.missing_samples, 0);
+}
+
+#[test]
+fn sample_gap_with_minor_negative_clock_skew_recovers_and_corrupt_clock_or_unaligned_stats_fails() {
+    let r = Replay::new();
+    let epoch = unsafe { patter_core_start(r.0, 12) };
+    let base_ns = 5_000_000_000u64;
+
+    unsafe {
+        assert!(patter_core_push(
+            r.0,
+            12,
+            epoch,
+            0,
+            base_ns,
+            [0.3f32; 3200].as_ptr(),
+            3200
+        ));
+        // Dropped 800 samples while hardware clock was 30 ms fast relative to old expected_ns:
+        let expected_at_3200 = base_ns + 3200 * 62_500;
+        assert!(patter_core_push(
+            r.0,
+            12,
+            epoch,
+            4000,
+            expected_at_3200 - 30_000_000,
+            [0.5f32; 3200].as_ptr(),
+            3200
+        ));
+        // Corrupt backwards jump (> 2 s backwards) is rejected:
+        assert!(!patter_core_push(
+            r.0,
+            12,
+            epoch,
+            7200,
+            base_ns - 3_000_000_000,
+            [0.5f32; 320].as_ptr(),
+            320
+        ));
+        assert!(patter_core_flush(r.0, 12, epoch));
+
+        let seg_a = patter_core_next(r.0);
+        let seg_b = patter_core_next(r.0);
+        assert!(!seg_a.is_null() && !seg_b.is_null());
+        assert!((*seg_b).start_ns >= (*seg_a).end_ns);
+        patter_segment_free(seg_a);
+        patter_segment_free(seg_b);
+
+        // Unaligned stats pointer must fail safely instead of UB.
+        let mut raw = [0u8; std::mem::size_of::<PatterSourceStats>() + 8];
+        let unaligned = raw.as_mut_ptr().add(1).cast::<PatterSourceStats>();
+        assert!(!patter_core_stats(r.0, 12, epoch, unaligned));
+    }
+
+    let stats = r.stats(12, epoch);
+    assert_eq!(stats.discontinuities, 1);
+    assert_eq!(stats.missing_samples, 800);
+}

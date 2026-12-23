@@ -61,8 +61,8 @@ bool patter_core_stats(PatterCore *core, uint64_t source_id, uint64_t epoch,
    patter_segment_free. Recheck the epoch before publishing async results. */
 PatterSegment *patter_core_next(PatterCore *core);
 /* Latest voiced prefix, round-robin across sources. NULL when a final is
-   queued or no prefix is eligible. First draft after 0.8 s of voiced input;
-   subsequent drafts need 1.2 s of additional source timeline. The final
+   queued or no prefix is eligible. First draft after 0.4 s of voiced input;
+   subsequent drafts need 0.36 s of additional voiced audio. The final
    keeps the same source_id, epoch and segment_id. Release like a final.
    An exported snapshot can go stale while ASR runs: discard it if its epoch
    changed, its final arrived, or a newer prefix was already presented. */

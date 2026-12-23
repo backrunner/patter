@@ -6,7 +6,7 @@ let package = Package(
     platforms: [.macOS("14.2")],
     products: [.library(name: "CaptureKit", targets: ["CaptureKit"])],
     targets: [
-        .target(name: "CAudioBuffer"),
+        .target(name: "CAudioBuffer", linkerSettings: [.linkedFramework("Accelerate")]),
         .target(name: "CaptureKit", dependencies: ["CAudioBuffer"]),
         .testTarget(name: "CaptureKitTests", dependencies: ["CaptureKit", "CAudioBuffer"])
     ]

@@ -87,10 +87,10 @@ module.exports = async function checkReading(page, popupFor, evidence, realApp, 
     await waitForNote("#long");
     assert.ok(await page.locator("#long " + note).evaluate(node=>
       node.clientHeight > parseFloat(getComputedStyle(node).lineHeight) && document.documentElement.scrollWidth <= innerWidth));
-    const supplementary = "A" + "𠮷".repeat(840);
+    const supplementary = "A" + "𐌰".repeat(840);
     await page.locator("#long").evaluate((node,text)=>{node.style.whiteSpace="normal"; node.textContent=text;},supplementary);
     await waitForNote("#long");
-    const chunks = readRequests().filter(text=>text.includes("𠮷"));
+    const chunks = readRequests().filter(text=>text.includes("𐌰"));
     assert.ok(chunks.length > 1 && chunks.every(text=>text.length <= 1100 && text.isWellFormed()));
     assert.equal(chunks.join(""),supplementary);
   }

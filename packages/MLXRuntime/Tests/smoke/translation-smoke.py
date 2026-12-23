@@ -56,12 +56,17 @@ with tempfile.TemporaryDirectory(prefix="patter-translation-") as folder:
                         "--file-format=WAVE", "--data-format=LEI16@16000", text], check=True)
         requests.append(dict(id=source, audioPath=str(audio), targetLanguage="Chinese"))
     requests.append({**requests[0], "id": "same-language", "targetLanguage": "English", "emitOriginal": True})
+    hidden = {**requests[0], "id": "hidden", "nativeLanguage": "English",
+              "allowNativeCaptions": False, "emitOriginal": True}
+    requests.extend([hidden, {**hidden, "id": "hidden-draft", "isDraft": True},
+                     {**hidden, "id": "reverse", "alternateTargetLanguage": "English"}])
     result = subprocess.run(
         [str(args.worker.resolve()), "--asr", str(asr_dir), "--mt", str(mt_dir)],
         input="".join(json.dumps(request) + "\n" for request in requests),
         text=True, stdout=subprocess.PIPE, check=True, timeout=180,
     )
-    replies = [row for row in (json.loads(line) for line in result.stdout.splitlines()) if row.get("stage") != "asr_partial"]
+    events = [json.loads(line) for line in result.stdout.splitlines()]
+    replies = [row for row in events if not row.get("stage")]
 
 if [row["id"] for row in replies] != [row["id"] for row in requests]:
     raise SystemExit("Unexpected response IDs or duplicate replies")
@@ -70,8 +75,14 @@ for (source, _, _, facts), row in zip(cases, replies):
     missing = [pattern for pattern in facts if not re.search(pattern, translation)]
     if missing or (source == "notebooks" and re.search("下周|下星期|下个星期", translation)):
         raise SystemExit(f"{source}: check meaning: {translation!r}; missing facts: {missing}")
-if not replies[-1].get("text") or replies[-1].get("language") != "English" or any(
-    field in replies[-1] for field in ("translation", "error", "translationError", "stage")
+same = replies[len(cases)]
+if not same.get("text") or same.get("language") != "English" or any(
+    field in same for field in ("translation", "error", "translationError", "stage")
 ):
-    raise SystemExit(f"Unexpected same-language response: {replies[-1]}")
-print(f"{len(cases)} English-to-Chinese fixtures and English skip passed.")
+    raise SystemExit(f"Unexpected same-language response: {same}")
+for row in events:
+    if row["id"].startswith("hidden") and (row.get("stage") or row.get("text") != "" or row.get("translation")):
+        raise SystemExit(f"Hidden native speech leaked: {row}")
+if "图书馆" not in replies[-1].get("translation", ""):
+    raise SystemExit(f"Bidirectional translation was suppressed: {replies[-1]}")
+print(f"{len(cases)} English-to-Chinese fixtures, same-language skip, hidden speech and bidirectional MT passed.")

@@ -10,7 +10,7 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use engine::Engine;
+use engine::{Engine, EngineError, ExtraModels};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 use jobs::{Job, Jobs, Rejected};
 
 struct Host {
+    output: Mutex<()>,
     access: Mutex<Access>,
     engine: AsyncMutex<Engine>,
     jobs: Mutex<Jobs>,
@@ -56,6 +57,21 @@ impl From<Rejected> for Error {
         }
     }
 }
+impl From<EngineError> for Error {
+    fn from(error: EngineError) -> Self {
+        match error {
+            EngineError::Rejected(reason) => Self(StatusCode::UNPROCESSABLE_ENTITY, reason),
+            EngineError::TimedOut => Self(StatusCode::GATEWAY_TIMEOUT, "Model timed out.".into()),
+            EngineError::Cancelled => {
+                Self(StatusCode::SERVICE_UNAVAILABLE, "Request cancelled.".into())
+            }
+            EngineError::Transport(err) => Self(
+                StatusCode::BAD_GATEWAY,
+                format!("Model inference stopped or failed: {err}"),
+            ),
+        }
+    }
+}
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         (self.0, Json(json!({"error":{"message":self.1}}))).into_response()
@@ -69,6 +85,10 @@ fn unavailable() -> Error {
         StatusCode::SERVICE_UNAVAILABLE,
         "The requested model is unavailable.".into(),
     )
+}
+fn emit(host: &Host, event: Value) {
+    let _out = host.output.lock().unwrap();
+    println!("{event}");
 }
 fn device(host: &Host, headers: &HeaderMap) -> Result<Device, Error> {
     let token = headers
@@ -84,10 +104,12 @@ fn device(host: &Host, headers: &HeaderMap) -> Result<Device, Error> {
     })
 }
 fn devices(host: &Host) {
+    let _out = host.output.lock().unwrap();
     let access = host.access.lock().unwrap();
     let jobs = host.jobs.lock().unwrap();
-    let rows: Vec<Value> = access
-        .devices()
+    let mut list = access.devices();
+    list.sort_by(|a, b| a.id.cmp(&b.id));
+    let rows: Vec<Value> = list
         .into_iter()
         .map(|device| {
             let active = jobs.active.iter().filter(|((id, _), _)| id == &device.id);
@@ -188,13 +210,16 @@ async fn infer(
         let _permit = permit;
         let result = tokio::select! {
             biased;
-            _ = token.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted,"Request cancelled")),
-            mut engine = host.engine.lock() => engine.run(request,token.clone()).await
+            _ = token.cancelled() => Err(EngineError::Cancelled),
+            mut engine = host.engine.lock() => engine.run(request, token.clone()).await
         };
         host.jobs.lock().unwrap().finish(identity);
         devices(&host);
         result
-    }).await.map_err(|_|unavailable())?.map_err(|_|Error(StatusCode::BAD_GATEWAY,"Model inference stopped or failed.".into()))
+    })
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(Error::from)
 }
 
 async fn transcription(
@@ -256,6 +281,27 @@ async fn transcription(
         json!({"text":reply["text"],"language":reply["language"],"speakerTurns":reply["speakerTurns"],"languages":reply["languages"]}),
     ))
 }
+
+fn parse_target_language<'a>(header: Option<&'a str>, instruction: &'a str) -> Option<&'a str> {
+    let candidate = header.map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
+        let needle = b"translate into ";
+        let bytes = instruction.as_bytes();
+        let after_translate = if bytes.len() >= needle.len() {
+            (0..=bytes.len() - needle.len())
+                .rev()
+                .find(|&idx| bytes[idx..idx + needle.len()].eq_ignore_ascii_case(needle))
+                .and_then(|idx| instruction.get(idx + needle.len()..))
+        } else {
+            None
+        };
+        after_translate
+            .or_else(|| instruction.rsplit_once(" into ").map(|(_, rest)| rest))
+            .map(|rest| rest.split(['.', '\n']).next().unwrap_or("").trim())
+    })?;
+    (!candidate.is_empty() && candidate.len() <= 64 && !candidate.contains(char::is_control))
+        .then_some(candidate)
+}
+
 async fn translation(
     State(host): State<Shared>,
     headers: HeaderMap,
@@ -287,9 +333,12 @@ async fn translation(
         .find(|m| m["role"] == "system")
         .and_then(|m| m["content"].as_str())
         .unwrap_or("");
-    let target = headers.get("x-patter-target-language").and_then(|h|h.to_str().ok())
-        .or_else(||instruction.split_once(" into ").map(|(_,s)|s.split(['.','\n']).next().unwrap_or("").trim()))
-        .filter(|s|!s.is_empty() && s.len()<=64 && !s.contains(char::is_control)).ok_or_else(||bad("Specify a target language in X-Patter-Target-Language or 'Translate into LANGUAGE.'."))?;
+    let header_target = headers
+        .get("x-patter-target-language")
+        .and_then(|h| h.to_str().ok());
+    let target = parse_target_language(header_target, instruction).ok_or_else(|| {
+        bad("Specify a target language in X-Patter-Target-Language or 'Translate into LANGUAGE.'.")
+    })?;
     if text.is_empty() || text.len() > 65_536 {
         return Err(bad("Invalid text length"));
     }
@@ -312,20 +361,40 @@ async fn translation(
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.len() < 5 {
-        return Err("Usage: patter-host LISTEN_ADDRESS:PORT IDENTITY_DIR WORKER ASR_MODEL_DIR MT_MODEL_DIR [--diarization DIR] [--vad DIR]".into());
+        return Err("Usage: patter-host LISTEN_ADDRESS:PORT IDENTITY_DIR WORKER ASR_MODEL_DIR MT_MODEL_DIR [--diarization DIR] [--vad DIR] [--draft-mt DIR] [--separator DIR] [--separator-3spk DIR] [--voiceprint DIR]".into());
     }
     let paths: Vec<PathBuf> = args[1..5].iter().map(PathBuf::from).collect();
-    let mut diarizer = None;
-    let mut vad = None;
+    let mut extra_models = ExtraModels::default();
     let mut extra = args[5..].iter();
     while let Some(arg) = extra.next() {
         match arg.as_str() {
-            "--vad" => vad = Some(PathBuf::from(extra.next().ok_or("Missing VAD path")?)),
-            "--diarization" => {
-                diarizer = Some(PathBuf::from(extra.next().ok_or("Missing diarizer path")?))
+            "--vad" => {
+                extra_models.vad = Some(PathBuf::from(extra.next().ok_or("Missing VAD path")?))
             }
-            path if !path.starts_with('-') && diarizer.is_none() => {
-                diarizer = Some(PathBuf::from(path))
+            "--diarization" => {
+                extra_models.diarizer =
+                    Some(PathBuf::from(extra.next().ok_or("Missing diarizer path")?))
+            }
+            "--draft-mt" => {
+                extra_models.draft_mt =
+                    Some(PathBuf::from(extra.next().ok_or("Missing draft MT path")?))
+            }
+            "--separator" => {
+                extra_models.separator =
+                    Some(PathBuf::from(extra.next().ok_or("Missing separator path")?))
+            }
+            "--separator-3spk" => {
+                extra_models.separator_3spk = Some(PathBuf::from(
+                    extra.next().ok_or("Missing 3-speaker separator path")?,
+                ))
+            }
+            "--voiceprint" => {
+                extra_models.voiceprint = Some(PathBuf::from(
+                    extra.next().ok_or("Missing voiceprint path")?,
+                ))
+            }
+            path if !path.starts_with('-') && extra_models.diarizer.is_none() => {
+                extra_models.diarizer = Some(PathBuf::from(path))
             }
             _ => return Err("Unknown host option".into()),
         }
@@ -344,8 +413,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let acceptor = TlsAcceptor::from(Arc::new(access.tls()?));
     let pin = access.fingerprint();
     let host = Arc::new(Host {
+        output: Mutex::new(()),
         access: Mutex::new(access),
-        engine: AsyncMutex::new(Engine::new(&paths[1], &paths[2], &paths[3], diarizer, vad)),
+        engine: AsyncMutex::new(Engine::new(&paths[1], &paths[2], &paths[3], extra_models)),
         jobs: Mutex::new(Jobs::default()),
         capacity: Arc::new(Semaphore::new(6)),
         asr: paths[2].join("config.json").is_file(),
@@ -359,9 +429,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/patter/v1/requests/{id}", delete(cancel))
         .layer(DefaultBodyLimit::max(1_100_000))
         .with_state(host.clone());
-    println!(
-        "{}",
-        json!({"event":"ready","port":listener.local_addr()?.port(),"pin":pin})
+    emit(
+        &host,
+        json!({"event":"ready","port":listener.local_addr()?.port(),"pin":pin}),
     );
     devices(&host);
     let mut commands = BufReader::new(tokio::io::stdin()).lines();
@@ -370,19 +440,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         tokio::select! {
             line = commands.next_line() => {
-                let Some(line) = line? else { break };
+                let Ok(Some(line)) = line else { break };
                 let Ok(command) = serde_json::from_str::<Value>(&line) else { continue };
                 match command["action"].as_str() {
                     Some("invite") => {
                         let audio = command["audio"].as_bool().unwrap_or(true) && host.asr;
                         let text = command["text"].as_bool().unwrap_or(true) && host.mt;
                         let code = host.access.lock().unwrap().invite(audio,text);
-                        println!("{}",json!({"event":"invite","code":code,"audio":audio,"text":text}));
+                        emit(&host, json!({"event":"invite","code":code,"audio":audio,"text":text}));
                     }
                     Some("revoke") => if let Some(id) = command["id"].as_str() {
-                        host.access.lock().unwrap().revoke(id)?;
-                        for ((owner,_),job) in host.jobs.lock().unwrap().active.iter() { if owner==id { job.cancellation.cancel(); } }
-                        devices(&host);
+                        if host.access.lock().unwrap().revoke(id).is_ok() {
+                            for ((owner,_),job) in host.jobs.lock().unwrap().active.iter() {
+                                if owner == id { job.cancellation.cancel(); }
+                            }
+                            devices(&host);
+                        }
                     },
                     Some("stop") => break,
                     _ => {}
@@ -391,11 +464,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = idle.tick() => {
                 host.jobs.lock().unwrap().expire();
                 if let Ok(mut engine) = host.engine.try_lock() {
-                    if engine.last_used.elapsed() >= Duration::from_secs(30) { engine.stop().await; }
+                    let elapsed = engine.last_used.elapsed();
+                    engine.reclaim_if_idle(elapsed).await;
                 }
             },
             connection = listener.accept() => {
-                let (socket,_) = connection?;
+                let socket = match connection {
+                    Ok((socket, _)) => socket,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::Interrupted
+                                | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
                 let acceptor = acceptor.clone();
                 let service = TowerToHyperService::new(app.clone());
@@ -415,4 +506,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     host.engine.lock().await.stop().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_target_language_prefers_header_and_handles_multiple_into_clauses() {
+        assert_eq!(
+            parse_target_language(
+                Some("zh-Hant"),
+                "Turn notes into prose. Translate into English."
+            ),
+            Some("zh-Hant")
+        );
+        assert_eq!(
+            parse_target_language(None, "Turn notes into clear prose. Translate into French."),
+            Some("French")
+        );
+        assert_eq!(
+            parse_target_language(
+                None,
+                "You are a translator. translate into Traditional Chinese.\nDo not explain."
+            ),
+            Some("Traditional Chinese")
+        );
+        assert_eq!(parse_target_language(None, "Summarize this text."), None);
+    }
 }

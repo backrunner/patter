@@ -1,18 +1,27 @@
-:root { color-scheme: light dark; font: 14px -apple-system, BlinkMacSystemFont, sans-serif; }
-body { margin: 0; width: 288px; color: CanvasText; background: Canvas; }
-main { padding: 18px; display: grid; gap: 8px; }
-h1 { font-size: 21px; letter-spacing: -.03em; margin: 0 0 6px; }
+:root { color-scheme: light dark; font: 13px/1.4 -apple-system, BlinkMacSystemFont, sans-serif; }
+body { margin: 0; width: 304px; color: CanvasText; background: Canvas; }
+main { padding: 16px; display: grid; gap: 16px; }
+p { margin: 0; }
+[hidden] { display: none !important; }
 label, legend { font-weight: 600; }
-select, button { font: inherit; color: CanvasText; background: ButtonFace; border: 1px solid color-mix(in srgb, CanvasText 24%, transparent); border-radius: 7px; padding: 7px 9px; }
-fieldset { border: 0; margin: 8px 0 0; padding: 0; }
-legend { margin: 0 0 7px; padding: 0; }
+select, button { font: inherit; color: CanvasText; background: ButtonFace; border: 1px solid color-mix(in srgb, CanvasText 22%, transparent); border-radius: 7px; padding: 6px 9px; }
+select { max-inline-size: 170px; }
+fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 8px; min-inline-size: 0; }
+legend { padding: 0; margin-block-end: 6px; }
 button { cursor: pointer; }
 button:disabled { opacity: .55; cursor: default; }
-#capture { width: 100%; }
-#caption-display { margin-block-start: 7px; font-weight: normal; }
-#caption-display:not([hidden]) { display: block; }
-.modes { display: flex; gap: 4px; }
-.modes button { flex: 1; }
-button[aria-pressed=true] { color: HighlightText; background: Highlight; }
-#status, #player-captions { margin: 4px 0 0; line-height: 1.35; }
-#status:empty { display: none; }
+button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid Highlight; outline-offset: 1px; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.row label, .check { font-weight: normal; }
+.check { display: flex; align-items: baseline; gap: 6px; }
+.quiet { color: color-mix(in srgb, CanvasText 66%, transparent); }
+.modes { display: flex; }
+.modes button { flex: 1; border-radius: 0; }
+.modes button:first-child { border-start-start-radius: 7px; border-end-start-radius: 7px; }
+.modes button:last-child { border-start-end-radius: 7px; border-end-end-radius: 7px; }
+.modes button + button { border-inline-start: 0; }
+.modes button[aria-pressed=true] { color: HighlightText; background: Highlight; }
+#problem { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+footer { display: grid; gap: 3px; border-block-start: 1px solid color-mix(in srgb, CanvasText 13%, transparent); padding-block-start: 11px; font-size: 12px; }
+#engine.outside { font-weight: 600; color: light-dark(#8f4a00,#ffc27a); }
+#engine:empty, #hint:empty, #page-language:empty { display: none; }

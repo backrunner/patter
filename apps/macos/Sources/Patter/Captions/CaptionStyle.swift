@@ -93,7 +93,22 @@ enum PatterLanguages {
         "portuguese", "russian", "spanish",
     ]
 
+    static func activeMTSummary(forSelectedStorage id: String = ModelLibrary.selectedURL(for: "mt").lastPathComponent) -> (en: String, zh: String) {
+        let lower = id.lowercased()
+        if lower.contains("translategemma") {
+            return ("TranslateGemma · 55+ languages", "TranslateGemma · 55+ 种语言")
+        }
+        if lower.contains("qwen3") {
+            return ("Qwen3 · 100+ languages", "Qwen3 · 100+ 种语言")
+        }
+        if lower.contains("hy-mt") || lower.contains("hymt") {
+            return ("Hy-MT3 · 102 languages", "Hy-MT3 · 102 种语言")
+        }
+        return ("local MT", "本地翻译模型")
+    }
+
     static func asrProfile(forSelectedStorage id: String, directory: URL? = nil) -> ASRLanguageProfile {
+        let mt = activeMTSummary()
         if id.hasPrefix("cohere-transcribe-2-") || directory.map(CohereTranscription.isModel) == true {
             return ASRLanguageProfile(
                 modelName: id.contains("nano") ? "Cohere Transcribe 2 Nano" : "Cohere Transcribe 2",
@@ -110,8 +125,8 @@ enum PatterLanguages {
                 modelName: "Voxtral-Mini-4B-Realtime",
                 languageCountLabel: "13",
                 supportedLanguages: voxtralSupportedLanguages,
-                summaryEn: "Local transcription (Voxtral Realtime) streams 13 languages natively; translation (Hy-MT3) supports 102 target languages.",
-                summaryZh: "本地听写（Voxtral Realtime）原生流式支持 13 种语言自动切换；翻译（Hy-MT3）支持 102 种目标语言。"
+                summaryEn: "Local transcription (Voxtral Realtime) streams 13 languages natively; translation (\(mt.en)) covers target languages.",
+                summaryZh: "本地听写（Voxtral Realtime）原生流式支持 13 种语言自动切换；翻译（\(mt.zh)）覆盖各目标语言。"
             )
         }
         if lower.contains("vibevoice-asr-streaming") || lower.contains("vibevoice_asr_streaming") {
@@ -119,8 +134,8 @@ enum PatterLanguages {
                 modelName: "VibeVoice-ASR-Streaming",
                 languageCountLabel: "10",
                 supportedLanguages: vibeVoiceStreamingSupportedLanguages,
-                summaryEn: "Local transcription (VibeVoice Streaming) supports 10 major languages; translation (Hy-MT3) supports 102 target languages.",
-                summaryZh: "本地听写（VibeVoice 流式版）支持中英日韩法德西意葡俄 10 种主流语言；翻译（Hy-MT3）支持 102 种目标语言。"
+                summaryEn: "Local transcription (VibeVoice Streaming) supports 10 major languages; translation (\(mt.en)) covers target languages.",
+                summaryZh: "本地听写（VibeVoice 流式版）支持中英日韩法德西意葡俄 10 种主流语言；翻译（\(mt.zh)）覆盖各目标语言。"
             )
         }
         if lower.contains("vibevoice") {
@@ -128,16 +143,16 @@ enum PatterLanguages {
                 modelName: "VibeVoice-ASR",
                 languageCountLabel: "50+",
                 supportedLanguages: nil,
-                summaryEn: "Local transcription (VibeVoice-ASR) supports 50+ languages with automatic switching; translation (Hy-MT3) supports 102 target languages.",
-                summaryZh: "本地听写（VibeVoice-ASR）支持 50+ 种语言自动识别与切换；翻译（Hy-MT3）支持 102 种目标语言。"
+                summaryEn: "Local transcription (VibeVoice-ASR) supports 50+ languages with automatic switching; translation (\(mt.en)) covers target languages.",
+                summaryZh: "本地听写（VibeVoice-ASR）支持 50+ 种语言自动识别与切换；翻译（\(mt.zh)）覆盖各目标语言。"
             )
         }
         return ASRLanguageProfile(
             modelName: "Qwen3-ASR",
             languageCountLabel: "30",
             supportedLanguages: asrSupportedLanguages,
-            summaryEn: "Local transcription (Qwen3-ASR) automatically detects and switches across 30 languages; translation (Hy-MT3) supports 102 target languages.",
-            summaryZh: "本地听写（Qwen3-ASR）支持 30 种语言自动识别与切换；翻译（Hy-MT3）支持 102 种目标语言。"
+            summaryEn: "Local transcription (Qwen3-ASR) automatically detects and switches across 30 languages; translation (\(mt.en)) covers target languages.",
+            summaryZh: "本地听写（Qwen3-ASR）支持 30 种语言自动识别与切换；翻译（\(mt.zh)）覆盖各目标语言。"
         )
     }
 

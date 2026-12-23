@@ -129,49 +129,91 @@ enum AudioResampler {
 
     /// Upsamples 16 kHz mono Float32 PCM to 24 kHz mono Float32 PCM (exact 3:2 ratio).
     static func resample16kTo24k(_ samples: [Float]) -> [Float] {
+        var output = [Float]()
+        appendIncremental16kTo24k(samples: samples, previous16kCount: 0, into: &output)
+        return output
+    }
+
+    /// O(delta) bit-exact incremental 16 kHz -> 24 kHz upsampler for growing live audio buffers:
+    /// preserves all interior 24 kHz samples whose 16-tap sinc support did not touch the previous
+    /// right-edge clamp (`basePair + 10 <= previous16kCount`) and recomputes only the ~10-sample
+    /// right-boundary overlap plus newly appended samples.
+    static func appendIncremental16kTo24k(
+        samples: [Float],
+        previous16kCount: Int,
+        into output: inout [Float]
+    ) {
         let n = samples.count
-        guard n > 0 else { return [] }
+        guard n > 0 else {
+            output.removeAll(keepingCapacity: true)
+            return
+        }
         let outCount = (n * 3 + 1) / 2
-        var output = [Float](repeating: 0, count: outCount)
-        let k23 = phaseTwoThirds
-        let k13 = phaseOneThird
         let taps = halfTaps * 2
         let centerOffset = halfTaps - 1
+
+        let safePairs: Int
+        if previous16kCount >= 12,
+           previous16kCount <= n,
+           output.count == (previous16kCount * 3 + 1) / 2 {
+            safePairs = max(0, (previous16kCount - (taps - centerOffset + 1)) / 2)
+        } else {
+            safePairs = 0
+        }
+        let keepOut = min(output.count, safePairs * 3)
+        if output.count < outCount {
+            output.append(contentsOf: repeatElement(Float(0), count: outCount - output.count))
+        } else if output.count > outCount {
+            output.removeSubrange(outCount..<output.count)
+        }
+
+        let k23 = phaseTwoThirds
+        let k13 = phaseOneThird
 
         samples.withUnsafeBufferPointer { src in
             guard let sPtr = src.baseAddress else { return }
             k23.withUnsafeBufferPointer { p23 in
                 k13.withUnsafeBufferPointer { p13 in
-                    let k23Ptr = p23.baseAddress!
-                    let k13Ptr = p13.baseAddress!
+                    output.withUnsafeMutableBufferPointer { dst in
+                        guard let dPtr = dst.baseAddress else { return }
+                        let k23Ptr = p23.baseAddress!
+                        let k13Ptr = p13.baseAddress!
 
-                    for outIdx in 0..<outCount {
-                        let phase = outIdx % 3
-                        let basePair = (outIdx / 3) * 2
-                        if phase == 0 {
-                            output[outIdx] = sPtr[min(basePair, n - 1)]
-                            continue
-                        }
-                        let anchor = phase == 1 ? basePair : (basePair + 1)
-                        let kernel = phase == 1 ? k23Ptr : k13Ptr
-                        let start = anchor - centerOffset
-                        if start >= 0 && start + taps <= n {
-                            var acc: Float = 0
-                            vDSP_dotpr(sPtr + start, 1, kernel, 1, &acc, vDSP_Length(taps))
-                            output[outIdx] = acc
-                        } else {
+                        @inline(__always)
+                        func convolve(anchor: Int, kernel: UnsafePointer<Float>) -> Float {
+                            let start = anchor - centerOffset
+                            if start >= 0 && start + taps <= n {
+                                var acc: Float = 0
+                                vDSP_dotpr(sPtr + start, 1, kernel, 1, &acc, vDSP_Length(taps))
+                                return acc
+                            }
                             var acc: Float = 0
                             for j in 0..<taps {
                                 let clamped = max(0, min(n - 1, start + j))
                                 acc += sPtr[clamped] * kernel[j]
                             }
-                            output[outIdx] = acc
+                            return acc
+                        }
+
+                        var outIdx = keepOut
+                        var basePair = (keepOut / 3) * 2
+                        while outIdx + 2 < outCount {
+                            dPtr[outIdx] = sPtr[min(basePair, n - 1)]
+                            dPtr[outIdx + 1] = convolve(anchor: basePair, kernel: k23Ptr)
+                            dPtr[outIdx + 2] = convolve(anchor: basePair + 1, kernel: k13Ptr)
+                            outIdx += 3
+                            basePair += 2
+                        }
+                        if outIdx < outCount {
+                            dPtr[outIdx] = sPtr[min(basePair, n - 1)]
+                            if outIdx + 1 < outCount {
+                                dPtr[outIdx + 1] = convolve(anchor: basePair, kernel: k23Ptr)
+                            }
                         }
                     }
                 }
             }
         }
-        return output
     }
 }
 

@@ -43,6 +43,45 @@ final class TranscriptTests: XCTestCase {
         XCTAssertFalse(render(.vtt).contains("<00:"))
     }
 
+    @MainActor func testStreamingTranslationIsVisibleButOnlyFinalsEnterHistory() async throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let archive = TranscriptArchive(url: dir.appending(path: "streaming.sqlite"))
+        let state = AppState(archive: archive, saveTranscripts: { true })
+        let emit = try XCTUnwrap(state.pipeline.onEvent)
+        emit(.started(1, 1, "A"))
+        for segment in UInt64(0)...2 {
+            func update(_ mt: String?, pending: Bool) -> Caption {
+                var line = row(1, segment, segment * second, "Good morning", mt: mt)
+                line.translationPending = pending
+                line.speakerTurns = [.init(start: 0, end: 1, speakers: [1], text: line.text, translation: mt)]
+                return line
+            }
+            emit(.caption(update(nil, pending: true)))
+            emit(.caption(update("早", pending: true)))
+            XCTAssertEqual(state.latest[1]?.translation, "早")
+            XCTAssertNil(state.captions.last?.translation)
+            XCTAssertNil(state.captions.last?.speakerTurns.first?.translation)
+            XCTAssertFalse(try XCTUnwrap(state.captions.last).translationPending)
+            switch segment {
+            case 0:
+                emit(.caption(update("早安", pending: false)))
+                XCTAssertEqual(state.latest[1]?.translation, "早安")
+            case 1:
+                emit(.caption(update(nil, pending: false)))
+                XCTAssertNil(state.latest[1]?.translation)
+                XCTAssertFalse(try XCTUnwrap(state.latest[1]).translationPending)
+            default: emit(.stopped(1, 1))
+            }
+        }
+        archive.drain()
+        let sessions = try await archive.sessions()
+        let records = try await archive.lines(in: XCTUnwrap(sessions.first).id)
+        XCTAssertEqual(records.map(\.translation), ["早安", nil, nil])
+        XCTAssertEqual(records.map { $0.speakerTurns.first?.translation }, ["早安", nil, nil])
+        XCTAssertEqual(state.captions.map(\.translation), ["早安", nil, nil])
+    }
+
     @MainActor func testBoundedLiveWindowKeepsFullHistoryAndNeverRevivesTrimmedCaptions() async throws {
         let dir = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -193,5 +232,23 @@ final class TranscriptTests: XCTestCase {
         let out = dir.appending(path: "silence.vtt")
         try await history.export(session, source: 3, search: "", format: .vtt, split: false, to: out)
         XCTAssertTrue(try String(contentsOf: out, encoding: .utf8).contains("00:00:05.000 --> 00:00:06.000"))
+    }
+
+    func testSplitExportTruncatesLongUTF8SourceNamesOnCharacterBoundaries() throws {
+        let dir = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // 35 CJK characters (105 UTF-8 bytes, where 96 divides cleanly, so add 1 ASCII byte before CJK so byte 96 lands mid-3-byte scalar!)
+        let trickySource = "A" + String(repeating: "圖書館🎙️", count: 20)
+        let line = Caption(id: .init(source: 42, epoch: 1, segment: 0), sourceID: 42, source: trickySource,
+                           start: second, end: 2 * second, text: "Hello", translation: "你好")
+        let outDir = dir.appending(path: "split-utf8")
+        try TranscriptExport.write(to: outDir, format: .srt, split: true, origin: second) { append in
+            try append(line)
+        }
+        let files = try FileManager.default.contentsOfDirectory(at: outDir, includingPropertiesForKeys: nil)
+        XCTAssertEqual(files.count, 1)
+        let filename = try XCTUnwrap(files.first?.lastPathComponent)
+        XCTAssertFalse(filename.contains("\u{FFFD}"), "Truncated filename must never contain UTF-8 replacement char: \(filename)")
+        XCTAssertTrue(filename.hasPrefix("42-A圖書館"))
     }
 }

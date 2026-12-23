@@ -34,6 +34,24 @@ final class BrowserDocumentCacheTests: XCTestCase {
         try await check("line", "zh-Hant", rotated, cache, 11)
     }
 
+    func testBatchSendsEachNewPassageOnceAndKeepsOrder() async throws {
+        let cache = BrowserDocumentTranslationCache()
+        let engine = BrowserDocumentTranslationCache.Engine.remote(UUID(), URL(string: "https://fixture.invalid/v1")!, "one", nil, Data())
+        var sent: [[String]] = []
+        func translate(_ texts: [String]) async throws -> [String] {
+            try await cache.translate(texts, target: "French", engine: engine) { sent.append($0); return $0.map { $0.uppercased() } }
+        }
+        let first = try await translate(["a", "b", "a"])
+        XCTAssertEqual(first, ["A", "B", "A"])
+        let second = try await translate(["b", "c", "a"])
+        XCTAssertEqual(second, ["B", "C", "A"])
+        XCTAssertEqual(sent, [["a", "b"], ["c"]])
+        do {
+            _ = try await cache.translate(["x", "y"], target: "French", engine: engine) { _ in ["X"] }
+            XCTFail("Accepted a short batch")
+        } catch is PatterError {}
+    }
+
     func testClearDuringTranslationDoesNotPopulateANewDocument() async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         let moved = directory.appendingPathExtension("previous")

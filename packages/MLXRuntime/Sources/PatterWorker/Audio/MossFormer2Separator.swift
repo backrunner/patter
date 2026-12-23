@@ -62,8 +62,18 @@ final class MossFormer2Separator {
         }
     }
 
+    private nonisolated(unsafe) static let ones512: MLXArray = {
+        let arr = MLXArray.ones([512], dtype: .float16)
+        eval(arr)
+        return arr
+    }()
+
     private static let compiledSiLU = MLX.compile(shapeless: true) { (x: MLXArray) -> MLXArray in
         x * MLX.sigmoid(x)
+    }
+
+    private static let compiledReLU = MLX.compile(shapeless: true) { (x: MLXArray) -> MLXArray in
+        MLX.maximum(x, Float(0))
     }
 
     private static let compiledPReLU = MLX.compile(shapeless: true) { (x: MLXArray, slope: MLXArray) -> MLXArray in
@@ -80,13 +90,29 @@ final class MossFormer2Separator {
         (attU * v) * MLX.sigmoid(attV * u)
     }
 
-    private static let compiledInstanceNorm = MLX.compile(shapeless: true) {
-        (x: MLXArray, weight: MLXArray, bias: MLXArray) -> MLXArray in
+    private static let compiledQKScaleTranspose = MLX.compile(shapeless: true) {
+        (qk: MLXArray, gamma: MLXArray, beta: MLXArray) -> MLXArray in
+        (qk.expandedDimensions(axis: -2) * gamma + beta).transposed(0, 2, 1, 3)
+    }
+
+    private static let compiledFSMNResidual = MLX.compile(shapeless: true) {
+        (xV: MLXArray, xU: MLXArray, d1: MLXArray, h: MLXArray) -> MLXArray in
+        xV * (xU + d1) + h
+    }
+
+    private static let compiledMaskTanhSigmoid = MLX.compile(shapeless: true) {
+        (a: MLXArray, b: MLXArray) -> MLXArray in
+        MLX.tanh(a) * MLX.sigmoid(b)
+    }
+
+    private static let compiledInstanceNorm1DPReLU = MLX.compile(shapeless: true) {
+        (x: MLXArray, weight: MLXArray, bias: MLXArray, slope: MLXArray) -> MLXArray in
         let xf = x.asType(.float32)
-        let mean = xf.mean(axes: [1, 2], keepDims: true)
+        let mean = xf.mean(axis: 1, keepDims: true)
         let diff = xf - mean
-        let variance = (diff * diff).mean(axes: [1, 2], keepDims: true)
-        return (diff * MLX.rsqrt(variance + 1e-5) * weight + bias).asType(.float16)
+        let variance = (diff * diff).mean(axis: 1, keepDims: true)
+        let normed = (diff * MLX.rsqrt(variance + 1e-5) * weight + bias).asType(.float16)
+        return MLX.maximum(normed, Float(0)) + slope * MLX.minimum(normed, Float(0))
     }
 
     private struct FFConvM {
@@ -96,6 +122,7 @@ final class MossFormer2Separator {
         let linearW: MLXArray    // f16 [dimIn, dimOut]
         let linearB: MLXArray    // f16 [dimOut]
         let dwConvW: MLXArray    // f16 [dimOut, 17, 1]
+        let dwConvWKC: MLXArray  // f16 [17, dimOut] for coalesced tiled depthwise Metal kernel
         let dimOut: Int
 
         init(_ w: WeightStore, prefix: String, dimIn: Int, dimOut: Int, scaleNorm: Bool) throws {
@@ -111,7 +138,9 @@ final class MossFormer2Separator {
             }
             linearW = try w.linearT("\(prefix).linear.weight", inDim: dimIn, outDim: dimOut)
             linearB = try w.f16("\(prefix).linear.bias", shape: [dimOut])
-            dwConvW = try w.f16("\(prefix).conv_module.weight", shape: [dimOut, 17, 1])
+            let rawDW = try w.f16("\(prefix).conv_module.weight", shape: [dimOut, 17, 1])
+            dwConvW = rawDW
+            dwConvWKC = rawDW.squeezed(axis: 2).transposed(1, 0).contiguous()
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -122,24 +151,46 @@ final class MossFormer2Separator {
             } else {
                 normed = MLXFast.layerNorm(x, weight: normWeight, bias: normBias, eps: 1e-5)
             }
-            let proj = MLX.matmul(normed, linearW) + linearB
+            let proj = MLX.addMM(linearB, normed, linearW)
             let h = MossFormer2Separator.compiledSiLU(proj)
+            if let fused = FusedMetalKernels.depthwiseConv1d(h, weightKC: dwConvWKC, kernelSize: 17, padding: 8, addResidual: true) {
+                return fused
+            }
             let convOut = MLX.conv1d(h, dwConvW, stride: 1, padding: 8, groups: dimOut)
             return h + convOut
         }
     }
 
     private struct FlashLayer {
-        let toHidden: FFConvM
-        let toQK: FFConvM
-        let gamma: MLXArray // f16 [4, 128]
-        let beta: MLXArray  // f16 [4, 128]
+        // ScaleNorm `g` pre-folded into `toHidden` (2048) + `toQK` (128) -> single [512, 2176] GEMM + 2176-ch tiled DWConv1d!
+        let hiddenQKW: MLXArray         // f16 [512, 2176]
+        let hiddenQKB: MLXArray         // f16 [2176]
+        let hiddenQKDWConvW: MLXArray   // f16 [2176, 17, 1]
+        let hiddenQKDWConvWKC: MLXArray // f16 [17, 2176]
+        let gamma: MLXArray             // f16 [4, 128]
+        let beta: MLXArray              // f16 [4, 128]
         let toOut: FFConvM
 
         init(_ w: WeightStore, index: Int) throws {
             let p = "model.mask_net.mdl.intra_mdl.mossformerM.layers.\(index)"
-            toHidden = try FFConvM(w, prefix: "\(p).to_hidden", dimIn: 512, dimOut: 2048, scaleNorm: true)
-            toQK = try FFConvM(w, prefix: "\(p).to_qk", dimIn: 512, dimOut: 128, scaleNorm: true)
+            let gH = try w.f32("\(p).to_hidden.norm.g", shape: [1])
+            let wH = try w.linearT("\(p).to_hidden.linear.weight", inDim: 512, outDim: 2048)
+            let bH = try w.f16("\(p).to_hidden.linear.bias", shape: [2048])
+            let dwH = try w.f16("\(p).to_hidden.conv_module.weight", shape: [2048, 17, 1])
+
+            let gQK = try w.f32("\(p).to_qk.norm.g", shape: [1])
+            let wQK = try w.linearT("\(p).to_qk.linear.weight", inDim: 512, outDim: 128)
+            let bQK = try w.f16("\(p).to_qk.linear.bias", shape: [128])
+            let dwQK = try w.f16("\(p).to_qk.conv_module.weight", shape: [128, 17, 1])
+
+            let foldedWH = (wH.asType(.float32) * gH).asType(.float16)
+            let foldedWQK = (wQK.asType(.float32) * gQK).asType(.float16)
+            hiddenQKW = MLX.concatenated([foldedWH, foldedWQK], axis: 1)
+            hiddenQKB = MLX.concatenated([bH, bQK], axis: 0)
+            let catDW = MLX.concatenated([dwH, dwQK], axis: 0)
+            hiddenQKDWConvW = catDW
+            hiddenQKDWConvWKC = catDW.squeezed(axis: 2).transposed(1, 0).contiguous()
+
             gamma = try w.f16("\(p).qk_offset_scale.gamma", shape: [4, 128])
             beta = try w.f16("\(p).qk_offset_scale.beta", shape: [4, 128])
             toOut = try FFConvM(w, prefix: "\(p).to_out", dimIn: 1024, dimOut: 512, scaleNorm: true)
@@ -150,42 +201,48 @@ final class MossFormer2Separator {
             let n = x.dim(1)
             let g = 256
 
-            // Token shift on first half of channels
-            let xShift = x[0..., 0..., 0..<256]
-            let xPass = x[0..., 0..., 256..<512]
-            let shifted: MLXArray
-            if n > 1 {
-                let z = MLXArray.zeros([b, 1, 256], dtype: .float16)
-                shifted = MLX.concatenated([z, xShift[0..., 0..<(n - 1), 0...]], axis: 1)
+            // Single-launch fused Token-Shift + unit ScaleNorm (eliminates 3 [1, L, 512] copies per layer!)
+            let unitNormed: MLXArray
+            if let fusedShiftNorm = FusedMetalKernels.tokenShiftRMSNorm512(x, eps: 1e-12) {
+                unitNormed = fusedShiftNorm
             } else {
-                shifted = MLXArray.zeros(xShift.shape, dtype: .float16)
+                let xShift = x[0..., 0..., 0..<256]
+                let xPass = x[0..., 0..., 256..<512]
+                let shifted: MLXArray
+                if n > 1 {
+                    let z = MLXArray.zeros([b, 1, 256], dtype: .float16)
+                    shifted = MLX.concatenated([z, xShift[0..., 0..<(n - 1), 0...]], axis: 1)
+                } else {
+                    shifted = MLXArray.zeros(xShift.shape, dtype: .float16)
+                }
+                let normedX = MLX.concatenated([shifted, xPass], axis: -1)
+                unitNormed = MLXFast.rmsNorm(normedX, weight: MossFormer2Separator.ones512, eps: 1e-12)
             }
-            let normedX = MLX.concatenated([shifted, xPass], axis: -1)
 
-            let vu = toHidden(normedX) // [b, n, 2048]
-            let qk = toQK(normedX)     // [b, n, 128]
-            let qkScaled = qk.expandedDimensions(axis: -2) * gamma + beta // [b, n, 4, 128]
+            // Fused [toHidden, toQK] projection + SiLU + 4-frame-tiled coalesced depthwise conv1d (+ residual)
+            let hqkAct = MossFormer2Separator.compiledSiLU(MLX.addMM(hiddenQKB, unitNormed, hiddenQKW))
+            let hqkOut = FusedMetalKernels.depthwiseConv1d(
+                hqkAct, weightKC: hiddenQKDWConvWKC, kernelSize: 17, padding: 8, addResidual: true
+            ) ?? (hqkAct + MLX.conv1d(hqkAct, hiddenQKDWConvW, stride: 1, padding: 8, groups: 2176))
+            let vu = hqkOut[0..., 0..., 0..<2048]   // [b, n, 2048]
+            let qk = hqkOut[0..., 0..., 2048..<2176] // [b, n, 128]
 
             // Apply RoPE (dims=32, traditional=false, base=10000) to all 4 heads at once via [b, 4, n, 128]
-            let qkHeads = qkScaled.transposed(0, 2, 1, 3) // [b, 4, n, 128]
-            let rotated = MLXFast.RoPE(qkHeads, dimensions: 32, traditional: false, base: 10_000, scale: 1.0, offset: 0)
-            var quadQ = rotated[0..., 0, 0..., 0...] // [b, n, 128]
-            var linQ  = rotated[0..., 1, 0..., 0...]
-            var quadK = rotated[0..., 2, 0..., 0...]
-            var linK  = rotated[0..., 3, 0..., 0...]
+            let qkHeads = MossFormer2Separator.compiledQKScaleTranspose(qk, gamma, beta)
+            var rotated = MLXFast.RoPE(qkHeads, dimensions: 32, traditional: false, base: 10_000, scale: 1.0, offset: 0)
 
             let pad = (g - (n % g)) % g
             let vuPad: MLXArray
             if pad > 0 {
-                let w3: [IntOrPair] = [0, IntOrPair((0, pad)), 0]
-                quadQ = MLX.padded(quadQ, widths: w3)
-                quadK = MLX.padded(quadK, widths: w3)
-                linQ  = MLX.padded(linQ,  widths: w3)
-                linK  = MLX.padded(linK,  widths: w3)
-                vuPad = MLX.padded(vu,    widths: w3)
+                rotated = MLX.padded(rotated, widths: [0, 0, IntOrPair((0, pad)), 0])
+                vuPad = MLX.padded(vu, widths: [0, IntOrPair((0, pad)), 0])
             } else {
                 vuPad = vu
             }
+            let quadQ = rotated[0..., 0, 0..., 0...]
+            let linQ  = rotated[0..., 1, 0..., 0...]
+            let quadK = rotated[0..., 2, 0..., 0...]
+            let linK  = rotated[0..., 3, 0..., 0...]
             let newLen = quadQ.dim(1)
             let numG = newLen / g
 
@@ -214,26 +271,32 @@ final class MossFormer2Separator {
     }
 
     private struct FSMNLayer {
-        let conv1W: MLXArray  // f16 [512, 256]
-        let conv1B: MLXArray  // f16 [256]
-        let preluW: MLXArray  // f16 [1]
-        let norm1W: MLXArray  // f16 [256]
-        let norm1B: MLXArray  // f16 [256]
-        let norm2W: MLXArray  // f16 [256]
-        let norm2B: MLXArray  // f16 [256]
-        let conv2W: MLXArray  // f16 [256, 512]
-        let conv2B: MLXArray  // f16 [512]
-        let toU: FFConvM
-        let toV: FFConvM
-        let fsmnLinW: MLXArray   // f16 [256, 256]
-        let fsmnLinB: MLXArray   // f16 [256]
-        let fsmnProjW: MLXArray  // f16 [256, 256]
-        let denseConv0W: MLXArray // f16 [256, 39, 1, 1]
-        let denseConv1W: MLXArray // f16 [256, 39, 1, 2]
-        let denseNorm0W: MLXArray // f32 [256]
-        let denseNorm0B: MLXArray // f32 [256]
-        let denseNorm1W: MLXArray // f32 [256]
-        let denseNorm1B: MLXArray // f32 [256]
+        let conv1W: MLXArray       // f16 [512, 256]
+        let conv1B: MLXArray       // f16 [256]
+        let preluW: MLXArray       // f16 [1]
+        let norm1W: MLXArray       // f16 [256]
+        let norm1B: MLXArray       // f16 [256]
+        let norm2W: MLXArray       // f16 [256]
+        let norm2B: MLXArray       // f16 [256]
+        let conv2W: MLXArray       // f16 [256, 512]
+        let conv2B: MLXArray       // f16 [512]
+        // Pre-folded LayerNorm + [toU, toV] -> single [256, 512] GEMM + 512-ch tiled DWConv1d!
+        let uvW: MLXArray             // f16 [256, 512]
+        let uvB: MLXArray             // f16 [512]
+        let uvDWConvW: MLXArray       // f16 [512, 17, 1]
+        let uvDWConvWKC: MLXArray     // f16 [17, 512]
+        let fsmnLinW: MLXArray        // f16 [256, 256]
+        let fsmnLinB: MLXArray        // f16 [256]
+        let fsmnProjW: MLXArray       // f16 [256, 256]
+        let denseConv0W: MLXArray     // f16 [256, 39, 1]
+        let denseConv0WKC: MLXArray   // f16 [39, 256]
+        let denseConv1W: MLXArray     // f16 [256, 39, 2]
+        let denseConv1W0KC: MLXArray  // f16 [39, 256]
+        let denseConv1W1KC: MLXArray  // f16 [39, 256]
+        let denseNorm0W: MLXArray  // f32 [256]
+        let denseNorm0B: MLXArray  // f32 [256]
+        let denseNorm1W: MLXArray  // f32 [256]
+        let denseNorm1B: MLXArray  // f32 [256]
         let densePrelu0W: MLXArray // f16 [256]
         let densePrelu1W: MLXArray // f16 [256]
 
@@ -248,14 +311,40 @@ final class MossFormer2Separator {
             norm2B = try w.f16("\(p).norm2.bias", shape: [256])
             conv2W = try w.conv1x1T("\(p).conv2.weight", inDim: 256, outDim: 512)
             conv2B = try w.f16("\(p).conv2.bias", shape: [512])
-            toU = try FFConvM(w, prefix: "\(p).gated_fsmn.to_u", dimIn: 256, dimOut: 256, scaleNorm: false)
-            toV = try FFConvM(w, prefix: "\(p).gated_fsmn.to_v", dimIn: 256, dimOut: 256, scaleNorm: false)
+
+            let uNW = try w.f32("\(p).gated_fsmn.to_u.norm.weight", shape: [256])
+            let uNB = try w.f32("\(p).gated_fsmn.to_u.norm.bias", shape: [256])
+            let uLW = try w.linearT("\(p).gated_fsmn.to_u.linear.weight", inDim: 256, outDim: 256).asType(.float32)
+            let uLB = try w.f32("\(p).gated_fsmn.to_u.linear.bias", shape: [256])
+            let uDW = try w.f16("\(p).gated_fsmn.to_u.conv_module.weight", shape: [256, 17, 1])
+
+            let vNW = try w.f32("\(p).gated_fsmn.to_v.norm.weight", shape: [256])
+            let vNB = try w.f32("\(p).gated_fsmn.to_v.norm.bias", shape: [256])
+            let vLW = try w.linearT("\(p).gated_fsmn.to_v.linear.weight", inDim: 256, outDim: 256).asType(.float32)
+            let vLB = try w.f32("\(p).gated_fsmn.to_v.linear.bias", shape: [256])
+            let vDW = try w.f16("\(p).gated_fsmn.to_v.conv_module.weight", shape: [256, 17, 1])
+
+            let foldedUW = (uNW.expandedDimensions(axis: 1) * uLW).asType(.float16)
+            let foldedUB = (uLB + MLX.matmul(uNB, uLW)).asType(.float16)
+            let foldedVW = (vNW.expandedDimensions(axis: 1) * vLW).asType(.float16)
+            let foldedVB = (vLB + MLX.matmul(vNB, vLW)).asType(.float16)
+            uvW = MLX.concatenated([foldedUW, foldedVW], axis: 1)
+            uvB = MLX.concatenated([foldedUB, foldedVB], axis: 0)
+            let catUVDW = MLX.concatenated([uDW, vDW], axis: 0)
+            uvDWConvW = catUVDW
+            uvDWConvWKC = catUVDW.squeezed(axis: 2).transposed(1, 0).contiguous()
+
             let fp = "\(p).gated_fsmn.fsmn"
             fsmnLinW = try w.linearT("\(fp).linear.weight", inDim: 256, outDim: 256)
             fsmnLinB = try w.f16("\(fp).linear.bias", shape: [256])
             fsmnProjW = try w.linearT("\(fp).project.weight", inDim: 256, outDim: 256)
-            denseConv0W = try w.f16("\(fp).conv.convs.0.weight", shape: [256, 39, 1, 1])
-            denseConv1W = try w.f16("\(fp).conv.convs.1.weight", shape: [256, 39, 1, 2])
+            let dc0 = try w.f16("\(fp).conv.convs.0.weight", shape: [256, 39, 1, 1]).squeezed(axis: 2)
+            let dc1 = try w.f16("\(fp).conv.convs.1.weight", shape: [256, 39, 1, 2]).squeezed(axis: 2)
+            denseConv0W = dc0
+            denseConv0WKC = dc0.squeezed(axis: 2).transposed(1, 0).contiguous()
+            denseConv1W = dc1
+            denseConv1W0KC = dc1[0..., 0..., 0].transposed(1, 0).contiguous()
+            denseConv1W1KC = dc1[0..., 0..., 1].transposed(1, 0).contiguous()
             denseNorm0W = try w.f32("\(fp).conv.norms.0.weight", shape: [256])
             denseNorm0B = try w.f32("\(fp).conv.norms.0.bias", shape: [256])
             denseNorm1W = try w.f32("\(fp).conv.norms.1.weight", shape: [256])
@@ -265,42 +354,41 @@ final class MossFormer2Separator {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            var h = MLX.matmul(x, conv1W) + conv1B
-            h = Self.prelu(h, slope: preluW)
+            var h = MLX.addMM(conv1B, x, conv1W)
+            h = MossFormer2Separator.compiledPReLU(h, preluW)
             h = MLXFast.layerNorm(h, weight: norm1W, bias: norm1B, eps: 1e-8)
 
-            let xU = toU(h)
-            let xV = toV(h)
+            let hUnit = MLXFast.layerNorm(h, weight: nil, bias: nil, eps: 1e-5)
+            let uvAct = MossFormer2Separator.compiledSiLU(MLX.addMM(uvB, hUnit, uvW))
+            let uvOut = FusedMetalKernels.depthwiseConv1d(
+                uvAct, weightKC: uvDWConvWKC, kernelSize: 17, padding: 8, addResidual: true
+            ) ?? (uvAct + MLX.conv1d(uvAct, uvDWConvW, stride: 1, padding: 8, groups: 512))
+            let xU = uvOut[0..., 0..., 0..<256]
+            let xV = uvOut[0..., 0..., 256..<512]
 
-            // UniDeepFSMN_Dilated
-            let f1 = MLX.maximum(MLX.matmul(xU, fsmnLinW) + fsmnLinB, Float(0))
-            let p1 = MLX.matmul(f1, fsmnProjW).expandedDimensions(axis: 2) // [b, L, 1, 256]
+            // UniDeepFSMN_Dilated (coalesced Metal 1D depthwise/grouped kernels with zero intermediate copies!)
+            let f1 = MossFormer2Separator.compiledReLU(MLX.addMM(fsmnLinB, xU, fsmnLinW))
+            let p1 = MLX.matmul(f1, fsmnProjW) // [b, L, 256]
 
-            // DilatedDenseNet depth=2, lorder=20
-            let pad0 = MLX.padded(p1, widths: [0, IntOrPair((19, 19)), 0, 0])
-            var d0 = MLX.conv2d(pad0, denseConv0W, stride: IntOrPair((1, 1)), padding: IntOrPair((0, 0)), dilation: IntOrPair((1, 1)), groups: 256)
-            d0 = Self.instanceNorm(d0, weight: denseNorm0W, bias: denseNorm0B)
-            d0 = Self.prelu(d0, slope: densePrelu0W)
+            let c0 = FusedMetalKernels.depthwiseConv1d(
+                p1, weightKC: denseConv0WKC, kernelSize: 39, padding: 19, addResidual: false
+            ) ?? MLX.conv1d(p1, denseConv0W, stride: 1, padding: 19, dilation: 1, groups: 256)
+            let d0 = MossFormer2Separator.compiledInstanceNorm1DPReLU(c0, denseNorm0W, denseNorm0B, densePrelu0W)
 
-            let skip1 = MLX.concatenated([d0, p1], axis: -1)
-            let pad1 = MLX.padded(skip1, widths: [0, IntOrPair((38, 38)), 0, 0])
-            var d1 = MLX.conv2d(pad1, denseConv1W, stride: IntOrPair((1, 1)), padding: IntOrPair((0, 0)), dilation: IntOrPair((2, 1)), groups: 256)
-            d1 = Self.instanceNorm(d1, weight: denseNorm1W, bias: denseNorm1B)
-            d1 = Self.prelu(d1, slope: densePrelu1W)
+            let c1: MLXArray
+            if let fusedC1 = FusedMetalKernels.dilatedGrouped2Conv1d256(
+                d0: d0, p1: p1, weight0KC: denseConv1W0KC, weight1KC: denseConv1W1KC
+            ) {
+                c1 = fusedC1
+            } else {
+                let skip1 = MLX.concatenated([d0, p1], axis: -1)
+                c1 = MLX.conv1d(skip1, denseConv1W, stride: 1, padding: 38, dilation: 2, groups: 256)
+            }
+            let d1 = MossFormer2Separator.compiledInstanceNorm1DPReLU(c1, denseNorm1W, denseNorm1B, densePrelu1W)
 
-            let fsmnOut = xU + d1.squeezed(axis: 2)
-            h = xV * fsmnOut + h
+            h = MossFormer2Separator.compiledFSMNResidual(xV, xU, d1, h)
             h = MLXFast.layerNorm(h, weight: norm2W, bias: norm2B, eps: 1e-8)
-            return x + (MLX.matmul(h, conv2W) + conv2B)
-        }
-
-        private static func prelu(_ x: MLXArray, slope: MLXArray) -> MLXArray {
-            MossFormer2Separator.compiledPReLU(x, slope)
-        }
-
-        /// Per-channel instance normalization over `(H, W)` in float32 (JIT-fused via MLX.compile).
-        private static func instanceNorm(_ x: MLXArray, weight: MLXArray, bias: MLXArray) -> MLXArray {
-            MossFormer2Separator.compiledInstanceNorm(x, weight, bias)
+            return x + MLX.addMM(conv2B, h, conv2W)
         }
     }
 
@@ -323,10 +411,8 @@ final class MossFormer2Separator {
     private let maskPreluW: MLXArray      // f16 [1]
     private let conv1dOutW: MLXArray      // f16 [512, numSpeakers * 512]
     private let conv1dOutB: MLXArray      // f16 [numSpeakers * 512]
-    private let outputW: MLXArray         // f16 [512, 512]
-    private let outputB: MLXArray         // f16 [512]
-    private let outputGateW: MLXArray     // f16 [512, 512]
-    private let outputGateB: MLXArray     // f16 [512]
+    private let outputGateCombW: MLXArray // f16 [512, 1024]
+    private let outputGateCombB: MLXArray // f16 [1024]
     private let conv1DecW: MLXArray       // f16 [512, 512]
 
     init(directory: URL) throws {
@@ -383,28 +469,37 @@ final class MossFormer2Separator {
         let expandedDim = detectedSpeakers * 512
         conv1dOutW = try store.conv1x1T("model.mask_net.conv1d_out.weight", inDim: 512, outDim: expandedDim)
         conv1dOutB = try store.f16("model.mask_net.conv1d_out.bias", shape: [expandedDim])
-        outputW = try store.conv1x1T("model.mask_net.output.weight", inDim: 512, outDim: 512)
-        outputB = try store.f16("model.mask_net.output.bias", shape: [512])
-        outputGateW = try store.conv1x1T("model.mask_net.output_gate.weight", inDim: 512, outDim: 512)
-        outputGateB = try store.f16("model.mask_net.output_gate.bias", shape: [512])
+        let outW = try store.conv1x1T("model.mask_net.output.weight", inDim: 512, outDim: 512)
+        let outB = try store.f16("model.mask_net.output.bias", shape: [512])
+        let gateW = try store.conv1x1T("model.mask_net.output_gate.weight", inDim: 512, outDim: 512)
+        let gateB = try store.f16("model.mask_net.output_gate.bias", shape: [512])
+        outputGateCombW = MLX.concatenated([outW, gateW], axis: 1)
+        outputGateCombB = MLX.concatenated([outB, gateB], axis: 0)
         conv1DecW = try store.conv1x1T("model.mask_net.conv1_decoder.weight", inDim: 512, outDim: 512)
 
         // Materialize all converted fp16 weights and immediately release fp32 staging buffers.
-        eval(encW, decW, conv1dEncW, conv1dOutW, outputW, outputGateW, conv1DecW, intraMdlNormW, intraMdlNormB)
+        eval(encW, decW, conv1dEncW, conv1dOutW, outputGateCombW, outputGateCombB, conv1DecW, intraMdlNormW, intraMdlNormB)
         for i in 0..<24 {
-            eval(flashLayers[i].toHidden.linearW, flashLayers[i].toHidden.normWeight,
-                 flashLayers[i].toQK.normWeight, flashLayers[i].toOut.linearW, flashLayers[i].toOut.normWeight,
-                 fsmnLayers[i].conv1W, fsmnLayers[i].conv2W, fsmnLayers[i].denseConv0W, fsmnLayers[i].denseConv1W)
+            eval(flashLayers[i].hiddenQKW, flashLayers[i].hiddenQKB, flashLayers[i].hiddenQKDWConvWKC,
+                 flashLayers[i].toOut.linearW, flashLayers[i].toOut.normWeight, flashLayers[i].toOut.dwConvWKC,
+                 fsmnLayers[i].conv1W, fsmnLayers[i].conv2W,
+                 fsmnLayers[i].uvW, fsmnLayers[i].uvB, fsmnLayers[i].uvDWConvWKC,
+                 fsmnLayers[i].denseConv0WKC, fsmnLayers[i].denseConv1W0KC, fsmnLayers[i].denseConv1W1KC)
         }
         Memory.clearCache()
     }
 
-    private static func globalNorm(_ x: MLXArray, weight: MLXArray, bias: MLXArray) -> MLXArray {
+    private static let compiledGlobalNorm = MLX.compile(shapeless: true) {
+        (x: MLXArray, weight: MLXArray, bias: MLXArray) -> MLXArray in
         let xf = x.asType(.float32)
         let mean = xf.mean(axes: [1, 2], keepDims: true)
         let diff = xf - mean
         let variance = (diff * diff).mean(axes: [1, 2], keepDims: true)
         return (diff * MLX.rsqrt(variance + 1e-8) * weight + bias).asType(.float16)
+    }
+
+    private static func globalNorm(_ x: MLXArray, weight: MLXArray, bias: MLXArray) -> MLXArray {
+        compiledGlobalNorm(x, weight, bias)
     }
 
     /// 31-tap zero-phase Blackman-windowed sinc low-pass FIR (fc = 0.45 * 4 kHz) for clean 16 kHz <-> 8 kHz resampling.
@@ -425,21 +520,59 @@ final class MossFormer2Separator {
         return h.map { Float($0 / sum) }
     }()
 
+    private static let halfBandEvenTapsScaled: [Float] = stride(from: 0, to: halfBandFIR.count, by: 2).map { halfBandFIR[$0] * 2.0 }
+    private static let halfBandOddTapsScaled: [Float] = stride(from: 1, to: halfBandFIR.count, by: 2).map { halfBandFIR[$0] * 2.0 }
+
     static func downsample2x(_ input: [Float]) -> [Float] {
         let n = input.count
         guard n >= 2 else { return input }
         let taps = halfBandFIR
-        let half = taps.count / 2
+        let tapCount = taps.count
+        let half = tapCount / 2
         let outCount = (n + 1) / 2
         var out = [Float](repeating: 0, count: outCount)
-        for o in 0..<outCount {
-            let center = o * 2
-            var acc: Float = 0
-            for k in 0..<taps.count {
-                let idx = min(max(center + k - half, 0), n - 1)
-                acc += input[idx] * taps[k]
+
+        input.withUnsafeBufferPointer { srcBuf in
+            taps.withUnsafeBufferPointer { tapBuf in
+                out.withUnsafeMutableBufferPointer { dstBuf in
+                    guard let sPtr = srcBuf.baseAddress,
+                          let tPtr = tapBuf.baseAddress,
+                          let dPtr = dstBuf.baseAddress else { return }
+
+                    let interiorStart = (half + 1) / 2
+                    let interiorEnd = max(interiorStart, (n - tapCount + half) / 2 + 1)
+                    let clampedEnd = min(outCount, interiorEnd)
+
+                    if interiorStart < clampedEnd {
+                        vDSP_desamp(
+                            sPtr + (interiorStart * 2 - half),
+                            2,
+                            tPtr,
+                            dPtr + interiorStart,
+                            vDSP_Length(clampedEnd - interiorStart),
+                            vDSP_Length(tapCount)
+                        )
+                    }
+                    for o in 0..<min(outCount, interiorStart) {
+                        let center = o * 2
+                        var acc: Float = 0
+                        for k in 0..<tapCount {
+                            let idx = min(max(center + k - half, 0), n - 1)
+                            acc += sPtr[idx] * tPtr[k]
+                        }
+                        dPtr[o] = acc
+                    }
+                    for o in clampedEnd..<outCount {
+                        let center = o * 2
+                        var acc: Float = 0
+                        for k in 0..<tapCount {
+                            let idx = min(max(center + k - half, 0), n - 1)
+                            acc += sPtr[idx] * tPtr[k]
+                        }
+                        dPtr[o] = acc
+                    }
+                }
             }
-            out[o] = acc
         }
         return out
     }
@@ -449,19 +582,42 @@ final class MossFormer2Separator {
         guard n > 0, targetCount > 0 else { return [] }
         let taps = halfBandFIR
         let half = taps.count / 2
+        let evenTaps = halfBandEvenTapsScaled
+        let oddTaps = halfBandOddTapsScaled
         var out = [Float](repeating: 0, count: targetCount)
-        for o in 0..<targetCount {
-            var acc: Float = 0
-            // Non-zero samples sit at even indices 2 * j = o + k - half
-            let firstK = ((o - half) & 1) == 0 ? 0 : 1
-            var k = firstK
-            while k < taps.count {
-                let src = (o + k - half) >> 1
-                let clamped = min(max(src, 0), n - 1)
-                acc += input[clamped] * taps[k]
-                k += 2
+
+        input.withUnsafeBufferPointer { srcBuf in
+            evenTaps.withUnsafeBufferPointer { evenBuf in
+                oddTaps.withUnsafeBufferPointer { oddBuf in
+                    let sPtr = srcBuf.baseAddress!
+                    let ePtr = evenBuf.baseAddress!
+                    let oPtr = oddBuf.baseAddress!
+                    let eCount = evenTaps.count
+                    let oCount = oddTaps.count
+
+                    for o in 0..<targetCount {
+                        let firstK = ((o - half) & 1) == 0 ? 0 : 1
+                        let startSrc = (o + firstK - half) >> 1
+                        let pCount = firstK == 0 ? eCount : oCount
+                        let pPtr = firstK == 0 ? ePtr : oPtr
+                        if startSrc >= 0 && startSrc + pCount <= n {
+                            var acc: Float = 0
+                            vDSP_dotpr(sPtr + startSrc, 1, pPtr, 1, &acc, vDSP_Length(pCount))
+                            out[o] = acc
+                        } else {
+                            var acc: Float = 0
+                            var k = firstK
+                            while k < taps.count {
+                                let src = (o + k - half) >> 1
+                                let clamped = min(max(src, 0), n - 1)
+                                acc += sPtr[clamped] * taps[k]
+                                k += 2
+                            }
+                            out[o] = acc * 2.0
+                        }
+                    }
+                }
             }
-            out[o] = acc * 2.0
         }
         return out
     }
@@ -537,14 +693,13 @@ final class MossFormer2Separator {
             .expandedDimensions(axis: 0).asType(.float16)
         h = h + posEmb
         let skip = h
-        eval(encoded, h)
 
         // 24 MossFormer2 layers (FLASH shared dual attention + Gated Dilated FSMN).
-        // Evaluating every 4 layers keeps intermediate Metal buffers compact and recycled.
+        // Asynchronous submission every 8 layers pipelines Metal command buffers with zero CPU->GPU drain stalls.
         for i in 0..<24 {
             h = flashLayers[i](h)
             h = fsmnLayers[i](h)
-            if (i & 3) == 3 { eval(h) }
+            if (i & 7) == 7 { asyncEval(h) }
         }
 
         // Intra norm + residual skip
@@ -552,12 +707,13 @@ final class MossFormer2Separator {
         h = Self.globalNorm(h, weight: intraNormW, bias: intraNormB) + skip
 
         // Multi-speaker mask head
-        h = MLX.maximum(h, Float(0)) + maskPreluW * MLX.minimum(h, Float(0))
-        let expanded = MLX.matmul(h, conv1dOutW) + conv1dOutB // [1, L, numSpeakers * 512]
+        h = Self.compiledPReLU(h, maskPreluW)
+        let expanded = MLX.addMM(conv1dOutB, h, conv1dOutW) // [1, L, numSpeakers * 512]
         // PyTorch reshapes [B, num_spks * C, L] -> [B * num_spks, C, L]
         let perSpk = expanded.transposed(0, 2, 1).reshaped(numSpeakers, 512, seqLen).transposed(0, 2, 1) // [K, L, 512]
-        let gated = MLX.tanh(MLX.matmul(perSpk, outputW) + outputB) * MLX.sigmoid(MLX.matmul(perSpk, outputGateW) + outputGateB)
-        let masks = MLX.maximum(MLX.matmul(gated, conv1DecW), Float(0)) // [K, L, 512]
+        let outGate = MLX.addMM(outputGateCombB, perSpk, outputGateCombW) // [K, L, 1024]
+        let gated = Self.compiledMaskTanhSigmoid(outGate[0..., 0..., 0..<512], outGate[0..., 0..., 512..<1024])
+        let masks = Self.compiledReLU(MLX.matmul(gated, conv1DecW)) // [K, L, 512]
 
         // Zero-workspace overlap-add synthesis decoder (kernel=16, stride=8) in float32.
         // Avoids conv_transpose1d's multi-gigabyte upsampled workspace.

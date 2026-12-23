@@ -1,0 +1,141 @@
+// The bubble beside selected text. It is injected only when the user asks for a translation,
+// in the frame that holds the selection.
+(() => {
+  if (globalThis.patterSelection) return;
+  const text = key => chrome.i18n.getMessage(key);
+  let host, shadow, token = 0;
+
+  /** The selection, with enough about its field to replace it safely later. */
+  function capture() {
+    let active = document.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    if (active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement) {
+      let start, end;
+      // Fields such as email and number do not expose a selection.
+      try { start = active.selectionStart; end = active.selectionEnd; } catch {}
+      if (active.type !== "password" && Number.isInteger(start) && end > start) {
+        const value = active.value.slice(start,end);
+        if (!value.trim()) return null;
+        return {text:value,field:active,start,end,whole:active.value,editable:!active.readOnly && !active.disabled,rect:active.getBoundingClientRect()};
+      }
+    }
+    const selection = getSelection();
+    if (!selection?.rangeCount || selection.isCollapsed) return null;
+    const range = selection.getRangeAt(0).cloneRange(), value = selection.toString();
+    if (!value.trim()) return null;
+    const holder = range.commonAncestorContainer.nodeType === 1 ? range.commonAncestorContainer : range.commonAncestorContainer.parentElement;
+    const rects = range.getClientRects();
+    return {text:value,range,editable:!!holder?.isContentEditable,root:holder?.isContentEditable ? holder : null,
+      rect:rects.length ? rects[rects.length-1] : range.getBoundingClientRect()};
+  }
+  function replace(target,value) {
+    // Spaces around the selection belong to the user's sentence, not to the translation.
+    const [lead] = target.text.match(/^\s*/), [tail] = target.text.match(/\s*$/);
+    const next = lead + value.trim() + (target.text.trim() ? tail : "");
+    if (target.field) {
+      const {field,start,end} = target;
+      if (!field.isConnected || field.value !== target.whole || !target.editable) return false;
+      field.focus(); field.setSelectionRange(start,end);
+      // Goes through the page's own editing, so undo and frameworks see it.
+      if (document.execCommand("insertText",false,next) && field.value !== target.whole) return true;
+      field.setRangeText(next,start,end,"end");
+      field.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertReplacementText",data:next}));
+      return true;
+    }
+    if (!target.root?.isConnected || !target.root.isContentEditable || target.range.toString() !== target.plain) return false;
+    target.root.closest("[contenteditable]")?.focus();
+    const selection = getSelection();
+    selection.removeAllRanges(); selection.addRange(target.range);
+    return document.execCommand("insertText",false,next);
+  }
+
+  function element(tag,name,content) {
+    const node = document.createElement(tag);
+    if (name) node.className = name;
+    if (content) node.textContent = content;
+    return node;
+  }
+  function close() {
+    token++;
+    host?.remove(); host = shadow = null;
+    removeEventListener("keydown",onKey,true); removeEventListener("pointerdown",onPointer,true);
+  }
+  function onKey(event) { if (event.key === "Escape") { event.stopPropagation(); event.preventDefault(); close(); } }
+  function onPointer(event) { if (!event.composedPath().includes(host)) close(); }
+  function open(rect) {
+    close();
+    host = element("div"); host.dataset.patterOwned = "selection";
+    host.style.cssText = "all:initial;position:absolute;left:0;top:0;z-index:2147483647;inline-size:max-content;color-scheme:light dark";
+    shadow = host.attachShadow({mode:"closed"});
+    const style = element("style");
+    style.textContent = `
+      :host { color-scheme: light dark; }
+      .box { box-sizing: border-box; max-inline-size: min(420px,calc(100vw - 24px)); min-inline-size: 180px; padding: 11px 13px 9px; border-radius: 10px;
+        font: 15px/1.5 system-ui, sans-serif; color: light-dark(#1c2226,#eceae3); background: light-dark(#fff,#262c31);
+        border: 1px solid light-dark(rgba(0,0,0,.13),rgba(255,255,255,.16)); box-shadow: 0 6px 22px rgba(0,0,0,.2); }
+      .value { white-space: pre-wrap; overflow-wrap: anywhere; max-block-size: 40vh; overflow-y: auto; }
+      .value.quiet { opacity: .68; }
+      .foot { display: flex; align-items: center; gap: 4px; margin-block-start: 7px; font-size: 12px; }
+      .note { flex: 1; opacity: .68; padding-inline-end: 8px; }
+      button { font: inherit; color: inherit; background: none; border: 0; border-radius: 6px; padding: 3px 8px; cursor: pointer; }
+      button:hover { background: light-dark(rgba(0,0,0,.07),rgba(255,255,255,.12)); }
+      button:focus-visible { outline: 2px solid light-dark(#1f6fbf,#7db8f0); }`;
+    const box = element("div","box"), value = element("div","value quiet",text("translating")), foot = element("div","foot");
+    box.setAttribute("role","status"); value.dir = "auto";
+    foot.append(element("span","note"));
+    box.append(value,foot); shadow.append(style,box);
+    document.documentElement.append(host);
+    place(rect);
+    addEventListener("keydown",onKey,true); addEventListener("pointerdown",onPointer,true);
+    return {value,foot,note:foot.firstChild};
+  }
+  function place(rect) {
+    const {width,height} = host.getBoundingClientRect(), gap = 8;
+    const left = Math.min(Math.max(12,rect.left),Math.max(12,document.documentElement.clientWidth - width - 12));
+    const below = rect.bottom + gap + height <= innerHeight || rect.top < height + gap;
+    const top = Math.min(Math.max(12,below ? rect.bottom + gap : rect.top - gap - height),Math.max(12,innerHeight - height - 12));
+    // Relative to the containing block, whatever margins or positioning the site gives its root.
+    const origin = host.getBoundingClientRect();
+    host.style.left = (parseFloat(host.style.left) || 0) + left - origin.left + "px";
+    host.style.top = (parseFloat(host.style.top) || 0) + top - origin.top + "px";
+  }
+  const centre = () => ({left:innerWidth/2 - 150,right:innerWidth/2 + 150,top:innerHeight/3,bottom:innerHeight/3});
+
+  /** `rewrite` puts the result straight into the field. `fallback` is text from a frame we cannot enter. */
+  async function translate({rewrite=false,fallback=""}={}) {
+    const found = capture() || (fallback ? {text:fallback,rect:centre()} : null);
+    if (found?.range) found.plain = found.range.toString();
+    const view = open(found?.rect.width || found?.rect.height || found?.rect.top ? found.rect : centre()), own = token;
+    const say = (message,quiet) => {
+      if (own !== token) return;
+      view.value.textContent = message; view.value.classList.toggle("quiet",!!quiet);
+      place(found?.rect || centre());
+    };
+    if (!found) { say(text("selectText"),true); return {error:"empty"}; }
+    if (rewrite && !found.editable) { say(text("notEditable"),true); return {error:"readonly"}; }
+    let reply;
+    try { reply = await chrome.runtime.sendMessage({to:"background",action:"selection",text:found.text}); }
+    catch (e) { reply = {error:e.message}; }
+    if (own !== token) return {error:"closed"};
+    if (reply?.error || typeof reply?.translation !== "string") { say(reply?.error || text("disconnected"),true); return {error:reply?.error}; }
+    if (rewrite) {
+      if (replace(found,reply.translation)) { close(); return {translation:reply.translation,replaced:true}; }
+      say(text("fieldChanged") + "\n\n" + reply.translation);
+    } else say(reply.translation);
+    view.note.textContent = [reply.source && reply.source + " → " + reply.targetTitle,reply.engine].filter(Boolean).join(" · ");
+    if (found.editable && !rewrite) {
+      const button = element("button","",text("replaceSelection"));
+      button.addEventListener("click",()=>{ if (replace(found,reply.translation)) close(); else say(text("fieldChanged") + "\n\n" + reply.translation); });
+      view.foot.append(button);
+    }
+    const copy = element("button","",text("copy"));
+    copy.addEventListener("click",async()=>{
+      try { await navigator.clipboard.writeText(reply.translation); copy.textContent = text("copied"); }
+      catch { const range = document.createRange(); range.selectNodeContents(view.value); getSelection().removeAllRanges(); getSelection().addRange(range); document.execCommand("copy"); copy.textContent = text("copied"); }
+    });
+    view.foot.append(copy);
+    place(found.rect);
+    return {translation:reply.translation};
+  }
+  globalThis.patterSelection = {translate,close,holds:()=>!!capture(),text:()=>shadow?.querySelector(".box").textContent || ""};
+})();

@@ -1036,6 +1036,140 @@
   },
   {
     "kind": "mt",
+    "name": "TranslateGemma-4B-IT-4bit",
+    "storage": "translategemma-4b-it-4bit",
+    "family": "translategemma-4b-it",
+    "familyName": "TranslateGemma-4B-IT",
+    "quantization": "4-bit",
+    "revision": "5788ec08c047f3f2e17808101b8d9566ac930d58",
+    "adapter": "translategemma",
+    "license": "gemma",
+    "files": [
+      {
+        "path": "added_tokens.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-4bit/resolve/5788ec08c047f3f2e17808101b8d9566ac930d58/added_tokens.json",
+        "size": 35,
+        "sha256": "50b2f405ba56a26d4913fd772089992252d7f942123cc0a034d96424221ba946"
+      },
+      {
+        "path": "chat_template.jinja",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-4bit/resolve/5788ec08c047f3f2e17808101b8d9566ac930d58/chat_template.jinja",
+        "size": 16982,
+        "sha256": "5e85514635b80a62b64c9982810bfdfbdd482be9a59ed12c25ded2bf3aabddaf"
+      },
+      {
+        "path": "config.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-4bit/resolve/5788ec08c047f3f2e17808101b8d9566ac930d58/config.json",
+        "size": 2815,
+        "sha256": "033e1d370b223272e880fc9ba20c570f8464be7ada7b6177d2c8e5be9a10f90c"
+      },
+      {
+        "path": "generation_config.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-4bit/resolve/5788ec08c047f3f2e17808101b8d9566ac930d58/generation_config.json",
+        "size": 128,
+        "sha256": "1bf6761ba6159ba03953656905638ce2811ef05127fe3e1745ba14a2daa03763"
+      },
+      {
+        "path": "model.safetensors",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-4bit/resolve/5788ec08c047f3f2e17808101b8d9566ac930d58/model.safetensors",
+        "size": 2183295977,
+        "sha256": "113acb0c29997a3015af84bec2c8f967cb7b15f8959d1c26b9628b921e324c40"
+      },
+      {
+        "path": "model.safetensors.index.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-4bit/resolve/5788ec08c047f3f2e17808101b8d9566ac930d58/model.safetensors.index.json",
+        "size": 79768,
+        "sha256": "3a5bbc82ff34d68405c524e03aca88d2e455dacf87e3957441c10a389e48c518"
+      },
+      {
+        "path": "special_tokens_map.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-4bit/resolve/5788ec08c047f3f2e17808101b8d9566ac930d58/special_tokens_map.json",
+        "size": 662,
+        "sha256": "2f7b0adf4fb469770bb1490e3e35df87b1dc578246c5e7e6fc76ecf33213a397"
+      },
+      {
+        "path": "tokenizer.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-4bit/resolve/5788ec08c047f3f2e17808101b8d9566ac930d58/tokenizer.json",
+        "size": 33384568,
+        "sha256": "4667f2089529e8e7657cfb6d1c19910ae71ff5f28aa7ab2ff2763330affad795"
+      },
+      {
+        "path": "tokenizer_config.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-4bit/resolve/5788ec08c047f3f2e17808101b8d9566ac930d58/tokenizer_config.json",
+        "size": 1155413,
+        "sha256": "120c4a25aed6436edaac2e3966c9aa026bc13b5f7d3d9a81fc7afe2569b9e28b"
+      }
+    ]
+  },
+  {
+    "kind": "mt",
+    "name": "TranslateGemma-4B-IT-8bit",
+    "storage": "translategemma-4b-it-8bit",
+    "family": "translategemma-4b-it",
+    "familyName": "TranslateGemma-4B-IT",
+    "quantization": "8-bit",
+    "revision": "baae977ca2c0d67967d0b9b3a015b9733ae161d6",
+    "adapter": "translategemma",
+    "license": "gemma",
+    "files": [
+      {
+        "path": "added_tokens.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-8bit/resolve/baae977ca2c0d67967d0b9b3a015b9733ae161d6/added_tokens.json",
+        "size": 35,
+        "sha256": "50b2f405ba56a26d4913fd772089992252d7f942123cc0a034d96424221ba946"
+      },
+      {
+        "path": "chat_template.jinja",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-8bit/resolve/baae977ca2c0d67967d0b9b3a015b9733ae161d6/chat_template.jinja",
+        "size": 16982,
+        "sha256": "5e85514635b80a62b64c9982810bfdfbdd482be9a59ed12c25ded2bf3aabddaf"
+      },
+      {
+        "path": "config.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-8bit/resolve/baae977ca2c0d67967d0b9b3a015b9733ae161d6/config.json",
+        "size": 2815,
+        "sha256": "917507f3d7849dc6a05b8f5ea4d99ed1a7bd9b00f78df6449eae18af806011bf"
+      },
+      {
+        "path": "generation_config.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-8bit/resolve/baae977ca2c0d67967d0b9b3a015b9733ae161d6/generation_config.json",
+        "size": 128,
+        "sha256": "1bf6761ba6159ba03953656905638ce2811ef05127fe3e1745ba14a2daa03763"
+      },
+      {
+        "path": "model.safetensors",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-8bit/resolve/baae977ca2c0d67967d0b9b3a015b9733ae161d6/model.safetensors",
+        "size": 4123243957,
+        "sha256": "aa7f401d0d5116333b04417dc7502289a5cd2a2bfb057905f33b446e0953571d"
+      },
+      {
+        "path": "model.safetensors.index.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-8bit/resolve/baae977ca2c0d67967d0b9b3a015b9733ae161d6/model.safetensors.index.json",
+        "size": 79768,
+        "sha256": "fabbeacfd1042ef6d43b69ef043628084072bf91443360d37f3d2d09f183fc4f"
+      },
+      {
+        "path": "special_tokens_map.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-8bit/resolve/baae977ca2c0d67967d0b9b3a015b9733ae161d6/special_tokens_map.json",
+        "size": 662,
+        "sha256": "2f7b0adf4fb469770bb1490e3e35df87b1dc578246c5e7e6fc76ecf33213a397"
+      },
+      {
+        "path": "tokenizer.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-8bit/resolve/baae977ca2c0d67967d0b9b3a015b9733ae161d6/tokenizer.json",
+        "size": 33384568,
+        "sha256": "4667f2089529e8e7657cfb6d1c19910ae71ff5f28aa7ab2ff2763330affad795"
+      },
+      {
+        "path": "tokenizer_config.json",
+        "url": "https://huggingface.co/mlx-community/translategemma-4b-it-8bit/resolve/baae977ca2c0d67967d0b9b3a015b9733ae161d6/tokenizer_config.json",
+        "size": 1155413,
+        "sha256": "120c4a25aed6436edaac2e3966c9aa026bc13b5f7d3d9a81fc7afe2569b9e28b"
+      }
+    ]
+  },
+  {
+    "kind": "mt",
     "name": "Qwen3-1.7B-4bit",
     "storage": "qwen3-17b-4bit",
     "family": "qwen3-17b",

@@ -23,5 +23,23 @@
 </dict></array>
 <key>NSAudioCaptureUsageDescription</key><string>Patter captures the audio processes you select to generate local captions.</string>
 <key>NSMicrophoneUsageDescription</key><string>Patter captures audio from the microphones and input devices you select to generate live captions.</string>
+<key>NSServices</key><array>
+<dict>
+<key>NSMenuItem</key><dict><key>default</key><string>Translate with Patter</string></dict>
+<key>NSMessage</key><string>translateSelection</string>
+<key>NSPortName</key><string>Patter</string>
+<key>NSSendTypes</key><array><string>public.utf8-plain-text</string></array>
+<key>NSRequiredContext</key><dict/>
+</dict>
+<dict>
+<key>NSMenuItem</key><dict><key>default</key><string>Replace with Patter Translation</string></dict>
+<key>NSMessage</key><string>replaceSelection</string>
+<key>NSPortName</key><string>Patter</string>
+<key>NSSendTypes</key><array><string>public.utf8-plain-text</string></array>
+<key>NSReturnTypes</key><array><string>public.utf8-plain-text</string></array>
+<key>NSRequiredContext</key><dict/>
+<key>NSTimeout</key><string>60000</string>
+</dict>
+</array>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>

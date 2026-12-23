@@ -1,5 +1,6 @@
 import CoreAudio
 import Foundation
+import PatterLanguageKit
 import XCTest
 @testable import CaptureKit
 @testable import Patter
@@ -13,7 +14,7 @@ private final class MockAudioInput: ProcessAudioInput, @unchecked Sendable {
     var discardedChannels: Set<Int> { lock.withLock { discarded } }
 
     func read(maxFrames: Int, channel: Int) -> CapturedPCM? { nil }
-    func discardChannel(_ channel: Int) { lock.withLock { discarded.insert(channel) } }
+    func discardChannel(_ channel: Int) { _ = lock.withLock { discarded.insert(channel) } }
     func stop() { lock.withLock { stops += 1 } }
 }
 
@@ -234,5 +235,33 @@ final class MultiSourceAndNativeLanguageTests: XCTestCase {
         XCTAssertTrue(PatterLanguages.isASRSupported("Japanese"))
         XCTAssertFalse(PatterLanguages.isASRSupported("Ukrainian"))
         XCTAssertFalse(PatterLanguages.isASRSupported("Hebrew"))
+    }
+
+    func testLanguageAliasesSingleLetterChineseCompoundsAndNonEnglishCompanionDisplay() {
+        XCTAssertEqual(RoutedInferenceWorker.resolveTarget(
+            for: InferenceResult(id: "c1", text: "买了一件T恤，去A座开会。", language: "Chinese", languages: ["Chinese"]),
+            target: "zh-Hans", alternateTarget: "English"
+        ), "English")
+        XCTAssertEqual(TranslationTarget("zh-Hant").chineseOriginal("买了一件T恤，去A座开会。", language: "Chinese"),
+                       "買了一件T恤，去A座開會。")
+        XCTAssertEqual(TranslationTarget("zh-Hant").displayUnderstood(
+            "图书馆准备开门。La bibliothèque est ouverte.",
+            language: nil,
+            observed: ["Chinese", "French"]
+        ), "圖書館準備開門。La bibliothèque est ouverte.")
+        XCTAssertTrue(RoutedInferenceWorker.isPurelyLanguage(
+            "en_US",
+            in: InferenceResult(id: "e1", text: "The public library is open today.", language: "en-GB", languages: ["English"])
+        ))
+        XCTAssertTrue(RoutedInferenceWorker.shouldSkip(
+            InferenceResult(id: "n1", text: "Okay!", language: "tl", languages: ["Tagalog"]),
+            target: "zh-Hans",
+            understood: ["Filipino"]
+        ))
+        XCTAssertTrue(RoutedInferenceWorker.shouldSkip(
+            InferenceResult(id: "n2", text: "Tusen takk skal du ha for hjelpen i dag.", language: "nb", languages: ["Norwegian Bokmål"]),
+            target: "zh-Hans",
+            understood: ["Norwegian"]
+        ))
     }
 }

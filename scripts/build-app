@@ -141,6 +141,8 @@ if [[ "$dev" -eq 1 ]]; then
     /usr/libexec/PlistBuddy -c "Delete :CFBundleDisplayName" "$app/Contents/Info.plist" 2>/dev/null || true
     /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $app_display_name" "$app/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $bundle_id" "$app/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :NSServices:0:NSPortName $app_display_name" "$app/Contents/Info.plist" 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Set :NSServices:1:NSPortName $app_display_name" "$app/Contents/Info.plist" 2>/dev/null || true
 fi
 
 # Regenerate every size directly from the same vectors used by the menu bar.

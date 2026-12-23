@@ -341,8 +341,13 @@ final class ScreenTranslation: ObservableObject {
     private var generation = UUID()
     private var selector: RegionSelector?
     private var overlay: NSPanel?
+    private var activeFrame: CGRect?
     private var feed: ScreenFrameFeed?
     private var policyTask: Task<Void, Never>?
+
+    private final class UnconstrainedOverlayPanel: NSPanel {
+        override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+    }
 
     private func clear() {
         generation = UUID()
@@ -356,6 +361,7 @@ final class ScreenTranslation: ObservableObject {
         selector = nil
         overlay?.orderOut(nil)
         overlay = nil
+        activeFrame = nil
         busy = false
         watching = false
         needsRecordingPermission = false
@@ -365,6 +371,13 @@ final class ScreenTranslation: ObservableObject {
     }
     func stop() { clear() }
     func hideOverlay() { overlay?.orderOut(nil); overlay = nil }
+    func syncOverlayVisibility() {
+        if showOverlay, let frame = activeFrame, !lines.isEmpty {
+            present(frame: frame)
+        } else {
+            hideOverlay()
+        }
+    }
 
     func readSelectedText(target: String, state: AppState, onResult: (() -> Void)? = nil) {
         clear()
@@ -410,7 +423,7 @@ final class ScreenTranslation: ObservableObject {
             status = l("The image could not be opened.", "无法打开这张图片。")
             return
         }
-        run(repeatCapture: false, frame: nil,
+        run(repeatCapture: false, frame: nil, cacheScope: target,
             translate: { try await state.translateText($0, to: target) },
             translateBatch: { try await state.translateTextBatch($0, to: target) }) { image }
     }
@@ -429,7 +442,7 @@ final class ScreenTranslation: ObservableObject {
         }) ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
         func begin(_ local: CGRect) {
             let frame = local.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
-            run(repeatCapture: continuous, frame: frame, onProblem: onProblem,
+            run(repeatCapture: continuous, frame: frame, cacheScope: target, onProblem: onProblem,
                 translate: { try await state.translateText($0, to: target) },
                 translateBatch: { try await state.translateTextBatch($0, to: target) }) {
                 if continuous {
@@ -450,9 +463,7 @@ final class ScreenTranslation: ObservableObject {
 
     private func nextFrame(screen: NSScreen, local: CGRect, excluded: Set<String>) async throws -> CGImage {
         if let feed {
-            let frame = try await feed.next()
-            if !excluded.isEmpty { _ = try await ScreenReader.scope(screen: screen, local: local, excluded: excluded) }
-            return frame
+            return try await feed.next()
         }
         let token = generation
         let originalFrame = screen.frame
@@ -491,19 +502,19 @@ final class ScreenTranslation: ObservableObject {
                 self.status = error.localizedDescription
             }
         }
-        let frame = try await stream.next()
-        if !excluded.isEmpty { _ = try await ScreenReader.scope(screen: screen, local: local, excluded: excluded) }
-        return frame
+        return try await stream.next()
     }
 
-    func run(repeatCapture: Bool, frame: CGRect?, onProblem: (() -> Void)? = nil,
+    func run(repeatCapture: Bool, frame: CGRect?, cacheScope: String = "", onProblem: (() -> Void)? = nil,
              translate: @escaping @MainActor (String) async throws -> String,
              translateBatch: (@MainActor ([String]) async throws -> [String])? = nil,
              capture: @escaping @MainActor () async throws -> CGImage) {
         clear()
         let token = generation
+        activeFrame = frame
         busy = true
         watching = repeatCapture
+        status = l("Reading text…", "正在识别文字…")
         task = Task {
             var previous: Data?
             let cache = NSCache<NSString, NSString>()
@@ -512,56 +523,54 @@ final class ScreenTranslation: ObservableObject {
             do {
                 repeat {
                     try Task.checkCancellation()
-                    status = l("Reading text…", "正在识别文字…")
                     let image = try await capture()
                     try Task.checkCancellation()
                     let signature = repeatCapture ? await ScreenReader.pixelSignature(image) : nil
                     try Task.checkCancellation()
-                    if previous == nil || previous != signature {
-                        previous = signature
-                        let recognized = try await ScreenReader.recognize(image)
-                        try Task.checkCancellation()
-                        lines = recognized
-                        if let frame, showOverlay, !lines.isEmpty { present(frame: frame) }
-                        else { hideOverlay() }
-                        var uncachedIndices = [Int]()
-                        for index in recognized.indices {
-                            let text = recognized[index].text
-                            if let saved = cache.object(forKey: text as NSString) {
-                                lines[index].translation = saved as String
-                            } else {
-                                uncachedIndices.append(index)
-                            }
-                        }
-                        if let translateBatch, uncachedIndices.count >= 2 {
-                            var cursor = 0
-                            while cursor < uncachedIndices.count {
-                                try Task.checkCancellation()
-                                let end = min(cursor + 8, uncachedIndices.count)
-                                let batchIndices = Array(uncachedIndices[cursor..<end])
-                                let batchTexts = batchIndices.map { recognized[$0].text }
-                                let translations = try await translateBatch(batchTexts)
-                                try Task.checkCancellation()
-                                guard token == generation else { return }
-                                for (idx, translation) in zip(batchIndices, translations) {
-                                    let text = recognized[idx].text
-                                    cache.setObject(translation as NSString, forKey: text as NSString,
-                                                    cost: text.utf8.count + translation.utf8.count)
-                                    lines[idx].translation = translation
-                                }
-                                cursor = end
-                            }
+                    if let previous, previous == signature { continue }
+                    previous = signature
+                    var recognized = try await ScreenReader.recognize(image)
+                    try Task.checkCancellation()
+                    var pending = [String]()
+                    var positions = [String: [Int]]()
+                    for index in recognized.indices {
+                        let text = recognized[index].text
+                        let cacheKey = "\(cacheScope)\0\(text)" as NSString
+                        if let saved = cache.object(forKey: cacheKey) {
+                            recognized[index].translation = saved as String
                         } else {
-                            for index in uncachedIndices {
-                                let text = recognized[index].text
-                                let translation = try await translate(text)
-                                cache.setObject(translation as NSString, forKey: text as NSString,
-                                                cost: text.utf8.count + translation.utf8.count)
-                                try Task.checkCancellation()
-                                guard token == generation else { return }
-                                lines[index].translation = translation
-                            }
+                            if positions[text] == nil { pending.append(text) }
+                            positions[text, default: []].append(index)
                         }
+                    }
+
+                    // Publish moved blocks with their cached translations already in place.
+                    lines = recognized
+                    if let frame, showOverlay, !lines.isEmpty { present(frame: frame) }
+                    else { hideOverlay() }
+                    if !pending.isEmpty { status = l("Translating…", "正在翻译…") }
+                    let batchSize = translateBatch == nil ? 1 : 8
+                    for cursor in stride(from: 0, to: pending.count, by: batchSize) {
+                        try Task.checkCancellation()
+                        let texts = Array(pending[cursor..<min(cursor + batchSize, pending.count)])
+                        let translations: [String]
+                        if let translateBatch, texts.count > 1 {
+                            translations = try await translateBatch(texts)
+                        } else {
+                            translations = [try await translate(texts[0])]
+                        }
+                        try Task.checkCancellation()
+                        guard token == generation else { return }
+                        guard translations.count == texts.count else {
+                            throw PatterError(l("Missing translation.", "缺少译文。"))
+                        }
+                        for (text, translated) in zip(texts, translations) {
+                            let cacheKey = "\(cacheScope)\0\(text)" as NSString
+                            cache.setObject(translated as NSString, forKey: cacheKey,
+                                            cost: text.utf8.count + translated.utf8.count)
+                            for index in positions[text] ?? [] { recognized[index].translation = translated }
+                        }
+                        lines = recognized
                     }
                     status = lines.isEmpty ? l("No readable text found.", "没有识别到可读文字。") :
                         (repeatCapture ? l("Watching for changes", "正在跟随画面变化") : "")
@@ -590,8 +599,8 @@ final class ScreenTranslation: ObservableObject {
             if overlay.frame != frame { overlay.setFrame(frame, display: true) }
             return
         }
-        let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.level = .floating
+        let panel = UnconstrainedOverlayPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.level = .statusBar
         panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = true
         panel.isOpaque = false
@@ -599,6 +608,7 @@ final class ScreenTranslation: ObservableObject {
         panel.hasShadow = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.contentView = NSHostingView(rootView: ScreenTextOverlay(reader: self))
+        panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()
         overlay = panel
     }
@@ -609,7 +619,7 @@ private struct ScreenTextOverlay: View {
     var body: some View {
         GeometryReader { geo in
             ForEach(reader.lines) { line in
-                if let translation = line.translation {
+                if let translation = line.translation, translation != line.text {
                     let width = max(42, geo.size.width * line.bounds.width)
                     let height = max(16, geo.size.height * line.bounds.height)
                     Text(translation)
@@ -629,7 +639,10 @@ private struct ScreenTextOverlay: View {
 
 @MainActor
 private final class RegionSelector {
-    private final class SelectionWindow: NSPanel { override var canBecomeKey: Bool { true } }
+    private final class SelectionWindow: NSPanel {
+        override var canBecomeKey: Bool { true }
+        override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+    }
     private final class Canvas: NSView {
         var anchor: NSPoint?
         var rect: CGRect = .zero

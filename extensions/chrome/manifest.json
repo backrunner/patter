@@ -2,15 +2,19 @@
   "manifest_version": 3,
   "name": "Patter",
   "version": "0.1.0",
-  "minimum_chrome_version": "116",
+  "minimum_chrome_version": "123",
   "default_locale": "en",
   "icons": {
-    "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png"
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
   },
   "description": "__MSG_description__",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArkCxe3YPvjDkQm2szrgkmnhOcqTUKTYEJP74NSCazc3WBLDgDgGu4I2HmrYtAVVEB2pF6ou2r2sz+BlURnLcFTObqEk0mv25ddZe/xhANTwnJG2Ypirsu6sm1Ft3gn6C6uY/QieIPkrX0kQGUzLsGE0hLNqRXtnjwMhL8usogvPV5bBuRFaaShLHjSSn2pczX/YmrV2AGnsHT0Al4xxM/6dSjUpfqa7aZSNIv7QMqE5g60nsmHtAq1nv1fj/Vm3SXHbN7Khrn6CHvfvOi+4a/T8C/j3Haf08adBWFTAcr3ZgYnqAo00S7ieBcLbpsntK5BDJCs1JxMImezvsygslPwIDAQAB",
   "permissions": [
     "activeTab",
+    "contextMenus",
     "tabCapture",
     "offscreen",
     "nativeMessaging",
@@ -19,7 +23,10 @@
   ],
   "action": {
     "default_icon": {
-      "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png"
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
     },
     "default_title": "Patter",
     "default_popup": "popup.html"
@@ -28,6 +35,29 @@
     "service_worker": "background.js",
     "type": "module"
   },
-  "incognito": "not_allowed"
+  "incognito": "not_allowed",
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "commands": {
+    "translate-page": {
+      "suggested_key": {
+        "default": "Alt+A"
+      },
+      "description": "__MSG_menuPage__"
+    },
+    "translate-selection": {
+      "suggested_key": {
+        "default": "Alt+S"
+      },
+      "description": "__MSG_commandSelection__"
+    },
+    "rewrite-selection": {
+      "suggested_key": {
+        "default": "Alt+D"
+      },
+      "description": "__MSG_menuRewrite__"
+    }
+  }
 }
-

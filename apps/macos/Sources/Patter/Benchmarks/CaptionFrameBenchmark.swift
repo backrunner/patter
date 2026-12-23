@@ -28,7 +28,8 @@ import Vision
         let previous = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
         var options = previous
         options.merge(["inferenceEndpoints.v1": try JSONEncoder().encode(RemoteConfiguration()), "target":"Chinese",
-                       "saveTranscripts":false, "understoodLanguages":[], "captionLines":4, "captionSize":23.0,
+                       "saveTranscripts":false, "understoodLanguages":[], "nativeLanguage":"Chinese", "alternateTarget":"",
+                       "captionLines":4, "captionSize":23.0,
                        "captionLayout":"bilingual", "captionOpacity":0.78, "captionSourceLabels":true,
                        "captionCentered":false, "subtitleLight":false, "subtitleTypeface":"system", "subtitleShadow":false]) { _, v in v }
         defaults.setVolatileDomain(options, forName: UserDefaults.argumentDomain)
@@ -115,11 +116,17 @@ import Vision
         FileHandle.standardError.write(Data(("Target: " + state.target + "\n").utf8))
         state.addFiles(files)
         let until = ContinuousClock.now + .seconds(65)
-        while published.count < markers.count && ContinuousClock.now < until {
+        // Time the first readable drafts, but inspect the completed bilingual
+        // lines as well. Two translated fragments alone cannot pass the run.
+        func translatedSources() -> Int {
+            Set(state.captions.filter { $0.translation?.isEmpty == false }.map(\.sourceID)).count
+        }
+        while (published.count < markers.count || translatedSources() < files.count) && ContinuousClock.now < until {
             if let issue = state.issue { throw PatterError(issue) }
             if !state.running && !state.captions.isEmpty { break }
             try await Task.sleep(for: .milliseconds(20))
         }
+        guard translatedSources() == files.count else { throw PatterError("Missing final translation for one or more sources.") }
         guard published.count == markers.count else { throw PatterError("Missing expected terms from two live sources: " + published.keys.sorted().joined(separator: ", ") + " • " + state.captions.map { $0.text + " → " + ($0.translation ?? "(nil)") }.joined(separator: " | ")) }
         try await Task.sleep(for: .milliseconds(250))
         let (sceneFilter, sceneConfig) = try scope(scene, owned: owned)
@@ -144,7 +151,7 @@ import Vision
                 firstRows[marker.name] = lines
             }
             lastFrameRows = lines
-            if panelDetail == nil, fourRows(rows) {
+            if fourRows(rows) {
                 matchedRows = lines
                 panelDetail = frame.image
             }

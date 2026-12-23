@@ -1,9 +1,92 @@
 import CryptoKit
 import Foundation
 
-final class HubAuthorization: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class HubAuthorization: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct ActiveFetch {
+        let limit: Int
+        var buffer = Data()
+        var failure: Error?
+        let continuation: CheckedContinuation<Data, Error>
+    }
     private let token: String
+    private let lock = NSLock()
+    private var loads: [Int: ActiveFetch] = [:]
+    private var cancelledTasks = Set<Int>()
     init(_ token: String) { self.token = token.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    func load(_ url: URL, in session: URLSession, limit: Int) async throws -> Data {
+        let task = session.dataTask(with: authorize(URLRequest(url: url)))
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let shouldResume = lock.withLock { () -> Bool in
+                    if cancelledTasks.remove(task.taskIdentifier) != nil || Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return false
+                    }
+                    loads[task.taskIdentifier] = ActiveFetch(limit: limit, continuation: continuation)
+                    return true
+                }
+                if shouldResume { task.resume() } else { task.cancel() }
+            }
+        } onCancel: {
+            lock.withLock {
+                if loads[task.taskIdentifier] == nil {
+                    cancelledTasks.insert(task.taskIdentifier)
+                }
+            }
+            task.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let allowed: Bool = lock.withLock {
+            guard var entry = loads[dataTask.taskIdentifier] else { return false }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                entry.failure = PatterError(l("The Hugging Face repository is unavailable or requires authentication.", "无法访问该 Hugging Face 仓库，或仓库需要登录。"))
+                loads[dataTask.taskIdentifier] = entry
+                return false
+            }
+            if response.expectedContentLength > Int64(entry.limit) {
+                entry.failure = PatterError(l("Model metadata is too large.", "模型元数据过大。"))
+                loads[dataTask.taskIdentifier] = entry
+                return false
+            }
+            if response.expectedContentLength > 0 {
+                entry.buffer.reserveCapacity(Int(response.expectedContentLength))
+                loads[dataTask.taskIdentifier] = entry
+            }
+            return true
+        }
+        completionHandler(allowed ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let exceeded: Bool = lock.withLock {
+            guard var entry = loads[dataTask.taskIdentifier], entry.failure == nil else { return false }
+            guard entry.buffer.count + data.count <= entry.limit else {
+                entry.failure = PatterError(l("Model metadata is too large.", "模型元数据过大。"))
+                loads[dataTask.taskIdentifier] = entry
+                return true
+            }
+            entry.buffer.append(data)
+            loads[dataTask.taskIdentifier] = entry
+            return false
+        }
+        if exceeded { dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let entry = lock.withLock({ loads.removeValue(forKey: task.taskIdentifier) }) else { return }
+        if let failure = entry.failure {
+            entry.continuation.resume(throwing: failure)
+        } else if let error {
+            entry.continuation.resume(throwing: error)
+        } else {
+            entry.continuation.resume(returning: entry.buffer)
+        }
+    }
 
     func authorize(_ incoming: URLRequest) -> URLRequest {
         var request = incoming
@@ -37,10 +120,16 @@ enum HubModels {
     static func isHYMT(_ model: ModelPreset) -> Bool {
         model.hubRepository == hyMTRepository && model.revision == hyMTRevision
     }
+    static let gemmaTermsURL = URL(string: "https://ai.google.dev/gemma/terms")!
     static func isHYMT3(_ model: ModelPreset) -> Bool {
         if model.adapter == "hy-mt3" { return true }
         guard model.kind == "mt", let repo = model.hubRepository?.lowercased() else { return false }
         return repo.contains("hy-mt3") || repo.contains("hymt3")
+    }
+    static func isTranslateGemma(_ model: ModelPreset) -> Bool {
+        if model.adapter == "translategemma" { return true }
+        guard model.kind == "mt", let repo = model.hubRepository?.lowercased() else { return false }
+        return repo.contains("translategemma")
     }
 
     struct Metadata: Decodable {
@@ -110,20 +199,9 @@ enum HubModels {
     }
 
     private static func fetch(_ url: URL, limit: Int, access: HubAuthorization) async throws -> Data {
-        let session = URLSession(configuration: .ephemeral)
+        let session = URLSession(configuration: .ephemeral, delegate: access, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let (bytes, response) = try await session.bytes(for: access.authorize(URLRequest(url: url)), delegate: access)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw PatterError(l("The Hugging Face repository is unavailable or requires authentication.", "无法访问该 Hugging Face 仓库，或仓库需要登录。"))
-        }
-        var data = Data()
-        let message = PatterError(l("Model metadata is too large.", "模型元数据过大。"))
-        guard response.expectedContentLength <= limit else { throw message }
-        for try await byte in bytes {
-            guard data.count < limit else { throw message }
-            data.append(byte)
-        }
-        return data
+        return try await access.load(url, in: session, limit: limit)
     }
 
     /// Ask the same registry used for loading, without instantiating weights or a GPU graph.
@@ -161,7 +239,7 @@ enum HubModels {
         case "sortformer": kind = "diarization"
         case "silero_vad": kind = "vad"
         case "wespeaker-resnet34-lm", "wespeaker", "campplus": kind = "voiceprint"
-        case "hunyuan_v1_dense", "qwen2", "qwen3", "llama", "mistral", "gemma", "gemma2", "gemma3_text": kind = "mt"
+        case "hunyuan_v1_dense", "qwen2", "qwen3", "llama", "mistral", "gemma", "gemma2", "gemma3", "gemma3_text", "gemma3n": kind = "mt"
         default:
             guard try registeredText(config) else {
                 throw PatterError(l("Unsupported architecture", "暂不支持此架构") + " · " + architecture)
@@ -221,7 +299,8 @@ enum HubModels {
         }
         let id = SHA256.hash(data: Data((repo + "@" + metadata.sha).utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
         let license = repo == hyMTRepository && metadata.sha == hyMTRevision ? "Tencent HY Community License Agreement" : metadata.tags?.filter { $0.hasPrefix("license:") }.map { String($0.dropFirst(8)) }.joined(separator: ", ")
+        let adapter = repo.lowercased().contains("translategemma") ? "translategemma" : nil
         return ModelPreset(kind: kind, name: String(repo.split(separator: "/").last!), revision: metadata.sha,
-                           files: files, storage: "hub-" + id, repository: repo, license: license, architecture: architecture)
+                           files: files, storage: "hub-" + id, repository: repo, license: license, adapter: adapter, architecture: architecture)
     }
 }

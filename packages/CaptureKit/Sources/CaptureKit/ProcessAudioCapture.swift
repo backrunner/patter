@@ -57,11 +57,13 @@ private final class HALResources {
     var started = false
     var listeners: [PropertyListener] = []
 
-    func release(on queue: DispatchQueue) {
+    func release(on queue: DispatchQueue, retries: Int = 0) {
         listeners.removeAll()
         if started {
-            AudioDeviceStop(aggregate, ioProc)
-            started = false
+            let status = AudioDeviceStop(aggregate, ioProc)
+            if status == noErr || status == kAudioHardwareBadObjectError || status == kAudioHardwareBadDeviceError {
+                started = false
+            }
         }
         if let ioProc {
             let status = AudioDeviceDestroyIOProcID(aggregate, ioProc)
@@ -85,8 +87,8 @@ private final class HALResources {
             self.ring = nil
         }
         // A live HAL callback still owns its context if both detach calls failed.
-        if aggregate != 0 || tap != 0 {
-            queue.asyncAfter(deadline: .now() + 5) { self.release(on: queue) }
+        if (aggregate != 0 || tap != 0) && retries < 12 {
+            queue.asyncAfter(deadline: .now() + 5) { self.release(on: queue, retries: retries + 1) }
         }
     }
 }
@@ -105,6 +107,7 @@ public final class ProcessAudioCapture: @unchecked Sendable {
     private let stereo: Bool
     private var timer: DispatchSourceTimer?
     private var lastReadNS: UInt64?
+    private var lastProcessCheckNS: UInt64 = 0
     private var watchdog = CaptureWatchdog()
 
     public var failure: AudioCaptureError? { lock.withLock { invalidation } }
@@ -281,25 +284,38 @@ public final class ProcessAudioCapture: @unchecked Sendable {
                 teardown()
                 return nil
             }
-            guard PatterRingHasData(ring) else { return nil }
-            var start: UInt64 = 0
-            var time: UInt64 = 0
-            var gap: UInt64 = 0
-            let capacity = min(1024, maxFrames)
-            let samples = Array<Float>(unsafeUninitializedCapacity: capacity) { buffer, initialized in
-                initialized = Int(PatterRingRead(ring, buffer.baseAddress, UInt32(capacity), &start, &time, &gap))
+            let now = DispatchTime.now().uptimeNanoseconds
+            if PatterRingHasData(ring) {
+                var start: UInt64 = 0
+                var time: UInt64 = 0
+                var gap: UInt64 = 0
+                let capacity = min(1024, maxFrames)
+                let samples = Array<Float>(unsafeUninitializedCapacity: capacity) { buffer, initialized in
+                    initialized = Int(PatterRingRead(ring, buffer.baseAddress, UInt32(capacity), &start, &time, &gap))
+                }
+                guard !samples.isEmpty else { return nil }
+                if cancellation.isCancelled { teardown(); return nil }
+                lastReadNS = now
+                // Drain remaining buffered words before tearing down if a source exited right after speaking.
+                let anyBuffered = PatterRingHasData(root) || PatterRingChannel(root, 1).map { PatterRingHasData($0) } == true
+                if !anyBuffered && now - lastProcessCheckNS >= 250_000_000 {
+                    lastProcessCheckNS = now
+                    if !sources.allSatisfy({ PatterProcessStart($0.pid) == $0.processStart }) {
+                        invalidation = .sourceChanged
+                        teardown()
+                    }
+                }
+                return CapturedPCM(samples: samples, sampleRate: rate, hostTime: time, sampleStart: start, droppedFrames: gap)
             }
-            guard !samples.isEmpty else { return nil }
-            // Check OS process lifetime locally before releasing bytes. Re-query the
-            // immutable HAL selection separately when the process-object list changes.
-            guard sources.allSatisfy({ PatterProcessStart($0.pid) == $0.processStart }) else {
-                invalidation = .sourceChanged
-                teardown()
-                return nil
+            let anyBuffered = PatterRingHasData(root) || PatterRingChannel(root, 1).map { PatterRingHasData($0) } == true
+            if !anyBuffered && now - lastProcessCheckNS >= 250_000_000 {
+                lastProcessCheckNS = now
+                if !sources.allSatisfy({ PatterProcessStart($0.pid) == $0.processStart }) {
+                    invalidation = .sourceChanged
+                    teardown()
+                }
             }
-            if cancellation.isCancelled { teardown(); return nil }
-            lastReadNS = DispatchTime.now().uptimeNanoseconds
-            return CapturedPCM(samples: samples, sampleRate: rate, hostTime: time, sampleStart: start, droppedFrames: gap)
+            return nil
         }
     }
 

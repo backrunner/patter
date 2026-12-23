@@ -4,6 +4,7 @@ mod audio;
 
 use audio::{AudioSegment, Track};
 use std::collections::{HashMap, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::{Mutex, MutexGuard};
 
@@ -140,25 +141,33 @@ pub struct PatterSourceStats {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn patter_core_new() -> *mut PatterCore {
-    Box::into_raw(Box::new(PatterCore {
-        session: Mutex::default(),
-    }))
+    catch_unwind(|| {
+        Box::into_raw(Box::new(PatterCore {
+            session: Mutex::default(),
+        }))
+    })
+    .unwrap_or(ptr::null_mut())
 }
 
 /// # Safety
 /// `core` must be NULL or a live handle from new, with no concurrent callers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn patter_core_free(core: *mut PatterCore) {
-    if !core.is_null() {
-        drop(unsafe { Box::from_raw(core) });
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !core.is_null() {
+            drop(unsafe { Box::from_raw(core) });
+        }
+    }));
 }
 
 /// # Safety
 /// `core` must be NULL or live for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn patter_core_start(core: *mut PatterCore, source_id: u64) -> u64 {
-    unsafe { lock(core) }.map_or(0, |mut session| session.start(source_id))
+    catch_unwind(AssertUnwindSafe(|| {
+        unsafe { lock(core) }.map_or(0, |mut session| session.start(source_id))
+    }))
+    .unwrap_or(0)
 }
 
 /// # Safety
@@ -169,7 +178,10 @@ pub unsafe extern "C" fn patter_core_stop(
     source_id: u64,
     epoch: u64,
 ) -> bool {
-    unsafe { lock(core) }.is_some_and(|mut session| session.stop(source_id, epoch))
+    catch_unwind(AssertUnwindSafe(|| {
+        unsafe { lock(core) }.is_some_and(|mut session| session.stop(source_id, epoch))
+    }))
+    .unwrap_or(false)
 }
 
 /// # Safety
@@ -180,7 +192,10 @@ pub unsafe extern "C" fn patter_core_is_current(
     source_id: u64,
     epoch: u64,
 ) -> bool {
-    unsafe { lock(core) }.is_some_and(|session| session.current(source_id, epoch))
+    catch_unwind(AssertUnwindSafe(|| {
+        unsafe { lock(core) }.is_some_and(|session| session.current(source_id, epoch))
+    }))
+    .unwrap_or(false)
 }
 
 /// # Safety
@@ -196,21 +211,26 @@ pub unsafe extern "C" fn patter_core_push(
     samples: *const f32,
     count: usize,
 ) -> bool {
-    let Some(mut session) = (unsafe { lock(core) }) else {
-        return false;
-    };
-    if count == 0 {
-        return session.current(source_id, epoch);
-    }
-    if samples.is_null() || !samples.is_aligned() || count > isize::MAX as usize / size_of::<f32>()
-    {
-        return false;
-    }
-    session.update(source_id, epoch, |track| {
-        track.push(start_sample, start_ns, unsafe {
-            std::slice::from_raw_parts(samples, count)
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(mut session) = (unsafe { lock(core) }) else {
+            return false;
+        };
+        if count == 0 {
+            return session.current(source_id, epoch);
+        }
+        if samples.is_null()
+            || !samples.is_aligned()
+            || count > isize::MAX as usize / size_of::<f32>()
+        {
+            return false;
+        }
+        session.update(source_id, epoch, |track| {
+            track.push(start_sample, start_ns, unsafe {
+                std::slice::from_raw_parts(samples, count)
+            })
         })
-    })
+    }))
+    .unwrap_or(false)
 }
 
 /// # Safety
@@ -221,12 +241,15 @@ pub unsafe extern "C" fn patter_core_flush(
     source_id: u64,
     epoch: u64,
 ) -> bool {
-    unsafe { lock(core) }.is_some_and(|mut session| {
-        session.update(source_id, epoch, |track| {
-            track.flush();
-            true
+    catch_unwind(AssertUnwindSafe(|| {
+        unsafe { lock(core) }.is_some_and(|mut session| {
+            session.update(source_id, epoch, |track| {
+                track.flush();
+                true
+            })
         })
-    })
+    }))
+    .unwrap_or(false)
 }
 
 /// # Safety
@@ -238,43 +261,52 @@ pub unsafe extern "C" fn patter_core_stats(
     epoch: u64,
     out: *mut PatterSourceStats,
 ) -> bool {
-    let Some(session) = (unsafe { lock(core) }) else {
-        return false;
-    };
-    let Some(track) = session
-        .tracks
-        .get(&source_id)
-        .filter(|track| track.epoch == epoch)
-    else {
-        return false;
-    };
-    if out.is_null() {
-        return false;
-    }
-    unsafe {
-        out.write(PatterSourceStats {
-            samples_received: track.received,
-            discontinuities: track.gaps,
-            missing_samples: track.missing,
-            dropped_segments: track.dropped,
-            ready_segments: track.ready.len(),
-        })
-    };
-    true
+    catch_unwind(AssertUnwindSafe(|| {
+        if out.is_null() || !out.is_aligned() {
+            return false;
+        }
+        let Some(session) = (unsafe { lock(core) }) else {
+            return false;
+        };
+        let Some(track) = session
+            .tracks
+            .get(&source_id)
+            .filter(|track| track.epoch == epoch)
+        else {
+            return false;
+        };
+        unsafe {
+            out.write(PatterSourceStats {
+                samples_received: track.received,
+                discontinuities: track.gaps,
+                missing_samples: track.missing,
+                dropped_segments: track.dropped,
+                ready_segments: track.ready.len(),
+            })
+        };
+        true
+    }))
+    .unwrap_or(false)
 }
 
 /// # Safety
 /// `core` must be NULL or live for this call. Release the returned segment once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn patter_core_next(core: *mut PatterCore) -> *mut PatterSegment {
-    export_segment((unsafe { lock(core) }).and_then(|mut session| session.next()))
+    catch_unwind(AssertUnwindSafe(|| {
+        export_segment((unsafe { lock(core) }).and_then(|mut session| session.next()))
+    }))
+    .unwrap_or(ptr::null_mut())
 }
 
 /// # Safety
 /// `core` must be NULL or live for this call. Release the returned snapshot once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn patter_core_next_draft(core: *mut PatterCore) -> *mut PatterSegment {
-    export_segment((unsafe { lock(core) }).and_then(|mut session| session.next_draft()))
+    catch_unwind(AssertUnwindSafe(|| {
+        export_segment((unsafe { lock(core) }).and_then(|mut session| session.next_draft()))
+    }))
+    .unwrap_or(ptr::null_mut())
 }
 
 /// # Safety
@@ -287,21 +319,26 @@ pub unsafe extern "C" fn patter_core_next_available(
     count: usize,
     draft: bool,
 ) -> *mut PatterSegment {
-    let excluded = if count == 0 {
-        &[]
-    } else if busy.is_null() || !busy.is_aligned() || count > isize::MAX as usize / size_of::<u64>()
-    {
-        return ptr::null_mut();
-    } else {
-        unsafe { std::slice::from_raw_parts(busy, count) }
-    };
-    export_segment(unsafe { lock(core) }.and_then(|mut session| {
-        if draft {
-            session.next_draft_except(excluded)
+    catch_unwind(AssertUnwindSafe(|| {
+        let excluded = if count == 0 {
+            &[]
+        } else if busy.is_null()
+            || !busy.is_aligned()
+            || count > isize::MAX as usize / size_of::<u64>()
+        {
+            return ptr::null_mut();
         } else {
-            session.next_final_except(excluded)
-        }
+            unsafe { std::slice::from_raw_parts(busy, count) }
+        };
+        export_segment(unsafe { lock(core) }.and_then(|mut session| {
+            if draft {
+                session.next_draft_except(excluded)
+            } else {
+                session.next_final_except(excluded)
+            }
+        }))
     }))
+    .unwrap_or(ptr::null_mut())
 }
 
 fn export_segment(next: Option<(u64, u64, AudioSegment)>) -> *mut PatterSegment {
@@ -330,8 +367,10 @@ fn export_segment(next: Option<(u64, u64, AudioSegment)>) -> *mut PatterSegment 
 /// `segment` must be NULL or an unreleased pointer returned by next.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn patter_segment_free(segment: *mut PatterSegment) {
-    if !segment.is_null() {
-        // The C view is the first field of this repr(C) allocation.
-        drop(unsafe { Box::from_raw(segment.cast::<OwnedSegment>()) });
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !segment.is_null() {
+            // The C view is the first field of this repr(C) allocation.
+            drop(unsafe { Box::from_raw(segment.cast::<OwnedSegment>()) });
+        }
+    }));
 }

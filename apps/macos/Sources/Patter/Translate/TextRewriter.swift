@@ -1,0 +1,144 @@
+import AppKit
+import ApplicationServices
+import PatterLanguageKit
+import SwiftUI
+
+/// A selection that can be replaced later, once its translation is ready.
+struct ReplaceableSelection {
+    let text: String
+    let pid: pid_t
+    let bundle: String
+    /// Nil when the app exposes no selection and the text came from its Copy command.
+    let selected: SelectedText?
+}
+
+@MainActor
+enum SelectionAccess {
+    /// Accessibility first. Apps without it answer their own Copy command.
+    static func grab(_ source: SelectionSource, excluded: Set<String>) async throws -> ReplaceableSelection {
+        do {
+            let (selection, bundle, pid) = try await source.select(excluded: excluded)
+            return ReplaceableSelection(text: selection.text, pid: pid, bundle: bundle, selected: selection)
+        } catch SelectionIssue.unsupported {
+            let app = try source.permittedApplication(excluded: excluded)
+            // Editors that copy the whole line when nothing is selected end a single line with a line break.
+            guard let text = try await PasteboardExchange.copySelection(from: app.pid),
+                  !text.hasSuffix("\n") || text.dropLast().contains("\n"),
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw SelectionIssue.empty }
+            guard text.utf8.count <= 65_536 else { throw SelectionIssue.tooLong }
+            return ReplaceableSelection(text: text, pid: app.pid, bundle: app.bundle, selected: nil)
+        }
+    }
+
+    /// Replaces the selection only while it is still the text that was translated.
+    static func replace(_ selection: ReplaceableSelection, with translation: String) async throws {
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == selection.pid else { throw SelectionIssue.changed }
+        guard let selected = selection.selected else {
+            guard try await PasteboardExchange.copySelection(from: selection.pid) == selection.text else { throw SelectionIssue.changed }
+            try await PasteboardExchange.paste(translation, into: selection.pid)
+            return
+        }
+        func current() async -> String? { await Task.detached { SelectedTextReader.selectedText(selected.element) }.value }
+        guard await current() == selection.text else { throw SelectionIssue.changed }
+        func replaced(within milliseconds: Int) async -> Bool {
+            for _ in 0..<(milliseconds / 25) {
+                if await current() != selection.text { return true }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            return false
+        }
+        if selected.settable, !selected.web {
+            let accepted = await Task.detached {
+                AXUIElementSetAttributeValue(selected.element, kAXSelectedTextAttribute as CFString, translation as CFString) == .success
+            }.value
+            if accepted, await replaced(within: 300) { return }
+        }
+        try await PasteboardExchange.paste(translation, into: selection.pid)
+        guard await replaced(within: 500) else { throw SelectionIssue.readOnly }
+    }
+
+    static func keepingOuterWhitespace(of source: String, _ translation: String) -> String {
+        let leading = source.prefix(while: \.isWhitespace), trailing = source.reversed().prefix(while: \.isWhitespace).reversed()
+        return leading + translation.trimmingCharacters(in: .whitespacesAndNewlines) + String(trailing)
+    }
+}
+
+/// One key: translate the selected text in any app and put the result in its place.
+@MainActor
+final class TextRewriter {
+    private var task: Task<Void, Never>?
+    private let notice = RewriteNotice()
+
+    func rewrite(_ source: SelectionSource, excluded: Set<String>) {
+        // Pressing the key again while it works cancels.
+        if let task { task.cancel(); self.task = nil; notice.dismiss(); return }
+        task = Task {
+            do {
+                let selection = try await SelectionAccess.grab(source, excluded: excluded)
+                let primary = TranslationDirection.primary()
+                let direction = TranslationDirection.resolve(selection.text, primary: primary, second: TranslationDirection.second(for: primary))
+                let bounds = selection.selected?.bounds
+                notice.show(l("Translating to ", "正在译为") + PatterLanguages.title(for: direction.target) + "…", working: true, near: bounds)
+                let translation = try await TextTranslationService.shared.translate(selection.text, to: direction.target, source: selection.bundle)
+                try Task.checkCancellation()
+                let result = SelectionAccess.keepingOuterWhitespace(of: selection.text, translation)
+                if result != selection.text { try await SelectionAccess.replace(selection, with: result) }
+                notice.show(l("Replaced · ⌘Z to undo", "已替换 · ⌘Z 可撤销"), symbol: "checkmark.circle.fill", near: bounds, seconds: 1.4)
+            } catch is CancellationError {
+                notice.dismiss()
+            } catch {
+                guard !Task.isCancelled else { return }
+                if case SelectionIssue.permission = error { SelectionSource.requestAccess() }
+                notice.show(error.localizedDescription, symbol: "exclamationmark.triangle.fill", near: nil, seconds: 4)
+            }
+            if !Task.isCancelled { task = nil }
+        }
+    }
+    func stop() { task?.cancel(); task = nil; notice.dismiss() }
+}
+
+/// A small status line beside the text. It never takes focus or clicks.
+@MainActor
+private final class RewriteNotice {
+    private var panel: NSPanel?
+    private var generation = 0
+
+    func show(_ message: String, symbol: String? = nil, working: Bool = false, near bounds: CGRect?, seconds: Double? = nil) {
+        generation += 1
+        let token = generation
+        let content = NSHostingView(rootView: HStack(spacing: 7) {
+            if working { ProgressView().controlSize(.small) }
+            if let symbol { Image(systemName: symbol).foregroundStyle(symbol.hasPrefix("check") ? .green : .orange) }
+            Text(message).font(.callout).lineLimit(3)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: 360)
+        .fixedSize(horizontal: false, vertical: true)
+        .glassSurface(in: RoundedRectangle(cornerRadius: 12, style: .continuous)).padding(6))
+        let size = content.fittingSize
+        let anchor = bounds.map { NSPoint(x: $0.minX, y: $0.minY) } ?? NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.main
+        let area = screen?.visibleFrame ?? .zero
+        let origin = NSPoint(x: min(max(area.minX + 4, anchor.x), area.maxX - size.width - 4),
+                             y: min(max(area.minY + 4, anchor.y - size.height - 4), area.maxY - size.height - 4))
+        let panel = self.panel ?? {
+            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.level = .statusBar
+            panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
+            panel.ignoresMouseEvents = true; panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            self.panel = panel
+            return panel
+        }()
+        panel.contentView = content
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        panel.orderFrontRegardless()
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        guard let seconds else { return }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            if self?.generation == token { self?.dismiss() }
+        }
+    }
+    func dismiss() { generation += 1; panel?.orderOut(nil) }
+}

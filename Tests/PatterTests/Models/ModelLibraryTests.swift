@@ -209,6 +209,18 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertTrue(voiceprintIDs.contains("campplus-zh-en"))
         XCTAssertTrue(voiceprintIDs.contains("wespeaker-resnet34-lm"))
 
+        // Verify Google TranslateGemma-4B-IT presets (4-bit & 8-bit) and adapter metadata.
+        let mtGroups = Dictionary(uniqueKeysWithValues: library.groups(for: "mt").map { ($0.id, $0) })
+        let tgGroup = try XCTUnwrap(mtGroups["translategemma-4b-it"])
+        XCTAssertEqual(tgGroup.variants.map(\.quantizationLabel), ["4-bit", "8-bit"])
+        for variant in tgGroup.variants {
+            XCTAssertEqual(variant.adapter, "translategemma")
+            XCTAssertEqual(variant.license, "gemma")
+            XCTAssertTrue(HubModels.isTranslateGemma(variant))
+            XCTAssertTrue(ModelLibrary.preferredMTStorage.contains(variant.id))
+            XCTAssertTrue(variant.files.contains(where: { $0.path == "chat_template.jinja" }))
+        }
+
         // Verify dynamic ASR language coverage profiles.
         XCTAssertEqual(PatterLanguages.asrProfile(forSelectedStorage: "voxtral-mini-4b-realtime-4bit").languageCountLabel, "13")
         XCTAssertEqual(PatterLanguages.asrProfile(forSelectedStorage: "vibevoice-asr-streaming-7b-4bit").languageCountLabel, "10")

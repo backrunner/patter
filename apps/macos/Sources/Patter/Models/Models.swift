@@ -171,6 +171,8 @@ final class ModelLibrary: ObservableObject {
         "hy-mt3-18b-8bit",
         "hy-mt3-7b-4bit",
         "hy-mt3-7b-8bit",
+        "translategemma-4b-it-4bit",
+        "translategemma-4b-it-8bit",
         "qwen3-17b-4bit",
         "qwen3-17b-8bit",
         "qwen3-4b-instruct-2507-4bit",
@@ -189,10 +191,16 @@ final class ModelLibrary: ObservableObject {
         return names.contains { $0.hasSuffix(".safetensors") }
     }
 
+    private nonisolated static func importedStorageIDs(for kind: String, in root: URL) -> [String] {
+        guard let data = try? Data(contentsOf: root.appending(path: "imports.json")),
+              let imported = try? JSONDecoder().decode([ModelPreset].self, from: data) else { return [] }
+        return imported.filter { $0.kind == kind }.map(\.id)
+    }
+
     nonisolated static func selectedURL(for kind: String, in root: URL = ModelLibrary.root) -> URL {
         if let saved = savedSelection(in: root)[kind] {
             let url = root.appending(path: saved, directoryHint: .isDirectory)
-            if FileManager.default.fileExists(atPath: url.path) {
+            if hasWeights(in: url) || FileManager.default.fileExists(atPath: url.appending(path: "config.json").path) {
                 return url
             }
         }
@@ -201,11 +209,23 @@ final class ModelLibrary: ObservableObject {
                 let url = root.appending(path: candidate, directoryHint: .isDirectory)
                 if hasWeights(in: url) { return url }
             }
+            let legacyMT = root.appending(path: "mt", directoryHint: .isDirectory)
+            if hasWeights(in: legacyMT) { return legacyMT }
+            for candidate in importedStorageIDs(for: "mt", in: root) {
+                let url = root.appending(path: candidate, directoryHint: .isDirectory)
+                if hasWeights(in: url) { return url }
+            }
         }
         if kind == "asr" {
             let defaultASR = root.appending(path: "asr", directoryHint: .isDirectory)
-            if FileManager.default.fileExists(atPath: defaultASR.path) { return defaultASR }
+            if hasWeights(in: defaultASR) || FileManager.default.fileExists(atPath: defaultASR.appending(path: "config.json").path) {
+                return defaultASR
+            }
             for candidate in preferredASRStorage {
+                let url = root.appending(path: candidate, directoryHint: .isDirectory)
+                if hasWeights(in: url) { return url }
+            }
+            for candidate in importedStorageIDs(for: "asr", in: root) {
                 let url = root.appending(path: candidate, directoryHint: .isDirectory)
                 if hasWeights(in: url) { return url }
             }
@@ -216,7 +236,7 @@ final class ModelLibrary: ObservableObject {
     private nonisolated static func selectedOptional(_ kind: String, in root: URL) -> URL? {
         guard let saved = savedSelection(in: root)[kind] else { return nil }
         let url = root.appending(path: saved, directoryHint: .isDirectory)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        return (hasWeights(in: url) || FileManager.default.fileExists(atPath: url.appending(path: "config.json").path)) ? url : nil
     }
 
     nonisolated static func selectedDiarizer(in root: URL = ModelLibrary.root) -> URL? {
@@ -240,11 +260,16 @@ final class ModelLibrary: ObservableObject {
     }
 
     /// Selects a lightweight draft translator (`hy-mt3-18b-4bit`) alongside a heavy flagship MT
-    /// (e.g. `hy-mt3-7b-4bit`) on >= 24 GB Macs so live drafts stream ~10 ms TTFT translations
-    /// while finals refine seamlessly with the flagship model.
+    /// (e.g. `hy-mt3-7b-*`, `translategemma-*`, `qwen3-4b-*`) on >= 24 GB Macs so live drafts stream
+    /// ~10 ms TTFT translations while finals refine seamlessly with the heavier primary model.
     nonisolated static func selectedDraftMT(in root: URL = ModelLibrary.root, primaryMT: URL? = nil) -> URL? {
         guard ProcessInfo.processInfo.physicalMemory >= 24 * 1024 * 1024 * 1024 else { return nil }
         let primary = (primaryMT ?? selectedURL(for: "mt", in: root)).standardizedFileURL
+        let primaryID = primary.lastPathComponent.lowercased()
+        let lightweightPrimaries: Set<String> = [
+            "hy-mt3-18b-4bit", "hy-mt3-18b-8bit", "qwen3-17b-4bit", "qwen3-17b-8bit",
+        ]
+        guard !lightweightPrimaries.contains(primaryID) else { return nil }
         let candidate = root.appending(path: "hy-mt3-18b-4bit", directoryHint: .isDirectory).standardizedFileURL
         guard candidate != primary, hasWeights(in: candidate) else {
             return nil
@@ -463,7 +488,7 @@ final class ModelLibrary: ObservableObject {
             .replacingOccurrences(of: "-fp32", with: "")
         let rawTarget = "\(baseID)-\(bits)bit-local"
         let sanitizedTarget = String(rawTarget.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(100))
-        guard !sanitizedTarget.isEmpty else { return nil }
+        guard !sanitizedTarget.isEmpty, tasks[sanitizedTarget] == nil else { return nil }
         if installed.contains(sanitizedTarget) { return nil }
 
         error = nil
@@ -476,15 +501,21 @@ final class ModelLibrary: ObservableObject {
 
         let task = Task {
             let fs = FileManager.default
+            var lock: Int32 = -1
             defer {
-                try? fs.removeItem(at: staging)
+                if lock >= 0 { try? fs.removeItem(at: staging); close(lock) }
                 downloads.removeValue(forKey: model.id)
                 tasks.removeValue(forKey: model.id)
                 refresh()
             }
             do {
-                try? fs.removeItem(at: staging)
+                if fs.fileExists(atPath: staging.path) {
+                    let stale = try Self.lockDirectory(staging)
+                    defer { close(stale) }
+                    try fs.removeItem(at: staging)
+                }
                 try fs.createDirectory(at: staging, withIntermediateDirectories: true)
+                lock = try Self.lockDirectory(staging)
                 try await Self.runQuantizeProcess(
                     worker: worker,
                     kind: model.kind,
@@ -522,7 +553,8 @@ final class ModelLibrary: ObservableObject {
                     quantization: "\(bits)-bit",
                     repository: repoLabel,
                     license: model.license,
-                    adapter: model.adapter
+                    adapter: model.adapter,
+                    architecture: model.architecture
                 )
                 let updated = presets.filter { $0.id != sanitizedTarget } + [quantizedPreset]
                 try fs.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -636,7 +668,10 @@ final class ModelLibrary: ObservableObject {
                 }
                 try Task.checkCancellation()
                 let target = directory.appending(path: model.id)
-                let adapterMarker = model.adapter ?? (HubModels.isHYMT3(model) ? "hy-mt3" : (HubModels.isHYMT(model) ? "hy-mt1.5-1.8b" : nil))
+                let adapterMarker = model.adapter
+                    ?? (HubModels.isHYMT3(model) ? "hy-mt3"
+                        : (HubModels.isHYMT(model) ? "hy-mt1.5-1.8b"
+                            : (HubModels.isTranslateGemma(model) ? "translategemma" : nil)))
                 if let adapterMarker {
                     try Data(adapterMarker.utf8).write(to: staging.appending(path: "patter-translation-adapter"), options: .atomic)
                 }

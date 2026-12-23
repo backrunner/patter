@@ -2,18 +2,26 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Patter</title><link rel="stylesheet" href="popup.css"></head>
 <body>
 <main>
-  <h1>Patter</h1>
-  <label for="language" data-i18n="language"></label>
-  <select id="language" disabled></select>
-  <fieldset><legend data-i18n="captions"></legend><button id="capture" type="button" disabled></button>
-    <label id="caption-display" hidden><input id="show-captions" type="checkbox" checked> <span data-i18n="showCaptions"></span></label>
+  <div class="row"><label for="language" data-i18n="language"></label><select id="language" disabled></select></div>
+  <fieldset><legend data-i18n="page"></legend>
+    <p id="page-language" class="quiet"></p>
+    <div class="modes">
+      <button data-mode="original" data-i18n="original" aria-pressed="true" disabled></button>
+      <button data-mode="bilingual" data-i18n="bilingual" aria-pressed="false" disabled></button>
+      <button data-mode="replace" data-i18n="replace" aria-pressed="false" disabled></button>
+    </div>
+    <div id="look-row" class="row" hidden><label for="look" data-i18n="look"></label><select id="look">
+      <option value="plain" data-i18n="plain"></option><option value="muted" data-i18n="muted"></option>
+      <option value="line" data-i18n="line"></option><option value="bar" data-i18n="bar"></option></select></div>
+    <label id="always-row" class="check" hidden><input id="always" type="checkbox"> <span></span></label>
+    <p id="always-access" class="quiet" data-i18n="alwaysAccess" hidden></p>
+    <label id="never-row" class="check" hidden><input id="never" type="checkbox"> <span></span></label>
   </fieldset>
-  <p id="player-captions" role="status" data-i18n="playerCaptions" hidden></p>
-  <fieldset><legend data-i18n="page"></legend><div class="modes">
-    <button data-mode="original" data-i18n="original" aria-pressed="true" disabled></button>
-    <button data-mode="bilingual" data-i18n="bilingual" aria-pressed="false" disabled></button>
-    <button data-mode="replace" data-i18n="replace" aria-pressed="false" disabled></button>
-  </div></fieldset>
-  <p id="status" role="status"></p>
+  <fieldset><legend data-i18n="captions"></legend><button id="capture" type="button" disabled></button>
+    <label id="caption-display" class="check" hidden><input id="show-captions" type="checkbox" checked> <span data-i18n="showCaptions"></span></label>
+    <p id="player-captions" role="status" data-i18n="playerCaptions" hidden></p>
+  </fieldset>
+  <div id="problem" hidden><p id="status" role="status"></p><button id="retry" type="button" data-i18n="retry" hidden></button></div>
+  <footer><p id="engine"></p><p id="hint" class="quiet"></p></footer>
 </main><script src="popup.js" type="module"></script>
 </body></html>

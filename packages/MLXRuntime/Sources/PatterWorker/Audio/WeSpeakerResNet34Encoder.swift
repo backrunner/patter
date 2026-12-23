@@ -353,6 +353,7 @@ final class WeSpeakerResNet34Encoder: VoiceprintEncoder {
         for block in layer1 { x = block(x) }
         for block in layer2 { x = block(x) }
         for block in layer3 { x = block(x) }
+        asyncEval(x)
         for block in layer4 { x = block(x) }
 
         // x: [1, F'=10, T'=T/8, 256] -> FP32 [1, T', 256 * 10 = 2560] in C*F order
@@ -365,7 +366,7 @@ final class WeSpeakerResNet34Encoder: VoiceprintEncoder {
         let std = MLX.sqrt(variance + Float(1e-10))
         let pooled = MLX.concatenated([mean, std], axis: -1)
 
-        let rawEmb = MLX.matmul(pooled, embeddingWT) + embeddingB
+        let rawEmb = MLX.addMM(embeddingB, pooled, embeddingWT)
         let l2 = rawEmb / MLX.sqrt((rawEmb * rawEmb).sum(axis: -1, keepDims: true) + Float(1e-10))
         eval(l2)
         return l2[0].asArray(Float.self)

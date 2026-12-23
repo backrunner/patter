@@ -1,5 +1,4 @@
 import Foundation
-import NaturalLanguage
 
 /// Model language and displayed writing system are independent. A legacy
 /// "Chinese" preference keeps the model's original choice of characters.
@@ -12,8 +11,10 @@ public struct TranslationTarget: Sendable {
         let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let code = value.lowercased().replacingOccurrences(of: "_", with: "-")
         switch code {
-        case "simplified chinese", "chinese (simplified)", "chinese, simplified": script = .simplified
-        case "traditional chinese", "chinese (traditional)", "chinese, traditional": script = .traditional
+        case "simplified chinese", "chinese (simplified)", "chinese, simplified", "cmn-hans":
+            script = .simplified
+        case "traditional chinese", "chinese (traditional)", "chinese, traditional", "cmn-hant":
+            script = .traditional
         case let tag where tag.hasPrefix("zh-"):
             let language = Locale.Language(identifier: tag)
             switch language.script?.identifier {
@@ -21,9 +22,12 @@ public struct TranslationTarget: Sendable {
             case "Hans": script = .simplified
             default: script = nil
             }
-        default: script = nil
+        default:
+            script = nil
         }
-        modelLanguage = script != nil || code == "zh" || code == "chinese" ? "Chinese" : value
+        let isChineseAlias = script != nil || code == "zh" || code == "chinese"
+            || code == "cmn" || code == "mandarin" || code == "mandarin chinese"
+        modelLanguage = isChineseAlias ? "Chinese" : value
     }
 
     public func display(_ translation: String) -> String {
@@ -35,10 +39,11 @@ public struct TranslationTarget: Sendable {
     /// Strong evidence of Chinese speech/text allows direct conversion even
     /// when the utterance is short. Competing languages still require translation.
     public func chineseOriginal(_ text: String, language: String? = nil, observed: [String] = []) -> String? {
-        guard script != nil, text.range(of: #"\p{sc=Han}"#, options: .regularExpression) != nil else { return nil }
+        guard script != nil else { return nil }
+        let scan = LanguageDetection.scanScripts(in: text)
+        guard scan.hasHan, !scan.hasEastAsianNonHan, !scan.hasForeignLettersForChinese else { return nil }
         let labels = observed + (language.map { [$0] } ?? [])
-        guard labels.allSatisfy({ TranslationTarget($0).modelLanguage == "Chinese" }),
-              text.range(of: #"[\p{L}&&[^\p{Han}]]"#, options: .regularExpression) == nil else { return nil }
+        guard labels.allSatisfy({ TranslationTarget($0).modelLanguage == "Chinese" }) else { return nil }
         if language == nil {
             guard Self.recognizesChinese(text) else { return nil }
         }
@@ -50,20 +55,20 @@ public struct TranslationTarget: Sendable {
     public func displayUnderstood(_ text: String, language: String?, observed: [String]) -> String {
         guard script != nil else { return text }
         if let value = chineseOriginal(text, language: language, observed: observed) { return value }
-        let labels = Set((observed + (language.map { [$0] } ?? [])).map { TranslationTarget($0).modelLanguage })
-        guard labels.contains("Chinese") else { return text }
-        let eastAsianMix = #"[\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}]"#
-        if labels.isSubset(of: ["Chinese", "English"]),
-           text.range(of: eastAsianMix, options: .regularExpression) == nil { return display(text) }
-        let tokenizer = NLTokenizer(unit: .sentence)
-        tokenizer.string = text
+        let canonicalLabels = Set((observed + (language.map { [$0] } ?? [])).map(LanguageDetection.languageName))
+        guard canonicalLabels.contains("chinese") else { return text }
+        let scan = LanguageDetection.scanScripts(in: text)
+        if !canonicalLabels.contains("japanese") && !scan.hasEastAsianNonHan {
+            return display(text)
+        }
+        let ranges = LanguageDetection.sentenceRanges(in: text)
         var result = ""
         var last = text.startIndex
-        for range in tokenizer.tokens(for: text.startIndex..<text.endIndex) {
+        for range in ranges {
             result += text[last..<range.lowerBound]
             let sentence = String(text[range])
-            let hasOtherScript = sentence.range(of: eastAsianMix, options: .regularExpression) != nil
-            result += !hasOtherScript && Self.recognizesChinese(sentence) ? display(sentence) : sentence
+            let sentenceScan = LanguageDetection.scanScripts(in: sentence)
+            result += (!sentenceScan.hasEastAsianNonHan && Self.recognizesChinese(sentence)) ? display(sentence) : sentence
             last = range.upperBound
         }
         result += text[last...]
@@ -71,9 +76,6 @@ public struct TranslationTarget: Sendable {
     }
 
     private static func recognizesChinese(_ text: String) -> Bool {
-        let detector = NLLanguageRecognizer()
-        detector.processString(text)
-        guard let best = detector.languageHypotheses(withMaximum: 1).first, best.value >= 0.9 else { return false }
-        return Locale.Language(identifier: best.key.rawValue).languageCode?.identifier == "zh"
+        LanguageDetection.hypothesisScore(for: "chinese", in: text) >= 0.90
     }
 }

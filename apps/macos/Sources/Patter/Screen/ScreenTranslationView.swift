@@ -9,7 +9,6 @@ struct ScreenTranslationView: View {
     @State private var continuous = false
     @State private var displayID: UInt32?
     @State private var displays = NSScreen.screens
-    @AppStorage("screenShortcutsEnabled") private var shortcuts = false
 
     init(state: AppState, reader: ScreenTranslation) {
         self.state = state; self.reader = reader; self.selection = reader.selectionSource
@@ -30,7 +29,7 @@ struct ScreenTranslationView: View {
                     TranslationLanguagePicker(target: $target, allowOriginal: false)
                     Toggle(l("Follow changes", "持续翻译画面变化"), isOn: $continuous)
                     Toggle(l("Show translations over the screen", "将译文覆盖到原文位置"), isOn: $reader.showOverlay)
-                        .onChange(of: reader.showOverlay) { _, show in if !show { reader.hideOverlay() } }
+                        .onChange(of: reader.showOverlay) { _, _ in reader.syncOverlayVisibility() }
                 }
                 .disabled(reader.busy)
                 if !reader.busy && !reader.status.isEmpty {
@@ -62,10 +61,7 @@ struct ScreenTranslationView: View {
                         }.disabled(reader.busy)
                         .help(l("Translate the current selection", "翻译当前选区"))
                     }
-                    Toggle(l("Use global shortcuts", "启用全局快捷键"), isOn: $shortcuts)
-                        .onChange(of: shortcuts) { _, _ in NotificationCenter.default.post(name: ScreenShortcuts.didChange, object: nil) }
-                } footer: { SettingsFooter(l("⌃⌥R selects a region. ⌃⌥F translates the display under the pointer. ⌃⌥T translates selected text.",
-                                    "⌃⌥R 框选翻译，⌃⌥F 翻译指针所在的显示器，⌃⌥T 翻译选中文字。")) }
+                } footer: { SettingsFooter(l("Change the global shortcuts in Translate.", "可在「翻译」页更改全局快捷键。")) }
                 if !reader.lines.isEmpty {
                     Section {
                         ForEach(reader.lines) { line in

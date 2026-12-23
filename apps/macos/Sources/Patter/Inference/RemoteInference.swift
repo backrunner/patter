@@ -51,7 +51,8 @@ final class RoutedInferenceWorker {
                                 separator3: ModelLibrary.selectedSeparator3(in: root),
                                 voiceprint: ModelLibrary.selectedVoiceprint(in: root))
     }
-    func run(samples: [Float], target: String?, alternateTarget: String? = nil, nativeLanguage: String? = nil, allowNativeCaptions: Bool? = nil,
+    func run(samples: [Float], pcm16Base64: String? = nil, streamPartials: Bool = true,
+             target: String?, alternateTarget: String? = nil, nativeLanguage: String? = nil, allowNativeCaptions: Bool? = nil,
              sourceID: String? = nil, cacheScope: String? = nil, isDraft: Bool = false, route override: InferenceRoute? = nil,
              original: ((InferenceResult) -> Void)? = nil, completion: @escaping (Result<InferenceResult, Error>) -> Void) {
         let selected = override ?? route
@@ -84,8 +85,9 @@ final class RoutedInferenceWorker {
                         result = try await remote.transcribe(samples, sourceID: sourceID)
                     } else {
                         let combined = selected.mt == nil
+                        let encodedPCM = pcm16Base64 ?? InferencePCM.encode(samples).base64EncodedString()
                         let input = LocalInferenceInput(
-                            pcm16Base64: InferencePCM.encode(samples).base64EncodedString(),
+                            pcm16Base64: encodedPCM,
                             targetLanguage: combined ? target : nil,
                             alternateTargetLanguage: combined ? validAlternate : nil,
                             nativeLanguage: (effectiveNative.isEmpty || nativeCoveredByBidirectional) ? nil : effectiveNative,
@@ -94,9 +96,13 @@ final class RoutedInferenceWorker {
                             cacheScope: cacheScope,
                             isDraft: isDraft,
                             skipLanguages: understood,
+                            streamPartials: streamPartials ? nil : false,
                             cohere: usesCohere ? .preferences() : nil
                         )
                         result = try await pool.perform(input, owner: owner, setup: model, original: combined ? original : nil)
+                        if !isDraft {
+                            Self.recordLocal(result, setup: model, audioSeconds: Double(encodedPCM.utf8.count / 4 * 3) / 32_000)
+                        }
                         if combined {
                             try Task.checkCancellation()
                             completion(.success(result))
@@ -170,13 +176,15 @@ final class RoutedInferenceWorker {
                                             turns[index].displayUnderstood(in: turnDestination)
                                         } else {
                                             turns[index].translation = try await translate(turn.text, to: turnTarget, speech: speech,
-                                                                                         understood: effectiveUnderstood, endpoint: selected.mt)
+                                                                                         understood: effectiveUnderstood, isDraft: isDraft,
+                                                                                         endpoint: selected.mt)
                                         }
                                     }
                                 } else {
                                     let resolvedTarget = Self.resolveTarget(for: result, target: target, alternateTarget: validAlternate)
                                     result.translation = try await translate(text, to: resolvedTarget, speech: result,
-                                                                             understood: effectiveUnderstood, endpoint: selected.mt)
+                                                                             understood: effectiveUnderstood, isDraft: isDraft,
+                                                                             endpoint: selected.mt)
                                 }
                             } catch { result.translationError = error.localizedDescription }
                         }
@@ -199,13 +207,23 @@ final class RoutedInferenceWorker {
         }
         return target
     }
-    private func translate(_ text:String, to target:String, speech:InferenceResult, understood:[String], endpoint:RemoteEndpoint?) async throws -> String? {
+    private func translate(_ text:String, to target:String, speech:InferenceResult, understood:[String], isDraft: Bool = false, endpoint:RemoteEndpoint?) async throws -> String? {
         let required = Self.hasUnfamiliarSpeech(speech, target: target, understood: understood)
         if let endpoint { return try await endpoint.translate(text, to:target, requiresTranslation: required) }
-        let response = try await pool.perform(.init(targetLanguage: target, text: text, sourceLanguage: speech.language,
+        let response = try await pool.perform(.init(targetLanguage: target, isDraft: isDraft ? true : nil, text: text,
+                                                    sourceLanguage: speech.language,
                                                     requiresTranslation: required), owner: owner, setup: model)
         if let error = response.translationError { throw PatterError(error) }
+        if !isDraft, let translation = response.translation {
+            UsageLedger.shared.record(provider: "", model: model.translationName, usage: TokenUsage(source: [text], output: [translation]))
+        }
         return response.translation
+    }
+    private static func recordLocal(_ result: InferenceResult, setup: LocalModelSetup, audioSeconds: Double) {
+        if audioSeconds > 0 { UsageLedger.shared.record(provider: "", model: setup.asr.lastPathComponent, audioSeconds: audioSeconds) }
+        if let text = result.text, let translation = result.translation, translation != text {
+            UsageLedger.shared.record(provider: "", model: setup.translationName, usage: TokenUsage(source: [text], output: [translation]))
+        }
     }
     func stop() {
         lock.withLock {
@@ -309,90 +327,64 @@ actor TextTranslationService {
         let id: UUID
         let text: String
         let target: String
-        let endpoint: RemoteEndpoint?
+        let language: String?
         let model: LocalModelSetup
         let continuation: CheckedContinuation<String, Error>
     }
     private var pending = [Job]()
+    private var cancelledIDs = Set<UUID>()
     private var current: UUID?
     private var work: Task<Void,Never>?
 
     func translateBatch(_ texts: [String], to target: String, source: String? = nil,
                         snapshot: TextTranslationRoute? = nil) async throws -> [String] {
         guard !texts.isEmpty else { return [] }
-        guard !target.isEmpty, target.count <= 64, !target.contains(where: \.isNewline),
+        guard !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, target.count <= 64, !target.contains(where: \.isNewline),
               texts.allSatisfy({ $0.utf8.count <= 65_536 }) else {
             throw PatterError(l("Invalid text or target language.", "文本或目标语言无效。"))
         }
         try Task.checkCancellation()
         let route = try snapshot ?? TextTranslationRoute.selected(source: source)
-        if route.endpoint != nil || texts.count == 1 {
+        if let endpoint = route.endpoint { return try await endpoint.translateBatch(texts, to: target) }
+        if texts.count == 1 {
             var results = [String]()
             results.reserveCapacity(texts.count)
             for item in texts {
                 if item.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    results.append("")
+                    results.append(item)
                 } else {
                     results.append(try await translate(item, to: target, source: source, snapshot: route))
                 }
             }
             return results
         }
-        let targetSpec = TranslationTarget(target)
-        var outputs = [String](repeating: "", count: texts.count)
-        var pendingIndices = [Int]()
-        var pendingTexts = [String]()
-        for (idx, item) in texts.enumerated() {
-            if item.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            if let written = targetSpec.chineseOriginal(item) {
-                outputs[idx] = written
-            } else {
-                pendingIndices.append(idx)
-                pendingTexts.append(item)
-            }
-        }
-        // Submit in micro-batches (<= 8 blocks and <= 32 KiB per worker request) so live captions
-        // can still interleave while Hy-MT3 / Qwen3 decode runs in parallel on GPU.
-        var cursor = 0
-        while cursor < pendingTexts.count {
-            try Task.checkCancellation()
-            var end = cursor + 1
-            var batchBytes = pendingTexts[cursor].utf8.count
-            while end < pendingTexts.count && (end - cursor) < 8 {
-                let nextBytes = pendingTexts[end].utf8.count
-                if batchBytes + nextBytes > 32_768 { break }
-                batchBytes += nextBytes
-                end += 1
-            }
-            let slice = Array(pendingTexts[cursor..<end])
-            let reply = try await LocalInferencePool.shared.perform(
-                .init(targetLanguage: target, texts: slice),
-                owner: nil,
-                setup: route.model
-            )
-            if let error = reply.translationError { throw PatterError(error) }
-            guard let batch = reply.translations, batch.count == slice.count else {
-                throw PatterError(l("Missing translation.", "缺少译文。"))
-            }
-            for offset in 0..<slice.count {
-                outputs[pendingIndices[cursor + offset]] = batch[offset]
-            }
-            cursor = end
-        }
-        return outputs
+        return try await translateLocally(texts, target: target, model: route.model)
     }
 
     func translate(_ text: String, to target: String, source: String? = nil,
-                   snapshot: TextTranslationRoute? = nil) async throws -> String {
-        guard !text.isEmpty, !target.isEmpty, target.count <= 64, !target.contains(where:\.isNewline), text.utf8.count <= 65_536 else { throw PatterError(l("Invalid text or target language.", "文本或目标语言无效。")) }
+                   from language: String? = nil, snapshot: TextTranslationRoute? = nil,
+                   onPartial: ((String) -> Void)? = nil) async throws -> String {
+        guard !text.isEmpty, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, target.count <= 64, !target.contains(where:\.isNewline), text.utf8.count <= 65_536 else { throw PatterError(l("Invalid text or target language.", "文本或目标语言无效。")) }
         try Task.checkCancellation()
-        if let written = TranslationTarget(target).chineseOriginal(text) { return written }
-        guard pending.count < 32 else { throw PatterError(l("Translation queue is full.", "翻译队列已满。")) }
+        if language == nil, let written = TranslationTarget(target).chineseOriginal(text) { return written }
         let route = try snapshot ?? TextTranslationRoute.selected(source: source)
+        // An endpoint limits its own parallel requests. The queue below only protects the local model.
+        if let endpoint = route.endpoint {
+            let blocks = Self.paragraphs(text)
+            if blocks.count > 1 {
+                return try await endpoint.translateBatch(blocks, to: target, from: language, requiresTranslation: language != nil).joined()
+            }
+            return try await endpoint.translate(text, to: target, from: language, requiresTranslation: language != nil, queued: true, onPartial: onPartial)
+        }
+        guard pending.count < 32 else { throw PatterError(l("Translation queue is full.", "翻译队列已满。")) }
         let id = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                pending.append(Job(id:id, text:text, target:target, endpoint:route.endpoint, model:route.model, continuation:continuation))
+                if cancelledIDs.remove(id) != nil {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                pending.append(Job(id:id, text:text, target:target, language:language, model:route.model, continuation:continuation))
                 pump()
             }
         } onCancel: { Task { await self.cancel(id) } }
@@ -402,6 +394,9 @@ actor TextTranslationService {
             pending.remove(at:index).continuation.resume(throwing:CancellationError())
         } else if current == id {
             work?.cancel()
+        } else {
+            if cancelledIDs.count >= 256 { cancelledIDs.removeAll(keepingCapacity: true) }
+            cancelledIDs.insert(id)
         }
     }
     private func pump() {
@@ -411,11 +406,7 @@ actor TextTranslationService {
         current = job.id
         work = Task {
             do {
-                let value: String
-                if let endpoint = job.endpoint { value = try await endpoint.translate(job.text, to:job.target) }
-                else {
-                    value = try await translateLocally(job)
-                }
+                let value = try await translateLocally([job.text], target: job.target, language: job.language, model: job.model)[0]
                 try Task.checkCancellation()
                 job.continuation.resume(returning:value)
             } catch {
@@ -428,59 +419,98 @@ actor TextTranslationService {
     }
     /// Yield the shared model slot between micro-batches of long documents so waiting
     /// captions can begin before the remainder of a page or OCR region.
-    private func translateLocally(_ job: Job) async throws -> String {
-        var rest = job.text[...]
-        var segments = [(leadingWhitespace: String, source: String)]()
-        var trailingWhitespace = ""
-        while !rest.isEmpty {
-            let whitespace = rest.prefix(while: \.isWhitespace)
-            rest = rest[whitespace.endIndex...]
-            guard !rest.isEmpty else {
-                trailingWhitespace = String(whitespace)
-                break
+    private func translateLocally(_ texts: [String], target: String, language: String? = nil, model: LocalModelSetup) async throws -> [String] {
+        try await Self.translateBlocks(texts, target: target, language: language) { input in
+            let reply = try await LocalInferencePool.shared.perform(input, owner: nil, setup: model)
+            let source = input.texts ?? [input.text ?? ""], output = reply.translations ?? [reply.translation].compactMap { $0 }
+            if !output.isEmpty, output != source {
+                UsageLedger.shared.record(provider: "", model: model.translationName, usage: TokenUsage(source: source, output: output))
             }
-            let prefix = rest.prefix(384)
-            var end = prefix.endIndex
-            if let newline = prefix.firstIndex(where: \.isNewline) {
-                end = newline
-            } else if end < rest.endIndex {
-                let latterHalf = prefix.dropFirst(prefix.count / 2)
-                if let boundary = latterHalf.lastIndex(where: { $0.isWhitespace || ".?!。！？".contains($0) }) {
-                    end = rest.index(after: boundary)
-                }
-            }
-            while end > rest.startIndex, rest[rest.index(before: end)].isWhitespace {
-                end = rest.index(before: end)
-            }
-            segments.append((String(whitespace), String(rest[..<end])))
-            rest = rest[end...]
+            return reply
         }
-        guard !segments.isEmpty else { return trailingWhitespace }
-        var output = ""
+    }
+
+    /// A long document becomes blocks that translate in parallel. Joining them restores every line break.
+    static func paragraphs(_ text: String, limit: Int = TranslationBatch.maxCharacters) -> [String] {
+        guard text.count > limit else { return [text] }
+        var blocks: [String] = [], current = ""
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated().map({ $0.offset == 0 ? String($0.element) : "\n" + $0.element }) {
+            if !current.isEmpty, current.count + line.count > limit { blocks.append(current); current = "" }
+            current += line
+        }
+        if !current.isEmpty { blocks.append(current) }
+        return blocks
+    }
+
+    // Use the same boundaries for a single selection and a page of OCR blocks.
+    // Keep whitespace outside the model and return each translation to its original block.
+    static func translateBlocks(_ texts: [String], target: String, language: String? = nil,
+                                perform: (LocalInferenceInput) async throws -> InferenceResult) async throws -> [String] {
+        let destination = TranslationTarget(target)
+        var outputs = [String](repeating: "", count: texts.count)
+        var tails = outputs
+        var segments = [(index: Int, leadingWhitespace: String, source: String)]()
+        for (index, text) in texts.enumerated() {
+            try Task.checkCancellation()
+            if language == nil, let written = destination.chineseOriginal(text) {
+                outputs[index] = written
+                continue
+            }
+            var rest = text[...]
+            while !rest.isEmpty {
+                let whitespace = rest.prefix(while: \.isWhitespace)
+                rest = rest[whitespace.endIndex...]
+                guard !rest.isEmpty else {
+                    tails[index] = String(whitespace)
+                    break
+                }
+                let prefix = rest.prefix(384)
+                var end = prefix.endIndex
+                if let newline = prefix.firstIndex(where: \.isNewline) {
+                    end = newline
+                } else if end < rest.endIndex {
+                    let latterHalf = prefix.dropFirst(prefix.count / 2)
+                    if let boundary = latterHalf.lastIndex(where: { $0.isWhitespace || ".?!。！？".contains($0) }) {
+                        end = rest.index(after: boundary)
+                    }
+                }
+                while end > rest.startIndex, rest[rest.index(before: end)].isWhitespace {
+                    end = rest.index(before: end)
+                }
+                segments.append((index, String(whitespace), String(rest[..<end])))
+                rest = rest[end...]
+            }
+        }
+
         var cursor = 0
         while cursor < segments.count {
             try Task.checkCancellation()
-            let end = min(cursor + 8, segments.count)
+            var end = cursor + 1
+            var bytes = segments[cursor].source.utf8.count
+            while end < segments.count && end - cursor < 8 {
+                bytes += segments[end].source.utf8.count
+                if bytes > 32_768 { break }
+                end += 1
+            }
             let slice = segments[cursor..<end]
-            if slice.count == 1, let only = slice.first {
-                let reply = try await LocalInferencePool.shared.perform(.init(targetLanguage: job.target, text: only.source), owner: nil, setup: job.model)
-                if let error = reply.translationError { throw PatterError(error) }
-                guard let result = reply.translation ?? reply.text else { throw PatterError(l("Missing translation.", "缺少译文。")) }
-                output += only.leadingWhitespace + result
-            } else {
-                let sources = slice.map(\.source)
-                let reply = try await LocalInferencePool.shared.perform(.init(targetLanguage: job.target, texts: sources), owner: nil, setup: job.model)
-                if let error = reply.translationError { throw PatterError(error) }
-                guard let results = reply.translations, results.count == sources.count else {
-                    throw PatterError(l("Missing translation.", "缺少译文。"))
-                }
-                for (segment, translated) in zip(slice, results) {
-                    output += segment.leadingWhitespace + translated
-                }
+            var input = slice.count == 1
+                ? LocalInferenceInput(targetLanguage: target, text: segments[cursor].source)
+                : LocalInferenceInput(targetLanguage: target, texts: slice.map(\.source))
+            if let language { input.sourceLanguage = language; input.requiresTranslation = true }
+            let reply = try await perform(input)
+            try Task.checkCancellation()
+            if let error = reply.translationError { throw PatterError(error) }
+            let results = slice.count == 1 ? (reply.translation ?? reply.text).map { [$0] } : reply.translations
+            guard let results, results.count == slice.count,
+                  results.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+                throw PatterError(l("Missing translation.", "缺少译文。"))
+            }
+            for (segment, translated) in zip(slice, results) {
+                outputs[segment.index] += segment.leadingWhitespace + translated
             }
             cursor = end
         }
-        return output + trailingWhitespace
+        for index in outputs.indices { outputs[index] += tails[index] }
+        return outputs
     }
-
 }

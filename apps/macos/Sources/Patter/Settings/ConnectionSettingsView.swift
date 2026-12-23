@@ -34,10 +34,13 @@ private struct InferenceDevicesSection: View {
             }
             ForEach(config.devices) { device in
                 LabeledContent {
-                    Button(l("Forget", "移除")) { forget(device) }.disabled(state.running)
+                    HStack(spacing: 8) {
+                        if device.exposure == .thirdParty { StatusBadge(text: l("Leaves this Mac", "数据离开本机"), tint: .orange) }
+                        Button(l("Forget", "移除")) { forget(device) }.disabled(state.running)
+                    }
                 } label: {
                     SettingsLabel(title: device.name, detail: capabilities(device),
-                                  icon: device.pin == nil ? "server.rack" : "desktopcomputer")
+                                  icon: device.pin != nil ? "desktopcomputer" : device.exposure == .thirdParty ? "cloud" : "server.rack")
                 }
             }
             HStack {
@@ -46,7 +49,11 @@ private struct InferenceDevicesSection: View {
             }
             if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red).textSelection(.enabled) }
         } header: { Text(l("Inference devices", "推理设备")) }
-        .sheet(isPresented: $adding) { RemoteConnectionSheet { profile in change { $0.devices.append(profile) } } }
+        .sheet(isPresented: $adding) {
+            RemoteConnectionSheet { profile, translates in
+                change { $0.devices.append(profile); if translates { $0.stages.mt = profile.id } }
+            }
+        }
 
         if !config.devices.isEmpty {
             Section {
@@ -69,6 +76,15 @@ private struct InferenceDevicesSection: View {
                         }
                     }
                 }
+                if let text = outside(\.mt) {
+                    Label(l("Selections, typed text, web pages, screen text and caption text are sent to \(text). Its privacy policy applies, and it may charge for tokens.",
+                            "选中、输入、网页、屏幕及字幕中的文字会发送至 \(text)，适用其隐私政策，并可能按用量收费。"), systemImage: "arrow.up.forward.circle")
+                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+                if let audio = outside(\.asr) {
+                    Label(l("Recorded audio is sent to \(audio).", "采集的音频会发送至 \(audio)。"), systemImage: "arrow.up.forward.circle")
+                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
             } header: { Text(l("Where to run", "运行位置")) }
               footer: {
                 if state.running { RunningNotice() }
@@ -82,6 +98,11 @@ private struct InferenceDevicesSection: View {
         let roles = [device.asrModel.isEmpty ? nil : l("Transcription", "听写"),
                      device.mtModel.isEmpty ? nil : l("Translation", "翻译")].compactMap { $0 }
         return (roles + [device.baseURL.host ?? ""]).filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// The outside service this stage uses, if any.
+    private func outside(_ key: KeyPath<StageLocations, UUID?>) -> String? {
+        config.devices.first { $0.id == locations[keyPath: key] && $0.exposure == .thirdParty }.flatMap { $0.baseURL.host }
     }
 
     private func placement(_ title: String, key: WritableKeyPath<StageLocations, UUID?>) -> some View {
@@ -99,6 +120,7 @@ private struct InferenceDevicesSection: View {
     private func forget(_ device: RemoteProfile) {
         do {
             try RemoteCredentials.set("", id: device.id)
+            RemoteEndpoint.forget(device.id)
             change { c in
                 c.devices.removeAll { $0.id == device.id }
                 func clear(_ loc: inout StageLocations) {
@@ -207,7 +229,7 @@ private struct ChromeExtensionSection: View {
                 enabled = BrowserIntegration.enabled
             })) {
                 SettingsLabel(title: l("Connect Chrome extension", "连接 Chrome 扩展"),
-                              detail: l("Caption a tab's audio and translate web pages from Chrome's toolbar.", "从 Chrome 工具栏为标签页加字幕或翻译网页。"),
+                              detail: l("Translate pages and selections, and caption tab audio, with the model Patter already uses.", "用 Patter 已加载的模型翻译网页和选中文字，并为标签页音频生成字幕。"),
                               icon: "puzzlepiece.extension")
             }
             if enabled {

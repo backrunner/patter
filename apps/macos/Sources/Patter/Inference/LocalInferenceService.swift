@@ -31,6 +31,13 @@ private enum LocalServiceSocket {
         guard SecRequirementCreateWithString("cdhash H\"\(hex)\"" as CFString, flags, &requirement) == errSecSuccess else { return nil }
         return requirement
     }()
+
+    // Kernel-generated 32-byte `audit_token_t` embeds `pidversion`, which XNU increments on every
+    // process incarnation and cannot be forged by user space. Caching verified tokens avoids
+    // 6-25 ms of repeated Security.framework Mach/disk IPC on every 360 ms live draft.
+    private static let authCacheLock = NSLock()
+    private static var verifiedTokens: [Data: String] = [:]
+
     static func checkDirectory() throws {
         if mkdir(directory, 0o700) != 0 && errno != EEXIST { throw posix() }
         var info = stat()
@@ -42,6 +49,8 @@ private enum LocalServiceSocket {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw posix() }
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout.size(ofValue: noSigPipe)))
         return fd
     }
     static func address<T>(_ operation: (UnsafePointer<sockaddr>, socklen_t) -> T) -> T {
@@ -62,10 +71,18 @@ private enum LocalServiceSocket {
               getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
               length == MemoryLayout.size(ofValue: token), let requirement else { throw POSIXError(.EACCES) }
         let data = withUnsafeBytes(of: token) { Data($0) }
+        if let cached = authCacheLock.withLock({ verifiedTokens[data] }) {
+            return cached
+        }
         var guest: SecCode?
         guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit as String: data] as CFDictionary, flags, &guest) == errSecSuccess,
               let guest, SecCodeCheckValidity(guest, flags, requirement) == errSecSuccess else { throw POSIXError(.EACCES) }
-        return SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
+        let peerID = SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
+        authCacheLock.withLock {
+            if verifiedTokens.count >= 64 { verifiedTokens.removeAll(keepingCapacity: true) }
+            verifiedTokens[data] = peerID
+        }
+        return peerID
     }
     static func send<T: Encodable>(_ value: T, fd: Int32) throws {
         try LengthPrefixedJSON.write(try JSONEncoder().encode(value), to: fd, limit: 2 << 20)
@@ -153,6 +170,9 @@ private final class LocalSourceLease: @unchecked Sendable {
             } catch { call.close(); throw error }
         }
     }
+    func invalidate() {
+        setup.withLock { call.close() }
+    }
     func release() {
         call.cancel()
         setup.withLock { call.close() }
@@ -196,22 +216,46 @@ final class SharedInferenceClient: @unchecked Sendable {
             return try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let result = Result<InferenceResult, Error> {
-                        try lease?.ensure()
-                        let fd = try call.connect()
-                        defer { call.close() }
                         let request = LocalServiceRequest(input: input, asr: setup.asr, mt: setup.mt, draftMT: setup.draftMT,
                                                           diarizer: setup.diarizer,
                                                           vad: setup.vad, separator: setup.separator,
                                                           separator3: setup.separator3, voiceprint: setup.voiceprint,
                                                           original: original != nil)
-                        try LocalServiceSocket.send(LocalServiceFrame(owner: owner, request: request), fd: fd)
-                        while let data = try LengthPrefixedJSON.read(from: fd, limit: 1 << 20) {
+                        let frame = LocalServiceFrame(owner: owner, request: request)
+                        for attempt in 0..<2 {
                             try call.checkCancellation()
-                            let reply = try JSONDecoder().decode(InferenceResult.self, from: data)
-                            if let issue = reply.error { throw PatterError(issue) }
-                            if reply.stage == "asr_partial" || reply.stage == "original" || reply.stage == "partial" { original?(reply) } else { return reply }
+                            try lease?.ensure()
+                            let fd = try call.connect()
+                            var sawReply = false
+                            do {
+                                defer { call.close() }
+                                try LocalServiceSocket.send(frame, fd: fd)
+                                while let data = try LengthPrefixedJSON.read(from: fd, limit: 1 << 20) {
+                                    sawReply = true
+                                    try call.checkCancellation()
+                                    let reply = try JSONDecoder().decode(InferenceResult.self, from: data)
+                                    if let issue = reply.error { throw PatterError(issue) }
+                                    if reply.stage == "asr_partial" || reply.stage == "original" || reply.stage == "partial" {
+                                        original?(reply)
+                                    } else {
+                                        return reply
+                                    }
+                                }
+                            } catch {
+                                try call.checkCancellation()
+                                if attempt == 0 && !sawReply {
+                                    lease?.invalidate()
+                                    continue
+                                }
+                                throw error
+                            }
+                            try call.checkCancellation()
+                            if attempt == 0 && !sawReply {
+                                lease?.invalidate()
+                                continue
+                            }
+                            break
                         }
-                        try call.checkCancellation()
                         throw PatterError(l("The local inference service disconnected.", "本机推理服务已断开。"))
                     }
                     continuation.resume(with: result)
@@ -247,12 +291,24 @@ final class LocalInferenceService: @unchecked Sendable {
             if ready < 0 && errno == EINTR { continue }
             guard ready >= 0 else { throw LocalServiceSocket.posix() }
             if ready == 0 {
-                if lock.withLock({ connections == 0 && DispatchTime.now().uptimeNanoseconds - lastWork > 30_000_000_000 }) { return }
-                continue
+                let shouldExit = lock.withLock {
+                    connections == 0 && owners.isEmpty && DispatchTime.now().uptimeNanoseconds - lastWork > 30_000_000_000
+                }
+                if shouldExit {
+                    // Unlink first so incoming clients launch a successor, then drain any
+                    // client that connected into our backlog just before unlink.
+                    unlink(LocalServiceSocket.path)
+                    var check = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+                    if poll(&check, 1, 0) <= 0 { return }
+                } else {
+                    continue
+                }
             }
             let fd = accept(listener, nil, nil)
             guard fd >= 0 else { continue }
             _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout.size(ofValue: noSigPipe)))
             let allowed = lock.withLock {
                 guard connections < 64 else { return false }
                 connections += 1; return true
@@ -319,26 +375,39 @@ final class LocalInferenceService: @unchecked Sendable {
                     break
                 }
             }
+        } catch let error as POSIXError where error.code == .ENOTCONN {
+            // Close without writing an error frame so SharedInferenceClient sees sawReply == false,
+            // invalidates its stale LocalSourceLease, and transparently reconnects on attempt == 1.
         } catch { try? LocalServiceSocket.send(InferenceResult(id: "", error: error.localizedDescription), fd: fd) }
         return false
     }
     private func holdSource(_ key: String, fd: Int32) throws {
         let owner = UUID()
-        try lock.withLock {
-            guard owners[key] == nil else { throw POSIXError(.EALREADY) }
+        let staleMonitor: DispatchSourceRead? = lock.withLock {
+            let stale = ownerMonitors.removeValue(forKey: key)
             pool.retain(owner: owner)
             owners[key] = owner
+            return stale
         }
+        staleMonitor?.cancel()
         do { try LocalServiceSocket.send(InferenceResult(id: "", stage: "leased"), fd: fd) }
         catch {
-            _ = lock.withLock { owners.removeValue(forKey: key) }
+            lock.withLock {
+                if owners[key] == owner { owners.removeValue(forKey: key) }
+            }
             pool.release(owner: owner)
             throw error
         }
         let monitor = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global(qos: .userInitiated))
         monitor.setEventHandler { [self] in
-            let current = lock.withLock { owners.removeValue(forKey: key); return ownerMonitors.removeValue(forKey: key) }
-            current?.cancel()
+            let current: DispatchSourceRead? = lock.withLock {
+                if owners[key] == owner {
+                    owners.removeValue(forKey: key)
+                    return ownerMonitors.removeValue(forKey: key)
+                }
+                return nil
+            }
+            (current ?? monitor).cancel()
         }
         monitor.setCancelHandler { [self] in pool.release(owner: owner); finishedConnection(fd) }
         lock.withLock { ownerMonitors[key] = monitor }

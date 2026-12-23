@@ -10,15 +10,17 @@ private final class InputHALResources {
     var started = false
     var listeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
 
-    func release(on queue: DispatchQueue, watchQueue: DispatchQueue) {
+    func release(on queue: DispatchQueue, watchQueue: DispatchQueue, retries: Int = 0) {
         for (object, key, listener) in listeners {
             var key = key
             AudioObjectRemovePropertyListenerBlock(object, &key, watchQueue, listener)
         }
         listeners.removeAll()
         if started, deviceID != 0 {
-            AudioDeviceStop(deviceID, ioProc)
-            started = false
+            let status = AudioDeviceStop(deviceID, ioProc)
+            if status == noErr || status == kAudioHardwareBadObjectError || status == kAudioHardwareBadDeviceError {
+                started = false
+            }
         }
         if let ioProc, deviceID != 0 {
             let status = AudioDeviceDestroyIOProcID(deviceID, ioProc)
@@ -30,8 +32,10 @@ private final class InputHALResources {
             PatterRingDestroy(ring)
             self.ring = nil
         }
-        if ioProc != nil {
-            queue.asyncAfter(deadline: .now() + 5) { self.release(on: queue, watchQueue: watchQueue) }
+        if ioProc != nil && retries < 12 {
+            queue.asyncAfter(deadline: .now() + 5) {
+                self.release(on: queue, watchQueue: watchQueue, retries: retries + 1)
+            }
         }
     }
 }
@@ -49,6 +53,9 @@ public final class AudioInputDeviceCapture: @unchecked Sendable {
     private var invalidation: AudioCaptureError?
     private let cancellation: CaptureCancellation
     private let stereo: Bool
+    private var timer: DispatchSourceTimer?
+    private var lastReadNS: UInt64?
+    private var watchdog = CaptureWatchdog()
 
     public var failure: AudioCaptureError? { lock.withLock { invalidation } }
     public var isActive: Bool { lock.withLock { hardware?.started == true } }
@@ -85,7 +92,9 @@ public final class AudioInputDeviceCapture: @unchecked Sendable {
                 box.set(granted)
                 semaphore.signal()
             }
-            semaphore.wait()
+            while semaphore.wait(timeout: .now() + .milliseconds(50)) == .timedOut {
+                try cancellation.check()
+            }
             try cancellation.check()
             guard box.get() else {
                 throw AudioCaptureError.permission(captureText("Microphone access", "麦克风访问"), kAudioDevicePermissionsError)
@@ -95,16 +104,48 @@ public final class AudioInputDeviceCapture: @unchecked Sendable {
         }
     }
 
-    private func inputFormat(of deviceID: AudioObjectID) throws -> AudioStreamBasicDescription {
-        let format = try scopedProperty(deviceID, kAudioDevicePropertyStreamFormat,
-                                        scope: kAudioDevicePropertyScopeInput,
-                                        initial: AudioStreamBasicDescription())
+    private static func isValidFloat32StreamFormat(_ format: AudioStreamBasicDescription, expectedRate: Double? = nil) -> Bool {
         guard format.mFormatID == kAudioFormatLinearPCM,
               format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
               format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0,
               format.mBitsPerChannel == 32,
+              format.mChannelsPerFrame > 0 && format.mChannelsPerFrame <= 256,
               (8000...384000).contains(format.mSampleRate) else {
+            return false
+        }
+        let expectedBytes: UInt32 = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0)
+            ? 4
+            : 4 * format.mChannelsPerFrame
+        guard format.mBytesPerFrame == expectedBytes else { return false }
+        if let expectedRate, abs(format.mSampleRate - expectedRate) >= 0.5 { return false }
+        return true
+    }
+
+    private func inputFormat(of deviceID: AudioObjectID) throws -> AudioStreamBasicDescription {
+        let format = try scopedProperty(deviceID, kAudioDevicePropertyStreamFormat,
+                                        scope: kAudioDevicePropertyScopeInput,
+                                        initial: AudioStreamBasicDescription())
+        guard Self.isValidFloat32StreamFormat(format) else {
             throw AudioCaptureError.unsupportedFormat
+        }
+        var streamsKey = scopedAddress(kAudioDevicePropertyStreams, scope: kAudioDevicePropertyScopeInput)
+        var size: UInt32 = 0
+        if AudioObjectHasProperty(deviceID, &streamsKey),
+           AudioObjectGetPropertyDataSize(deviceID, &streamsKey, 0, nil, &size) == noErr,
+           size >= UInt32(MemoryLayout<AudioStreamID>.size) {
+            var streamIDs = [AudioStreamID](repeating: 0, count: Int(size) / MemoryLayout<AudioStreamID>.size)
+            let status = streamIDs.withUnsafeMutableBytes {
+                AudioObjectGetPropertyData(deviceID, &streamsKey, 0, nil, &size, $0.baseAddress!)
+            }
+            if status == noErr {
+                for streamID in streamIDs.prefix(Int(size) / MemoryLayout<AudioStreamID>.size) where streamID != 0 {
+                    if let streamFormat = try? property(streamID, kAudioStreamPropertyVirtualFormat,
+                                                        initial: AudioStreamBasicDescription()),
+                       !Self.isValidFloat32StreamFormat(streamFormat, expectedRate: format.mSampleRate) {
+                        throw AudioCaptureError.unsupportedFormat
+                    }
+                }
+            }
         }
         return format
     }
@@ -128,6 +169,8 @@ public final class AudioInputDeviceCapture: @unchecked Sendable {
 
         try checked(PatterInstallInputIOProc(device.deviceID, storage, &hardware.ioProc),
                     "Registering the input audio callback", "注册音频输入回调")
+        try observe(hardware, AudioObjectID(kAudioObjectSystemObject),
+                    kAudioHardwarePropertyServiceRestarted, scope: kAudioObjectPropertyScopeGlobal)
         try observe(hardware, device.deviceID, kAudioDevicePropertyDeviceIsAlive, scope: kAudioObjectPropertyScopeGlobal)
         try observe(hardware, device.deviceID, kAudioDevicePropertyNominalSampleRate, scope: kAudioObjectPropertyScopeGlobal)
         try observe(hardware, device.deviceID, kAudioDevicePropertyStreamFormat, scope: kAudioDevicePropertyScopeInput)
@@ -138,11 +181,17 @@ public final class AudioInputDeviceCapture: @unchecked Sendable {
         hardware.started = true
         try cancellation.check()
         try AudioInputCatalog.validate(device)
+        let timer = DispatchSource.makeTimerSource(queue: validationQueue)
+        timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
+        timer.setEventHandler { [weak self] in self?.checkDelivery() }
+        self.timer = timer
+        timer.resume()
     }
 
     private func observe(_ hardware: InputHALResources, _ object: AudioObjectID,
                          _ selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope) throws {
         var key = scopedAddress(selector, scope: scope)
+        guard AudioObjectHasProperty(object, &key) else { return }
         let validation = validationQueue
         let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             validation.async { [weak self] in self?.checkChange(selector) }
@@ -156,6 +205,9 @@ public final class AudioInputDeviceCapture: @unchecked Sendable {
         let active = lock.withLock { hardware?.started == true }
         guard active else { return }
         do {
+            if selector == kAudioHardwarePropertyServiceRestarted {
+                throw AudioCaptureError.formatChanged
+            }
             try AudioInputCatalog.validate(device)
             if selector == kAudioDevicePropertyNominalSampleRate || selector == kAudioDevicePropertyStreamFormat {
                 let updated = try inputFormat(of: device.deviceID)
@@ -163,6 +215,27 @@ public final class AudioInputDeviceCapture: @unchecked Sendable {
                 if stereo && AudioInputCatalog.inputChannelCount(of: device.deviceID) < 2 {
                     throw AudioCaptureError.formatChanged
                 }
+            }
+        } catch {
+            failed(error)
+        }
+    }
+
+    private func checkDelivery() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let recent: Bool? = lock.withLock {
+            if cancellation.isCancelled { teardown(); return nil }
+            guard let hardware, hardware.started, let ring = hardware.ring else { return nil }
+            let buffered = PatterRingHasData(ring) || PatterRingChannel(ring, 1).map { PatterRingHasData($0) } == true
+            return buffered || lastReadNS.map { now >= $0 && now - $0 < 2_000_000_000 } == true
+        }
+        guard let recent else { return }
+        if recent { _ = watchdog.stalled(at: now, outputRunning: true, receivedFrames: true); return }
+        do {
+            try AudioInputCatalog.validate(device)
+            let running = (try? property(device.deviceID, kAudioDevicePropertyDeviceIsRunning, initial: UInt32(0))) != 0
+            if watchdog.stalled(at: now, outputRunning: running, receivedFrames: false) {
+                throw AudioCaptureError.noCallbacks
             }
         } catch {
             failed(error)
@@ -197,6 +270,7 @@ public final class AudioInputDeviceCapture: @unchecked Sendable {
             }
             guard !samples.isEmpty else { return nil }
             if cancellation.isCancelled { teardown(); return nil }
+            lastReadNS = DispatchTime.now().uptimeNanoseconds
             return CapturedPCM(samples: samples, sampleRate: rate, hostTime: time, sampleStart: start, droppedFrames: gap)
         }
     }
@@ -213,6 +287,8 @@ public final class AudioInputDeviceCapture: @unchecked Sendable {
 
     private func teardown() {
         guard let hardware else { return }
+        timer?.cancel()
+        timer = nil
         if let ring = hardware.ring {
             for input in [ring, PatterRingChannel(ring, 1)].compactMap({ $0 }) {
                 PatterRingDiscard(input)

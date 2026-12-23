@@ -197,6 +197,11 @@ final class ScreenTranslationTests: XCTestCase {
         let still = try sampleImage(), moved = try sampleImage(x: 175)
         let failed = expectation(description: "Capture stopped when the selected area became private")
         var captures = 0, translations = 0
+        var published = [String?]()
+        let changes = reader.$lines.sink { lines in
+            if let line = lines.first { published.append(line.translation) }
+        }
+        defer { changes.cancel() }
         var positions = [CGFloat]()
         reader.run(repeatCapture: true, frame: nil, onProblem: { failed.fulfill() }, translate: { text in
             XCTAssertEqual(text, "Friday at the library.")
@@ -214,6 +219,7 @@ final class ScreenTranslationTests: XCTestCase {
         await fulfillment(of: [failed], timeout: 60)
         XCTAssertEqual(captures, 4)
         XCTAssertEqual(translations, 1)
+        XCTAssertEqual(published, [nil, "星期五在图书馆。", "星期五在图书馆。"])
         XCTAssertEqual(positions.count, 3)
         if positions.count == 3 { XCTAssertGreaterThan(positions[2], positions[0] + 0.1) }
         XCTAssertTrue(reader.lines.isEmpty)

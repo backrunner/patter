@@ -1,4 +1,5 @@
 import Accelerate
+import Darwin
 import Foundation
 import NaturalLanguage
 import PatterLanguageKit
@@ -60,6 +61,7 @@ struct LocalInferenceInput: Codable {
     var requiresTranslation: Bool?
     var id: String?
     var emitOriginal: Bool?
+    var streamPartials: Bool?
     var cohere: CohereTranscription?
 }
 
@@ -73,26 +75,44 @@ enum InferencePCM {
         samples.withUnsafeBufferPointer { ptr in
             vDSP_sve(ptr.baseAddress!, 1, &sum, vDSP_Length(count))
         }
+        var out = Data(count: count * MemoryLayout<Int16>.size)
         if sum.isFinite {
-            var scaled = [Float](repeating: 0, count: count)
             var scale: Float = 32768.0
             var low: Float = -32768.0
             var high: Float = 32767.0
-            var pcm = [Int16](repeating: 0, count: count)
-            samples.withUnsafeBufferPointer { src in
-                vDSP_vsmul(src.baseAddress!, 1, &scale, &scaled, 1, vDSP_Length(count))
-                vDSP_vclip(scaled, 1, &low, &high, &scaled, 1, vDSP_Length(count))
-                vDSP_vfixr16(scaled, 1, &pcm, 1, vDSP_Length(count))
+            let chunkCap = min(count, 4096)
+            var scratch = [Float](repeating: 0, count: chunkCap)
+            out.withUnsafeMutableBytes { rawOut in
+                let dstBase = rawOut.bindMemory(to: Int16.self).baseAddress!
+                samples.withUnsafeBufferPointer { src in
+                    let srcBase = src.baseAddress!
+                    scratch.withUnsafeMutableBufferPointer { tmp in
+                        let tmpBase = tmp.baseAddress!
+                        var offset = 0
+                        while offset < count {
+                            let n = min(chunkCap, count - offset)
+                            let len = vDSP_Length(n)
+                            vDSP_vsmul(srcBase.advanced(by: offset), 1, &scale, tmpBase, 1, len)
+                            vDSP_vclip(tmpBase, 1, &low, &high, tmpBase, 1, len)
+                            vDSP_vfixr16(tmpBase, 1, dstBase.advanced(by: offset), 1, len)
+                            offset += n
+                        }
+                    }
+                }
             }
-            return pcm.withUnsafeBytes { Data($0) }
+            return out
         }
-        let pcm = samples.map { value -> Int16 in
-            guard value.isFinite else { return 0 }
-            let bounded = max(-1, min(1, value))
-            let scaled = Int((bounded * 32768).rounded())
-            return Int16(clamping: scaled).littleEndian
+        out.withUnsafeMutableBytes { rawOut in
+            let dst = rawOut.bindMemory(to: Int16.self)
+            for i in 0..<count {
+                let value = samples[i]
+                guard value.isFinite else { dst[i] = 0; continue }
+                let bounded = max(-1, min(1, value))
+                let scaled = Int((bounded * 32768).rounded())
+                dst[i] = Int16(clamping: scaled).littleEndian
+            }
         }
-        return pcm.withUnsafeBytes { Data($0) }
+        return out
     }
 }
 
@@ -113,6 +133,9 @@ final class InferenceWorker {
         }
         usesCohere = CohereTranscription.isModel(asr)
         process = Process()
+        // The service can be launched from a background queue, but the user is
+        // waiting for the current segment, including first-use Metal compilation.
+        process.qualityOfService = .userInitiated
         process.executableURL = executable
         var arguments = ["--asr", asr.path]
         if let mt { arguments += ["--mt", mt.path] }
@@ -199,6 +222,16 @@ final class InferenceWorker {
     }
 
     func stop() {
-        if process.isRunning { process.terminate() }
+        try? input.close()
+        let child = process
+        if child.isRunning {
+            let pid = child.processIdentifier
+            child.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                if child.isRunning {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
+        }
     }
 }

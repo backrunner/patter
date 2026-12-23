@@ -18,9 +18,10 @@ final class FastVoxtralRunner: @unchecked Sendable {
     private struct EncoderLayer {
         let attnNormW: MLXArray
         let ffnNormW: MLXArray
-        let qvProj: Linear?   // fused [wq, wv] when both share bias/quant
+        let qkv: Linear?      // full fused [wq, wk, wv] via bias alignment
+        let qvProj: Linear?   // fallback fused [wq, wv]
         let wq: Linear?
-        let wk: Linear
+        let wk: Linear?
         let wv: Linear?
         let wo: Linear
         let gateUp: Linear
@@ -29,6 +30,7 @@ final class FastVoxtralRunner: @unchecked Sendable {
         let nKvHeads: Int
         let headDim: Int
         let qDim: Int
+        let kDim: Int
         let scale: Float
         let ropeTheta: Float
     }
@@ -129,6 +131,7 @@ final class FastVoxtralRunner: @unchecked Sendable {
     private let encLayers: [EncoderLayer]
     private let encNormW: MLXArray
     private let encNormEps: Float
+    private let encInvFreq: MLXArray?
     private let encAddRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray)
     private let proj0: Linear
     private let proj2: Linear
@@ -137,6 +140,7 @@ final class FastVoxtralRunner: @unchecked Sendable {
     private let decLayers: [DecoderLayer]
     private let decNormW: MLXArray
     private let decNormEps: Float
+    private let decInvFreq: MLXArray?
     private let decAddRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray)
 
     // Precomputed static DSP & prompt tensors (evaluated once at load time).
@@ -181,8 +185,9 @@ final class FastVoxtralRunner: @unchecked Sendable {
 
         var replaced = [Linear]()
 
-        // 1. Fuse encoder transformer layers (wq+wv and w1+w3)
+        // 1. Fuse encoder transformer layers (full [wq, wk, wv] via zero-bias alignment + [w1, w3])
         let encQDim = encCfg.nHeads * encCfg.headDim
+        let encKDim = encCfg.nKvHeads * encCfg.headDim
         let encScale = pow(Float(encCfg.headDim), -0.5)
         var builtEnc = [EncoderLayer]()
         builtEnc.reserveCapacity(rawEncLayers.count)
@@ -204,16 +209,24 @@ final class FastVoxtralRunner: @unchecked Sendable {
             guard abs(aNorm.eps - encNorm.eps) < 1e-12 && abs(fNorm.eps - encNorm.eps) < 1e-12 else {
                 return nil
             }
-            let qv = FusedOps.fuse([wq, wv])
-            if qv != nil { replaced.append(contentsOf: [wq, wv]) }
+            let qkv = FusedOps.fuseAligningBiases([wq, wk, wv])
+            let qv: Linear?
+            if qkv != nil {
+                qv = nil
+                replaced.append(contentsOf: [wq, wk, wv])
+            } else {
+                qv = FusedOps.fuse([wq, wv])
+                if qv != nil { replaced.append(contentsOf: [wq, wv]) }
+            }
             replaced.append(contentsOf: [w1, w3])
             builtEnc.append(EncoderLayer(
                 attnNormW: aNorm.weight,
                 ffnNormW: fNorm.weight,
+                qkv: qkv,
                 qvProj: qv,
-                wq: qv == nil ? wq : nil,
-                wk: wk,
-                wv: qv == nil ? wv : nil,
+                wq: (qkv == nil && qv == nil) ? wq : nil,
+                wk: qkv == nil ? wk : nil,
+                wv: (qkv == nil && qv == nil) ? wv : nil,
                 wo: wo,
                 gateUp: gateUp,
                 w2: w2,
@@ -221,6 +234,7 @@ final class FastVoxtralRunner: @unchecked Sendable {
                 nKvHeads: encCfg.nKvHeads,
                 headDim: encCfg.headDim,
                 qDim: encQDim,
+                kDim: encKDim,
                 scale: encScale,
                 ropeTheta: encCfg.ropeTheta
             ))
@@ -272,7 +286,7 @@ final class FastVoxtralRunner: @unchecked Sendable {
                 eval(foldedFFNW)
             }
 
-            let qkv = FusedOps.fuse([wq, wk, wv])
+            let qkv = FusedOps.fuseAligningBiases([wq, wk, wv])
             if qkv != nil { replaced.append(contentsOf: [wq, wk, wv]) }
             replaced.append(contentsOf: [w1, w3])
 
@@ -314,6 +328,13 @@ final class FastVoxtralRunner: @unchecked Sendable {
         let promptEmb = tokEmb(MLXArray(promptIDs.map(Int32.init)))
         eval(hann, melFB, promptEmb)
 
+        let precomputedEncInvFreq: MLXArray? = (encCfg.headDim == 64 || encCfg.headDim == 128 || encCfg.headDim == 256)
+            ? FusedMetalKernels.makeInvFreq(headDim: encCfg.headDim, base: encCfg.ropeTheta)
+            : nil
+        let precomputedDecInvFreq: MLXArray? = (decCfg.headDim == 64 || decCfg.headDim == 128 || decCfg.headDim == 256)
+            ? FusedMetalKernels.makeInvFreq(headDim: decCfg.headDim, base: decCfg.ropeTheta)
+            : nil
+
         // All layers succeeded: release replaced unfused weights for 0 extra steady-state RAM.
         FusedOps.releaseReplaced(replaced)
         Memory.clearCache()
@@ -326,6 +347,7 @@ final class FastVoxtralRunner: @unchecked Sendable {
         self.encLayers = builtEnc
         self.encNormW = encNorm.weight
         self.encNormEps = encNorm.eps
+        self.encInvFreq = precomputedEncInvFreq
         self.encAddRMSNorm = FusedOps.makeAddRMSNorm(eps: encNorm.eps)
         self.proj0 = p0
         self.proj2 = p2
@@ -333,6 +355,7 @@ final class FastVoxtralRunner: @unchecked Sendable {
         self.decLayers = builtDec
         self.decNormW = decNorm.weight
         self.decNormEps = decNorm.eps
+        self.decInvFreq = precomputedDecInvFreq
         self.decAddRMSNorm = FusedOps.makeAddRMSNorm(eps: decNorm.eps)
         self.hannWindow = hann
         self.melFilterbankT = melFB
@@ -418,27 +441,54 @@ final class FastVoxtralRunner: @unchecked Sendable {
 
         for i in 0..<encLayers.count {
             let layer = encLayers[i]
-            let qRaw: MLXArray
-            let kRaw = layer.wk(normed)
-            let vRaw: MLXArray
-            if let qv = layer.qvProj {
-                let qvOut = qv(normed)
-                qRaw = qvOut[0..., 0..<layer.qDim]
-                vRaw = qvOut[0..., layer.qDim...]
+            let q4: MLXArray
+            let k4: MLXArray
+            let v4: MLXArray
+            if let qkv = layer.qkv,
+               let invFreq = encInvFreq,
+               let split = FusedMetalKernels.qkvSplitNormRoPE(
+                   qkv(normed).expandedDimensions(axis: 0),
+                   qWeight: nil,
+                   kWeight: nil,
+                   invFreq: invFreq,
+                   offset: startPos,
+                   eps: encNormEps,
+                   numHeads: layer.nHeads,
+                   numKvHeads: layer.nKvHeads,
+                   headDim: layer.headDim,
+                   normFirst: true,
+                   traditional: true
+               ) {
+                (q4, k4, v4) = split
             } else {
-                qRaw = layer.wq!(normed)
-                vRaw = layer.wv!(normed)
+                let qRaw: MLXArray
+                let kRaw: MLXArray
+                let vRaw: MLXArray
+                if let qkv = layer.qkv {
+                    let qkvOut = qkv(normed)
+                    qRaw = qkvOut[0..., 0..<layer.qDim]
+                    kRaw = qkvOut[0..., layer.qDim..<(layer.qDim + layer.kDim)]
+                    vRaw = qkvOut[0..., (layer.qDim + layer.kDim)...]
+                } else if let qv = layer.qvProj, let wk = layer.wk {
+                    let qvOut = qv(normed)
+                    qRaw = qvOut[0..., 0..<layer.qDim]
+                    kRaw = wk(normed)
+                    vRaw = qvOut[0..., layer.qDim...]
+                } else {
+                    qRaw = layer.wq!(normed)
+                    kRaw = layer.wk!(normed)
+                    vRaw = layer.wv!(normed)
+                }
+                q4 = MLXFast.RoPE(
+                    qRaw.reshaped(1, seqLen, layer.nHeads, layer.headDim).transposed(0, 2, 1, 3),
+                    dimensions: layer.headDim, traditional: true, base: layer.ropeTheta, scale: 1.0, offset: startPos
+                )
+                k4 = MLXFast.RoPE(
+                    kRaw.reshaped(1, seqLen, layer.nKvHeads, layer.headDim).transposed(0, 2, 1, 3),
+                    dimensions: layer.headDim, traditional: true, base: layer.ropeTheta, scale: 1.0, offset: startPos
+                )
+                v4 = vRaw.reshaped(1, seqLen, layer.nKvHeads, layer.headDim).transposed(0, 2, 1, 3)
             }
-
-            let q4 = MLXFast.RoPE(
-                qRaw.reshaped(1, seqLen, layer.nHeads, layer.headDim).transposed(0, 2, 1, 3),
-                dimensions: layer.headDim, traditional: true, base: layer.ropeTheta, scale: 1.0, offset: startPos
-            )
-            let k4 = MLXFast.RoPE(
-                kRaw.reshaped(1, seqLen, layer.nKvHeads, layer.headDim).transposed(0, 2, 1, 3),
-                dimensions: layer.headDim, traditional: true, base: layer.ropeTheta, scale: 1.0, offset: startPos
-            )
-            let v4 = vRaw.reshaped(1, seqLen, layer.nKvHeads, layer.headDim).transposed(0, 2, 1, 3)
 
             let win = caches[i].append(keys: k4, values: v4)
             let attn = MLXFast.scaledDotProductAttention(
@@ -500,44 +550,60 @@ final class FastVoxtralRunner: @unchecked Sendable {
 
         for i in 0..<decLayers.count {
             let layer = decLayers[i]
-            let qRaw: MLXArray
-            let kRaw: MLXArray
-            let vRaw: MLXArray
-            if let qkv = layer.qkv {
-                let qkvOut = qkv(normed)
-                qRaw = qkvOut[0..., 0..<layer.qDim]
-                kRaw = qkvOut[0..., layer.qDim..<(layer.qDim + layer.kDim)]
-                vRaw = qkvOut[0..., (layer.qDim + layer.kDim)...]
-            } else {
-                qRaw = layer.wq!(normed)
-                kRaw = layer.wk!(normed)
-                vRaw = layer.wv!(normed)
-            }
-
             let q4: MLXArray
             let k4: MLXArray
             let v4: MLXArray
-            if seqLen == 1 {
-                // Zero-transpose SDPA layout!
-                q4 = MLXFast.RoPE(
-                    qRaw.reshaped(1, layer.nHeads, 1, layer.headDim),
-                    dimensions: layer.headDim, traditional: true, base: layer.ropeTheta, scale: 1.0, offset: startPos
-                )
-                k4 = MLXFast.RoPE(
-                    kRaw.reshaped(1, layer.nKvHeads, 1, layer.headDim),
-                    dimensions: layer.headDim, traditional: true, base: layer.ropeTheta, scale: 1.0, offset: startPos
-                )
-                v4 = vRaw.reshaped(1, layer.nKvHeads, 1, layer.headDim)
+            if let qkv = layer.qkv,
+               let invFreq = decInvFreq,
+               let split = FusedMetalKernels.qkvSplitNormRoPE(
+                   qkv(normed).expandedDimensions(axis: 0),
+                   qWeight: nil,
+                   kWeight: nil,
+                   invFreq: invFreq,
+                   offset: startPos,
+                   eps: decNormEps,
+                   numHeads: layer.nHeads,
+                   numKvHeads: layer.nKvHeads,
+                   headDim: layer.headDim,
+                   normFirst: true,
+                   traditional: true
+               ) {
+                (q4, k4, v4) = split
             } else {
-                q4 = MLXFast.RoPE(
-                    qRaw.reshaped(1, seqLen, layer.nHeads, layer.headDim).transposed(0, 2, 1, 3),
-                    dimensions: layer.headDim, traditional: true, base: layer.ropeTheta, scale: 1.0, offset: startPos
-                )
-                k4 = MLXFast.RoPE(
-                    kRaw.reshaped(1, seqLen, layer.nKvHeads, layer.headDim).transposed(0, 2, 1, 3),
-                    dimensions: layer.headDim, traditional: true, base: layer.ropeTheta, scale: 1.0, offset: startPos
-                )
-                v4 = vRaw.reshaped(1, seqLen, layer.nKvHeads, layer.headDim).transposed(0, 2, 1, 3)
+                let qRaw: MLXArray
+                let kRaw: MLXArray
+                let vRaw: MLXArray
+                if let qkv = layer.qkv {
+                    let qkvOut = qkv(normed)
+                    qRaw = qkvOut[0..., 0..<layer.qDim]
+                    kRaw = qkvOut[0..., layer.qDim..<(layer.qDim + layer.kDim)]
+                    vRaw = qkvOut[0..., (layer.qDim + layer.kDim)...]
+                } else {
+                    qRaw = layer.wq!(normed)
+                    kRaw = layer.wk!(normed)
+                    vRaw = layer.wv!(normed)
+                }
+                if seqLen == 1 {
+                    q4 = MLXFast.RoPE(
+                        qRaw.reshaped(1, layer.nHeads, 1, layer.headDim),
+                        dimensions: layer.headDim, traditional: true, base: layer.ropeTheta, scale: 1.0, offset: startPos
+                    )
+                    k4 = MLXFast.RoPE(
+                        kRaw.reshaped(1, layer.nKvHeads, 1, layer.headDim),
+                        dimensions: layer.headDim, traditional: true, base: layer.ropeTheta, scale: 1.0, offset: startPos
+                    )
+                    v4 = vRaw.reshaped(1, layer.nKvHeads, 1, layer.headDim)
+                } else {
+                    q4 = MLXFast.RoPE(
+                        qRaw.reshaped(1, seqLen, layer.nHeads, layer.headDim).transposed(0, 2, 1, 3),
+                        dimensions: layer.headDim, traditional: true, base: layer.ropeTheta, scale: 1.0, offset: startPos
+                    )
+                    k4 = MLXFast.RoPE(
+                        kRaw.reshaped(1, seqLen, layer.nKvHeads, layer.headDim).transposed(0, 2, 1, 3),
+                        dimensions: layer.headDim, traditional: true, base: layer.ropeTheta, scale: 1.0, offset: startPos
+                    )
+                    v4 = vRaw.reshaped(1, seqLen, layer.nKvHeads, layer.headDim).transposed(0, 2, 1, 3)
+                }
             }
 
             let win = caches[i].append(keys: k4, values: v4)
@@ -687,6 +753,7 @@ final class FastVoxtralStreamSession {
         let convFreeze = min(convRowCount / ds, emitLimit) * ds
 
         // 2. Incremental fused encoder across sliding-window blocks
+        let ranEncoder = convFreeze > encConsumed && convRows != nil
         if convFreeze > encConsumed, let convRows {
             let sw = cfg.encoderArgs.slidingWindow
             var pieces = [MLXArray]()
@@ -726,8 +793,10 @@ final class FastVoxtralStreamSession {
         if let c1 = conv1Carry { freezeList.append(c1) }
         if let c2 = conv2Carry { freezeList.append(c2) }
         if let adapterBuf { freezeList.append(adapterBuf) }
-        for c in encCaches {
-            if let k = c.keys, let v = c.values { freezeList.append(k); freezeList.append(v) }
+        if ranEncoder {
+            for c in encCaches {
+                if let k = c.keys, let v = c.values { freezeList.append(k); freezeList.append(v) }
+            }
         }
         if !freezeList.isEmpty { eval(freezeList) }
 
@@ -786,7 +855,7 @@ final class FastVoxtralStreamSession {
             generated.append(token)
             rawBytes.append(contentsOf: runner.tokenizer.tokenBytes(for: token))
 
-            if let onPartial, generated.count - lastEmitCount >= 6 {
+            if let onPartial, lastEmitCount == 0 || generated.count - lastEmitCount >= 3 {
                 let current = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !current.isEmpty {
                     lastEmitCount = generated.count

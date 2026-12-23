@@ -116,6 +116,7 @@ final class AutomaticPlaybackTests: XCTestCase {
         playback = AutomaticPlayback()
         play([(2, .ignored)], at: 0)
         XCTAssertTrue(playback.request(at: 1))
+        XCTAssertEqual(playback.nextCheck(at: 1), 0.1, "Manual Start on an ignored source must schedule an immediate check.")
         XCTAssertEqual(play([(2, .ignored)], at: 1), ["+2"], "Music is all there is.")
 
         playback = AutomaticPlayback()

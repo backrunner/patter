@@ -258,4 +258,31 @@ final class CaptureKitTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(device.sampleRate, 8000)
         }
     }
+
+    func testNullPointersAndExcessiveChannelCountsAreRejectedWithoutCrash() throws {
+        PatterRingDiscard(nil)
+        XCTAssertEqual(PatterRingTotalDropped(nil), 0)
+        XCTAssertFalse(PatterRingHasData(nil))
+        XCTAssertFalse(PatterRingFormatChanged(nil))
+        var sample: Float = 0
+        var start: UInt64 = 0, host: UInt64 = 0, gap: UInt64 = 0
+        XCTAssertEqual(PatterRingRead(nil, &sample, 1, &start, &host, &gap), 0)
+        XCTAssertEqual(PatterCaptureIOProc(0, nil, nil, nil, nil, nil, nil), noErr)
+        XCTAssertEqual(PatterInputCaptureIOProc(0, nil, nil, nil, nil, nil, nil), noErr)
+
+        let ring = try XCTUnwrap(PatterRingCreate(48_000, 2))
+        defer { PatterRingDestroy(ring) }
+        XCTAssertEqual(PatterRingRead(ring, &sample, 1, nil, &host, &gap), 0)
+
+        var dummy = [Float](repeating: 0.25, count: 512)
+        dummy.withUnsafeMutableBytes { bytes in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 512, mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress)
+            )
+            XCTAssertEqual(PatterInputCaptureIOProc(0, nil, &list, nil, nil, nil, UnsafeMutableRawPointer(ring)), noErr)
+        }
+        XCTAssertTrue(PatterRingFormatChanged(ring))
+        XCTAssertFalse(PatterRingHasData(ring))
+    }
 }

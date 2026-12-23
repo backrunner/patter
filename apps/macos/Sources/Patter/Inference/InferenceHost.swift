@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Darwin
 import Foundation
 import SystemConfiguration
 
@@ -37,6 +38,10 @@ import SystemConfiguration
                            helpers.appending(path:"patter-mlx-worker").path, asr.path, mt.path]
         if let diarizer = ModelLibrary.selectedDiarizer() { child.arguments?.append(contentsOf: ["--diarization", diarizer.path]) }
         if let vad = ModelLibrary.selectedVAD() { child.arguments?.append(contentsOf: ["--vad", vad.path]) }
+        if let draftMT = ModelLibrary.selectedDraftMT(primaryMT: mt) { child.arguments?.append(contentsOf: ["--draft-mt", draftMT.path]) }
+        if let separator = ModelLibrary.selectedSeparator() { child.arguments?.append(contentsOf: ["--separator", separator.path]) }
+        if let separator3 = ModelLibrary.selectedSeparator3() { child.arguments?.append(contentsOf: ["--separator-3spk", separator3.path]) }
+        if let voiceprint = ModelLibrary.selectedVoiceprint() { child.arguments?.append(contentsOf: ["--voiceprint", voiceprint.path]) }
         let commands = Pipe(), events = Pipe()
         child.standardInput = commands
         child.standardOutput = events
@@ -56,11 +61,17 @@ import SystemConfiguration
         input = commands.fileHandleForWriting
         DispatchQueue.global(qos:.utility).async { [weak self] in
             var buffer = Data()
-            let pipe = events.fileHandleForReading
+            let fd = events.fileHandleForReading.fileDescriptor
+            var chunk = [UInt8](repeating: 0, count: 8192)
             while true {
-                let chunk = pipe.availableData
-                if chunk.isEmpty { break }
-                buffer.append(chunk)
+                let count = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!, $0.count) }
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { break }
+                if buffer.count + count > 1 << 20 {
+                    buffer.removeAll(keepingCapacity: true)
+                    continue
+                }
+                buffer.append(contentsOf: chunk.prefix(count))
                 while let lf = buffer.firstIndex(of:10) {
                     let line = Data(buffer[..<lf]); buffer.removeSubrange(...lf)
                     DispatchQueue.main.async { [weak self] in self?.event(line, token:token) }
@@ -104,7 +115,23 @@ import SystemConfiguration
     }
     func createInvitation(audio:Bool, text:Bool) { command(["action":"invite","audio":audio,"text":text]) }
     func revoke(_ id:String) { command(["action":"revoke","id":id]) }
-    func stop() { command(["action":"stop"]); try? input?.close(); input = nil }
+    func stop() {
+        let child = process
+        command(["action":"stop"])
+        try? input?.close()
+        input = nil
+        if let child, child.isRunning {
+            let pid = child.processIdentifier
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                if child.isRunning {
+                    child.terminate()
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) {
+                        if child.isRunning { _ = Darwin.kill(pid, SIGKILL) }
+                    }
+                }
+            }
+        }
+    }
     private func reset() {
         expiry?.cancel(); advertiser?.stop(); advertiser = nil
         input = nil; process = nil; running = false; invitation = nil; devices = []; address = ""

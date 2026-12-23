@@ -15,6 +15,7 @@ final class TranscriptArchive {
     private let queue = DispatchQueue(label: "app.patter.transcript-archive", qos: .utility)
     private let url: URL
     private var db: OpaquePointer?
+    private var schemaReady = false
     // Each application/Chrome host owns one live archive session at a time.
     // Only its first final may create the session. An external deletion removes
     // all rows atomically; continued writes by this host then affect zero rows.
@@ -29,14 +30,44 @@ final class TranscriptArchive {
         PatterError(db.map { String(cString: sqlite3_errmsg($0)) } ?? l("Could not open transcript history.", "无法打开转写历史。"))
     }
     private func open(create: Bool) throws -> Bool {
-        if db != nil { return true }
-        guard create || FileManager.default.fileExists(atPath: url.path) else { return false }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                               attributes: [.posixPermissions: 0o700])
-        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
-            let error = failure(); sqlite3_close(db); db = nil; throw error
+        if db != nil && (schemaReady || !create) { return true }
+        if !create && db == nil {
+            guard FileManager.default.fileExists(atPath: url.path) else { return false }
+            let roFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+            let fallbackFlags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+            if sqlite3_open_v2(url.path, &db, roFlags, nil) != SQLITE_OK {
+                sqlite3_close(db); db = nil
+                guard sqlite3_open_v2(url.path, &db, fallbackFlags, nil) == SQLITE_OK else {
+                    let error = failure(); sqlite3_close(db); db = nil; throw error
+                }
+            }
+            sqlite3_busy_timeout(db, 2000)
+            var foundColumns = Set<String>()
+            let infoStmt = try statement("SELECT name FROM pragma_table_info('lines')")
+            while sqlite3_step(infoStmt) == SQLITE_ROW {
+                if let col = readText(infoStmt, 0) { foundColumns.insert(col) }
+            }
+            sqlite3_finalize(infoStmt)
+            if foundColumns.isEmpty {
+                sqlite3_close(db); db = nil
+                return false
+            }
+            if foundColumns.isSuperset(of: ["origin", "words"]) {
+                schemaReady = true
+                return true
+            }
+            // Existing legacy DB lacks `origin`/`words`: close and upgrade through the writer path below.
+            sqlite3_close(db); db = nil
         }
-        sqlite3_busy_timeout(db, 2000)
+        if db == nil {
+            guard create || FileManager.default.fileExists(atPath: url.path) else { return false }
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                   attributes: [.posixPermissions: 0o700])
+            guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
+                let error = failure(); sqlite3_close(db); db = nil; throw error
+            }
+            sqlite3_busy_timeout(db, 2000)
+        }
         let schema = """
         PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS lines (
@@ -58,25 +89,34 @@ final class TranscriptArchive {
         guard status == SQLITE_OK else {
             let error = failure(); sqlite3_close(db); db = nil; throw error
         }
-        do {
-            // A second host can open a pre-upgrade database simultaneously.
-            // Acquire the writer lock before deciding whether migration is due.
-            guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw failure() }
-            for (name, type) in [("origin", "INTEGER"), ("words", "BLOB")] {
-                let columns = try statement("SELECT 1 FROM pragma_table_info('lines') WHERE name='\(name)'")
-                let step = sqlite3_step(columns)
-                sqlite3_finalize(columns)
-                if step == SQLITE_DONE {
-                    let sql = "ALTER TABLE lines ADD COLUMN \(name) \(type)"
-                    guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw failure() }
-                } else if step != SQLITE_ROW { throw failure() }
-            }
-            guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw failure() }
-        } catch {
-            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-            sqlite3_close(db); db = nil
-            throw error
+        var existingCols = Set<String>()
+        let checkStmt = try statement("SELECT name FROM pragma_table_info('lines')")
+        while sqlite3_step(checkStmt) == SQLITE_ROW {
+            if let col = readText(checkStmt, 0) { existingCols.insert(col) }
         }
+        sqlite3_finalize(checkStmt)
+        if !existingCols.isSuperset(of: ["origin", "words"]) {
+            do {
+                // A second host can open a pre-upgrade database simultaneously.
+                // Acquire the writer lock before deciding whether migration is due.
+                guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw failure() }
+                for (name, type) in [("origin", "INTEGER"), ("words", "BLOB")] {
+                    let columns = try statement("SELECT 1 FROM pragma_table_info('lines') WHERE name='\(name)'")
+                    let step = sqlite3_step(columns)
+                    sqlite3_finalize(columns)
+                    if step == SQLITE_DONE {
+                        let sql = "ALTER TABLE lines ADD COLUMN \(name) \(type)"
+                        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw failure() }
+                    } else if step != SQLITE_ROW { throw failure() }
+                }
+                guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else { throw failure() }
+            } catch {
+                sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+                sqlite3_close(db); db = nil
+                throw error
+            }
+        }
+        schemaReady = true
         return true
     }
     private func statement(_ sql: String) throws -> OpaquePointer {

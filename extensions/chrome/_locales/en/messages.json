@@ -1,18 +1,22 @@
 {
-  "speaker": { "message": "Speaker" },
+  "speaker": {
+    "message": "Speaker"
+  },
   "description": {
-    "message": "Translate this page or caption audio from a selected tab with Patter for macOS."
+    "message": "Translate pages, selected text and tab audio with Patter for macOS."
   },
   "language": {
     "message": "Translate to"
   },
   "captions": {
-    "message": "Tab captions"
+    "message": "Tab audio"
   },
   "playerCaptions": {
     "message": "The player’s captions are on. Turn off CC in the player to see the Patter translation."
   },
-  "showCaptions": { "message": "Show Patter captions on this page" },
+  "showCaptions": {
+    "message": "Show Patter captions on this page"
+  },
   "start": {
     "message": "Start captions"
   },
@@ -20,7 +24,7 @@
     "message": "Stop captions"
   },
   "page": {
-    "message": "Page translation"
+    "message": "This page"
   },
   "original": {
     "message": "Original"
@@ -50,7 +54,141 @@
     "message": "Patter disconnected. Open its Chrome settings to reconnect."
   },
   "partial": {
-    "message": "Some page text could not be translated. Switch to Original to retry."
+    "message": "Some passages could not be translated."
+  },
+  "translating": {
+    "message": "Translating…"
+  },
+  "copy": {
+    "message": "Copy"
+  },
+  "copied": {
+    "message": "Copied"
+  },
+  "replaceSelection": {
+    "message": "Replace"
+  },
+  "selectText": {
+    "message": "Select some text first."
+  },
+  "notEditable": {
+    "message": "This text can’t be edited. Translate it without replacing instead."
+  },
+  "fieldChanged": {
+    "message": "The text changed while it was being translated, so nothing was replaced."
+  },
+  "menuSelection": {
+    "message": "Translate “%s”"
+  },
+  "menuRewrite": {
+    "message": "Translate and replace selected text"
+  },
+  "menuPage": {
+    "message": "Translate this page or show the original"
+  },
+  "commandSelection": {
+    "message": "Translate selected text"
+  },
+  "onThisMac": {
+    "message": "On this Mac"
+  },
+  "pageLanguage": {
+    "message": "This page is in $LANGUAGE$.",
+    "placeholders": {
+      "language": {
+        "content": "$1"
+      }
+    }
+  },
+  "alreadyTarget": {
+    "message": "This page is already in $LANGUAGE$. Other languages in it will be translated.",
+    "placeholders": {
+      "language": {
+        "content": "$1"
+      }
+    }
+  },
+  "progress": {
+    "message": "Translating what’s on screen…"
+  },
+  "always": {
+    "message": "Always translate pages in $LANGUAGE$",
+    "placeholders": {
+      "language": {
+        "content": "$1"
+      }
+    }
+  },
+  "neverSite": {
+    "message": "Never on $SITE$",
+    "placeholders": {
+      "site": {
+        "content": "$1"
+      }
+    }
+  },
+  "alwaysAccess": {
+    "message": "Chrome will ask for access to all sites so Patter can recognize these pages when they open."
+  },
+  "look": {
+    "message": "Translation style"
+  },
+  "plain": {
+    "message": "Plain"
+  },
+  "muted": {
+    "message": "Muted"
+  },
+  "line": {
+    "message": "Underlined"
+  },
+  "bar": {
+    "message": "Side line"
+  },
+  "retry": {
+    "message": "Try Again"
+  },
+  "engineLocal": {
+    "message": "Translated on this Mac. Nothing leaves it."
+  },
+  "engineDevice": {
+    "message": "Translated by $NAME$ on your network.",
+    "placeholders": {
+      "name": {
+        "content": "$1"
+      }
+    }
+  },
+  "engineThird": {
+    "message": "Text you translate is sent to $HOST$, a third party.",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "onDevice": {
+    "message": "On $NAME$",
+    "placeholders": {
+      "name": {
+        "content": "$1"
+      }
+    }
+  },
+  "sentTo": {
+    "message": "Sent to $HOST$",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "selectionHint": {
+    "message": "Select text and press $KEY$ to translate it.",
+    "placeholders": {
+      "key": {
+        "content": "$1"
+      }
+    }
   }
 }
-

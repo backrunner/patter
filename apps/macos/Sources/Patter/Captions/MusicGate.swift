@@ -120,6 +120,9 @@ final class SoundAnalysisMusicGate: AudioMusicFilter, @unchecked Sendable {
     init(onChange: @escaping (Bool) -> Void = { _ in }) {
         self.onChange = onChange
         pendingSamples.reserveCapacity(Self.batchSize * 2)
+        analysisQueue.async { [weak self] in
+            self?.ensureAnalyzer()
+        }
     }
 
     deinit {
@@ -188,24 +191,26 @@ final class SoundAnalysisMusicGate: AudioMusicFilter, @unchecked Sendable {
         }
     }
 
+    private func ensureAnalyzer() {
+        guard analyzer == nil, !lock.withLock({ finished || unavailable }) else { return }
+        do {
+            let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
+            request.windowDuration = CMTime(seconds: 1.0, preferredTimescale: CMTimeScale(Self.sampleRate))
+            request.overlapFactor = 0.5
+            let stream = SNAudioStreamAnalyzer(format: Self.format)
+            // SNAudioStreamAnalyzer holds its observer weakly, so retain it here.
+            let listener = Observer(self)
+            try stream.add(request, withObserver: listener)
+            observer = listener
+            analyzer = stream
+        } catch {
+            lock.withLock { unavailable = true }
+        }
+    }
+
     private func analyze(_ samples: [Float]) {
         guard !samples.isEmpty, !lock.withLock({ finished || unavailable }) else { return }
-        if analyzer == nil {
-            do {
-                let request = try SNClassifySoundRequest(classifierIdentifier: .version1)
-                request.windowDuration = CMTime(seconds: 1.0, preferredTimescale: CMTimeScale(Self.sampleRate))
-                request.overlapFactor = 0.5
-                let stream = SNAudioStreamAnalyzer(format: Self.format)
-                // SNAudioStreamAnalyzer holds its observer weakly, so retain it here.
-                let listener = Observer(self)
-                try stream.add(request, withObserver: listener)
-                observer = listener
-                analyzer = stream
-            } catch {
-                lock.withLock { unavailable = true }
-                return
-            }
-        }
+        if analyzer == nil { ensureAnalyzer() }
         guard let analyzer else { return }
         let frameCount = AVAudioFrameCount(samples.count)
         if reusableBuffer == nil || reusableBuffer!.frameCapacity < frameCount {

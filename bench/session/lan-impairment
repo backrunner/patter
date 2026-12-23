@@ -161,6 +161,18 @@ def main():
     args = parser.parse_args()
     helper = args.app.resolve() / 'Contents/Helpers'
     host_binary = args.host or helper / 'patter-host'
+    selection = args.models / 'selection.json'
+    selected = json.loads(selection.read_text()) if selection.is_file() else {}
+    def pick_model(kind, preferred):
+        saved = selected.get(kind)
+        if saved and (args.models / saved).is_dir():
+            return (args.models / saved).resolve(strict=True)
+        for candidate in preferred:
+            if (args.models / candidate).is_dir():
+                return (args.models / candidate).resolve(strict=True)
+        return (args.models / kind).resolve(strict=True)
+    asr = pick_model('asr', ['asr', 'qwen3-asr-17b', 'qwen3-asr-17b-8bit', 'qwen3-asr-06b-8bit'])
+    mt = pick_model('mt', ['hy-mt3-18b-4bit', 'hy-mt3-18b-8bit', 'hy-mt3-7b-4bit', 'translategemma-4b-it-4bit', 'mt'])
     build_flags = ['-Xlinker', '-L' + str(ROOT / 'target/release')]
     if args.swift_scratch:
         build_flags += ['--scratch-path', str(args.swift_scratch)]
@@ -169,7 +181,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='patter-lan-') as tmp, contextlib.ExitStack() as stack:
         folder = Path(tmp)
         host = subprocess.Popen([host_binary, '127.0.0.1:0', folder/'identity', helper/'patter-mlx-worker',
-                                 args.models/'asr', args.models/'mt'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                                 asr, mt], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         def stop():
             host.stdin.close()
             try:
@@ -219,6 +231,8 @@ def main():
         result = subprocess.run(swift, cwd=ROOT, env=env)
         report = json.loads((folder/'measurements.json').read_text()) if (folder/'measurements.json').is_file() else {}
         for scenario, values in report.get('asrMilliseconds', {}).items():
+            if not values:
+                continue
             ordered = sorted(values)
             report.setdefault('summaryMs', {})[scenario] = {
                 name: round(ordered[math.ceil(len(values) * q) - 1], 2)
@@ -236,6 +250,7 @@ def main():
         report.update(events=lab.events, jitterMs=JITTER_MS, hostSHA256=hashlib.sha256(host_binary.read_bytes()).hexdigest(),
                       workerSHA256=hashlib.sha256((helper/'patter-mlx-worker').read_bytes()).hexdigest(), testExit=result.returncode,
                       checks=checks)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
         return result.returncode or int(not all(checks.values()))
 

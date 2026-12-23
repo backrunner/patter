@@ -45,8 +45,11 @@ for flags in (["--asr", "/unused"], ["--mt", args.mt]):
     for reply in (first, script):
         assert not reply.get("error") and not reply.get("translationError") and "stage" not in reply
         assert reply["metrics"]["mtLoads"] == reply["metrics"]["mtDecodes"] == 0
-known, script, original, final = run(["--mt", args.mt], requests)
-assert original["stage"] == "original" and final["id"] == "some"
+known, script, original, *partials, final = run(["--mt", args.mt], requests)
+assert original["stage"] == "original" and original["id"] == "some"
+assert all(row.get("stage") == "partial" and row["id"] == "some" and row["translation"].startswith("Everyone agreed")
+           for row in partials), partials
+assert final["id"] == "some" and "stage" not in final
 assert final["translation"].startswith("Everyone agreed") and "餐" in final["translation"], final
 assert final["metrics"]["mtDecodes"] == final["metrics"]["mtLoads"] == 1, final
 print(json.dumps({"known": known, "script": script, "partial": final}, ensure_ascii=False, indent=2))

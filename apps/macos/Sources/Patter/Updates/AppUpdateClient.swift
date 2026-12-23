@@ -1,5 +1,94 @@
 import Foundation
 
+private final class ChunkedUpdateDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let validateResponse: @Sendable (URLResponse) throws -> Void
+    private let maxBytes: Int64
+    private let onChunk: (Data) throws -> Void
+    private let lock = NSLock()
+    private var totalReceived: Int64 = 0
+    private var failure: Error?
+    private var continuation: CheckedContinuation<Int64, Error>?
+    private var cancelled = false
+
+    init(maxBytes: Int64,
+         validateResponse: @escaping @Sendable (URLResponse) throws -> Void,
+         onChunk: @escaping (Data) throws -> Void) {
+        self.maxBytes = maxBytes
+        self.validateResponse = validateResponse
+        self.onChunk = onChunk
+    }
+
+    func run(request: URLRequest, in session: URLSession) async throws -> Int64 {
+        let task = session.dataTask(with: request)
+        task.delegate = self
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { cont in
+                let shouldResume = lock.withLock { () -> Bool in
+                    if cancelled || Task.isCancelled {
+                        cont.resume(throwing: CancellationError())
+                        return false
+                    }
+                    continuation = cont
+                    return true
+                }
+                if shouldResume { task.resume() } else { task.cancel() }
+            }
+        } onCancel: {
+            lock.withLock { cancelled = true }
+            task.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        do {
+            try validateResponse(response)
+            if response.expectedContentLength > maxBytes {
+                throw AppUpdateError.invalidRelease
+            }
+            completionHandler(.allow)
+        } catch {
+            lock.withLock { failure = error }
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let shouldCancel: Bool = lock.withLock {
+            guard failure == nil else { return false }
+            let next = totalReceived + Int64(data.count)
+            guard next <= maxBytes else {
+                failure = AppUpdateError.invalidRelease
+                return true
+            }
+            do {
+                try onChunk(data)
+                totalReceived = next
+                return false
+            } catch {
+                failure = error
+                return true
+            }
+        }
+        if shouldCancel { dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let snapshot: (CheckedContinuation<Int64, Error>?, Error?, Int64) = lock.withLock {
+            let cont = continuation
+            continuation = nil
+            return (cont, failure ?? error, totalReceived)
+        }
+        guard let cont = snapshot.0 else { return }
+        if let err = snapshot.1 {
+            cont.resume(throwing: err)
+        } else {
+            cont.resume(returning: snapshot.2)
+        }
+    }
+}
+
 /// Release metadata is untrusted input. The downloaded image and app must still
 /// pass Developer ID, notarization, identity, and signed-version verification.
 actor AppUpdateClient {
@@ -53,49 +142,33 @@ actor AppUpdateClient {
 
     func download(_ offer: AppUpdateOffer, to destination: URL,
                   onProgress: (@Sendable (Int64, Int64) -> Void)? = nil) async throws {
-        let (bytes, response) = try await session.bytes(for: request(offer.downloadURL))
-        defer { bytes.task.cancel() }
-        try validate(response)
-        if response.expectedContentLength > offer.manifest.size { throw AppUpdateError.invalidRelease }
         guard FileManager.default.createFile(atPath: destination.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
             throw AppUpdateError.unavailable
         }
         let file = try FileHandle(forWritingTo: destination)
         defer { try? file.close() }
-        var buffer = Data()
-        buffer.reserveCapacity(64 * 1024)
-        var count: Int64 = 0
-        var lastReported: Int64 = 0
         let total = offer.manifest.size
-        for try await byte in bytes {
-            count += 1
-            guard count <= total else { throw AppUpdateError.invalidRelease }
-            buffer.append(byte)
-            if buffer.count == 64 * 1024 {
-                try Task.checkCancellation()
-                try file.write(contentsOf: buffer)
-                buffer.removeAll(keepingCapacity: true)
-                if count - lastReported >= 256 * 1024 {
-                    lastReported = count
-                    onProgress?(count, total)
-                }
+        var written: Int64 = 0
+        var lastReported: Int64 = 0
+        let delegate = ChunkedUpdateDelegate(maxBytes: total, validateResponse: { try Self.validateResponse($0) }) { chunk in
+            try file.write(contentsOf: chunk)
+            written += Int64(chunk.count)
+            if written - lastReported >= 256 * 1024 {
+                lastReported = written
+                onProgress?(written, total)
             }
         }
-        if !buffer.isEmpty { try file.write(contentsOf: buffer) }
+        let count = try await delegate.run(request: request(offer.downloadURL), in: session)
         guard count == total else { throw AppUpdateError.checksumMismatch }
         onProgress?(count, total)
     }
 
     private func fetch(_ url: URL, limit: Int) async throws -> Data {
-        let (bytes, response) = try await session.bytes(for: request(url))
-        defer { bytes.task.cancel() }
-        try validate(response)
-        guard response.expectedContentLength <= limit else { throw AppUpdateError.invalidRelease }
         var data = Data()
-        for try await byte in bytes {
-            guard data.count < limit else { throw AppUpdateError.invalidRelease }
-            data.append(byte)
+        let delegate = ChunkedUpdateDelegate(maxBytes: Int64(limit), validateResponse: { try Self.validateResponse($0) }) { chunk in
+            data.append(chunk)
         }
+        _ = try await delegate.run(request: request(url), in: session)
         return data
     }
 
@@ -109,7 +182,7 @@ actor AppUpdateClient {
         return request
     }
 
-    private func validate(_ response: URLResponse) throws {
+    private nonisolated static func validateResponse(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse, let url = http.url,
               url.scheme == "https",
               ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]

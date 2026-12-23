@@ -617,13 +617,17 @@ final class AutomaticCaptionsTests: XCTestCase {
         state.setAutomaticCaptions(true)
 
         XCTAssertTrue(state.skipAutomaticMusic)
+        let epoch = try trackEpochs(state)
         await play([browser], awake: ["test.Browser"], state)
         XCTAssertEqual(Array(state.active.keys), [1])
         let activeFilter = try XCTUnwrap(lock.withLock { filters.last })
 
+        try speak("Intro", in: 1, state, epoch: epoch())
+        XCTAssertEqual(state.captionLanes, [1])
         activeFilter.setSuppressed(true)
         await eventually("State did not reflect music suppression.") { state.isSkippingMusic }
         XCTAssertEqual(state.captionLanes, [])
+        XCTAssertNil(state.latest[1])
 
         // Switching inference route re-attaches the music filter for the new epoch cleanly.
         state.pipeline.changeRoutes([1: try state.remoteConfiguration.route()])
@@ -635,6 +639,17 @@ final class AutomaticCaptionsTests: XCTestCase {
         // Turning off "Skip music" disables the live music filter and clears skipping state immediately.
         state.skipAutomaticMusic = false
         await eventually("Disabling skipAutomaticMusic did not release filter.") { !state.isSkippingMusic && postRouteFilter.isFinished }
+        // A late classifier callback must not suppress the new filter in the same epoch.
+        state.skipAutomaticMusic = true
+        await eventually("Filter was not replaced.") { lock.withLock { filters.count } == 3 }
+        postRouteFilter.setSuppressed(false)
+        postRouteFilter.setSuppressed(true)
+        // Drain the classifier queue and then the events it submitted to the main queue.
+        pipeline.exclude([])
+        await withCheckedContinuation { done in
+            DispatchQueue.main.async { done.resume() }
+        }
+        XCTAssertFalse(state.isSkippingMusic)
 
         // Manual Start ("requested") never attaches a music filter even when skipAutomaticMusic is on.
         state.stopAll()

@@ -12,6 +12,9 @@ struct LocalModelSetup: Equatable {
     var separator3: URL? = nil
     var voiceprint: URL? = nil
 
+    /// The model's folder name, as usage history shows it.
+    var translationName: String { mt?.lastPathComponent ?? "" }
+
     static var selected: Self {
         let primaryMT = ModelLibrary.selectedURL(for: "mt")
         return Self(asr: ModelLibrary.selectedURL(for: "asr"), mt: primaryMT,
@@ -32,13 +35,27 @@ final class LocalInferencePool: @unchecked Sendable {
     typealias Reply = Result<InferenceResult, Error>
     typealias Operation = (InferenceWorker, @escaping (Reply) -> Void) -> Void
 
-    private final class Ticket: @unchecked Sendable { var cancelled = false }
+    private final class Ticket: @unchecked Sendable {
+        var cancelled = false
+        private var continuation: CheckedContinuation<InferenceResult, Error>?
+
+        func bind(_ continuation: CheckedContinuation<InferenceResult, Error>) {
+            self.continuation = continuation
+        }
+
+        func resume(with result: Reply) {
+            guard let continuation else { return }
+            self.continuation = nil
+            continuation.resume(with: result)
+        }
+    }
+
     private struct Job {
         let ticket: Ticket
         let owner: UUID?
+        let kind: Schedule.Kind
         let setup: LocalModelSetup
         let operation: Operation
-        let continuation: CheckedContinuation<InferenceResult, Error>
     }
 
     private let queue = DispatchQueue(label: "app.patter.local-model-scheduler", qos: .userInitiated)
@@ -47,7 +64,32 @@ final class LocalInferencePool: @unchecked Sendable {
     private var worker: InferenceWorker?
     private var configuration: LocalModelSetup?
     private var owners = Set<UUID>()
-    private var captionBurst = 0
+    private var schedule = Schedule()
+
+    // A final can arrive while other tracks' drafts are already waiting for the GPU.
+    // Bound both priorities so sustained speech cannot starve previews or document text.
+    struct Schedule {
+        enum Kind { case final, draft, document }
+        private var captionBurst = 0
+        private var finalBurst = 0
+
+        mutating func next(_ queue: [Kind]) -> Int {
+            let index: Int
+            if captionBurst >= 4, let document = queue.firstIndex(of: .document) {
+                index = document
+            } else if finalBurst >= 4, let draft = queue.firstIndex(of: .draft) {
+                index = draft
+            } else {
+                index = queue.firstIndex(of: .final) ?? queue.firstIndex(of: .draft) ?? 0
+            }
+            switch queue[index] {
+            case .document: captionBurst = 0
+            case .draft: captionBurst = min(4, captionBurst + 1); finalBurst = 0
+            case .final: captionBurst = min(4, captionBurst + 1); finalBurst = min(4, finalBurst + 1)
+            }
+            return index
+        }
+    }
     private var remainingUse = UUID()
     private var unloadAfterRequest = false
     private var unloadWhenDrained = false
@@ -74,27 +116,32 @@ final class LocalInferencePool: @unchecked Sendable {
         if let service, setup.executable.standardizedFileURL == SharedInferenceClient.worker.standardizedFileURL {
             return try await service.perform(input, owner: owner, setup: setup, original: original)
         }
-        return try await run(owner: owner, setup: setup, requiresLiveOwner: requiresLiveOwner) { worker, done in
+        return try await run(owner: owner, setup: setup, requiresLiveOwner: requiresLiveOwner,
+                             isDraft: input.isDraft == true) { worker, done in
             worker.submit(input, original: original, completion: done)
         }
     }
 
-    func run(owner: UUID?, setup: LocalModelSetup, requiresLiveOwner: Bool = false, operation: @escaping Operation) async throws -> InferenceResult {
+    func run(owner: UUID?, setup: LocalModelSetup, requiresLiveOwner: Bool = false,
+             isDraft: Bool = false, operation: @escaping Operation) async throws -> InferenceResult {
         let ticket = Ticket()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
                 queue.async { [self] in
-                    guard !ticket.cancelled else { continuation.resume(throwing: CancellationError()); return }
+                    ticket.bind(continuation)
+                    guard !ticket.cancelled else { ticket.resume(with: .failure(CancellationError())); return }
                     if requiresLiveOwner, let owner, !owners.contains(owner) {
-                        continuation.resume(throwing: CancellationError()); return
+                        ticket.resume(with: .failure(CancellationError())); return
                     }
                     guard pending.count < 32 else {
-                        continuation.resume(throwing: PatterError(l("Local inference queue is full.", "本地推理队列已满。")))
+                        ticket.resume(with: .failure(PatterError(l("Local inference queue is full.", "本地推理队列已满。"))))
                         return
                     }
                     if let owner { owners.insert(owner); unloadWhenDrained = false }
-                    pending.append(Job(ticket: ticket, owner: owner, setup: setup, operation: operation, continuation: continuation))
+                    let kind: Schedule.Kind = owner == nil ? .document : (isDraft ? .draft : .final)
+                    pending.append(Job(ticket: ticket, owner: owner, kind: kind, setup: setup,
+                                       operation: operation))
                     pump()
                 }
             }
@@ -116,14 +163,11 @@ final class LocalInferencePool: @unchecked Sendable {
             return
         }
         remainingUse = UUID()
-        let caption = pending.firstIndex { $0.owner != nil }
-        let document = pending.firstIndex { $0.owner == nil }
-        let index = (captionBurst >= 4 ? document : caption) ?? caption ?? 0
+        let index = schedule.next(pending.map(\.kind))
         let job = pending.remove(at: index)
-        captionBurst = job.owner == nil ? 0 : min(4, captionBurst + 1)
+        if configuration != job.setup { unload() }
         active = job
         do {
-            if configuration != job.setup { unload() }
             if worker == nil {
                 worker = try InferenceWorker(asr: job.setup.asr, mt: job.setup.mt, draftMT: job.setup.draftMT,
                                              diarizer: job.setup.diarizer,
@@ -137,20 +181,45 @@ final class LocalInferencePool: @unchecked Sendable {
     }
 
     private func finish(_ job: Job, _ reply: Reply) {
-        guard active?.ticket === job.ticket else { return }
+        guard active?.ticket === job.ticket else {
+            job.ticket.resume(with: job.ticket.cancelled ? .failure(CancellationError()) : reply)
+            return
+        }
         active = nil
         let result: Reply = job.ticket.cancelled ? .failure(CancellationError()) : reply
-        if case .failure = result { unload() }
+        // A healthy reply discarded for a stopped source can leave the shared
+        // worker warm for the remaining sources.
+        if case .failure = reply { unload() }
         if unloadAfterRequest { unloadAfterRequest = false; unload() }
-        job.continuation.resume(with: result)
+        job.ticket.resume(with: result)
+        pump()
+    }
+
+    private func abortActiveAndUnload() {
+        let current = active
+        active = nil
+        unload()
+        if let current {
+            current.ticket.cancelled = true
+            current.ticket.resume(with: .failure(CancellationError()))
+        }
         pump()
     }
 
     private func cancel(_ ticket: Ticket) {
+        let alreadyCancelled = ticket.cancelled
         ticket.cancelled = true
-        if active?.ticket === ticket { worker?.stop() }
-        else if let index = pending.firstIndex(where: { $0.ticket === ticket }) {
-            pending.remove(at: index).continuation.resume(throwing: CancellationError())
+        if let job = active, job.ticket === ticket {
+            guard owners.contains(where: { $0 != job.owner }) else { abortActiveAndUnload(); return }
+            // The pipe is serial. Let a short in-flight decode drain instead of
+            // forcing every other live source to reload ASR and MT from scratch.
+            guard !alreadyCancelled else { return }
+            queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.active?.ticket === ticket else { return }
+                self.abortActiveAndUnload()
+            }
+        } else if let index = pending.firstIndex(where: { $0.ticket === ticket }) {
+            pending.remove(at: index).ticket.resume(with: .failure(CancellationError()))
         }
     }
 
@@ -163,7 +232,9 @@ final class LocalInferencePool: @unchecked Sendable {
             // A service-side caption job may finish after its socket closes.
             let present = owners.remove(owner) != nil
             for job in pending.filter({ $0.owner == owner }) { cancel(job.ticket) }
-            if let job = active, job.owner == owner { cancel(job.ticket) }
+            if let job = active, job.owner == owner || (owners.isEmpty && job.ticket.cancelled) {
+                cancel(job.ticket)
+            }
             if present && owners.isEmpty {
                 if active == nil && pending.isEmpty { unload() } else { unloadWhenDrained = true }
             }
@@ -180,9 +251,12 @@ final class LocalInferencePool: @unchecked Sendable {
         service?.cancel(owner: nil)
         queue.sync {
             owners.removeAll()
-            for job in pending { job.continuation.resume(throwing: CancellationError()) }
+            for job in pending {
+                job.ticket.cancelled = true
+                job.ticket.resume(with: .failure(CancellationError()))
+            }
             pending.removeAll()
-            if let job = active { cancel(job.ticket) } else { unload() }
+            if active != nil { abortActiveAndUnload() } else { unload() }
         }
     }
     private func unload() {

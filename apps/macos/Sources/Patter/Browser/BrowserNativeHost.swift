@@ -9,6 +9,7 @@ struct BrowserMessage: Decodable {
     let session: String
     let target: String?
     let text: String?
+    let texts: [String]?
     let pcm16Base64: String?
     let name: String?
     let endTimeMs: UInt64?
@@ -37,7 +38,10 @@ final class BrowserNativeHost {
     private var jobs: [BrowserMessage] = []
     private var busy: BrowserMessage?
     private var connection: BrowserCaptureLease?
-    private var textTask: Task<Void,Never>?
+    /// Text runs beside audio. The shared worker already puts captions ahead of documents, and an
+    /// endpoint limits its own parallel requests, so a page never waits for a pause in speech.
+    @MainActor private struct TextWork { let request: BrowserMessage; let started: Date; let task: Task<Void,Never> }
+    private var textWork: [String:TextWork] = [:]
     private var lastWork = Date()
     private var exiting = false
 
@@ -55,7 +59,7 @@ final class BrowserNativeHost {
         return BrowserIntegration.enabled && !blocked.contains { $0 == "com.google.Chrome" || $0.hasPrefix("com.google.Chrome.") }
     }
     private func revoke() {
-        textTask?.cancel()
+        textWork.values.forEach { $0.task.cancel() }
         sessions.values.forEach { $0.document.clear() }
         reply(["event":"revoked"])
         exiting = true
@@ -64,6 +68,7 @@ final class BrowserNativeHost {
         connection = try? BrowserCaptureLease.session()
         guard connection != nil else { return }
         BrowserIntegration.announceActivity()
+        UsageLedger.shared.start()
         let workspace = NSWorkspace.shared.notificationCenter
         let sleep = workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.revoke() }
@@ -77,10 +82,11 @@ final class BrowserNativeHost {
         defer {
             workspace.removeObserver(sleep); DistributedNotificationCenter.default().removeObserver(lock)
             DistributedNotificationCenter.default().removeObserver(stop)
-            textTask?.cancel()
+            textWork.values.forEach { $0.task.cancel() }
             for session in sessions.values { session.document.clear(); session.runner?.stop() }
             sessions.removeAll()
             archive.drain()
+            UsageLedger.shared.drain()
             connection = nil
             BrowserIntegration.announceActivity()
         }
@@ -99,8 +105,12 @@ final class BrowserNativeHost {
             if Date().timeIntervalSince(lastCheck) >= 1 {
                 if !permitted { revoke() }
                 if let current = busy, Date().timeIntervalSince(lastWork) > 118 {
-                    if current.type == "audio" { stopRunner(current.session) } else { textTask?.cancel() }
+                    stopRunner(current.session)
                     finish(current, ["error":l("Inference timed out", "推理超时")])
+                }
+                for work in textWork.values where Date().timeIntervalSince(work.started) > 118 {
+                    work.task.cancel()
+                    finishText(work.request, ["error":l("Inference timed out", "推理超时")])
                 }
                 lastCheck = Date()
             }
@@ -114,11 +124,29 @@ final class BrowserNativeHost {
         guard m.id.utf8.count <= 80, m.tab >= 0, UUID(uuidString:m.session) != nil else { exiting = true; return }
         do {
             guard permitted else { revoke(); return }
+            if m.type == "info" {
+                var row = Self.engine(); row["id"] = m.id
+                reply(row); return
+            }
+            if m.type == "selection" {
+                guard let text = m.text, !text.isEmpty, text.utf8.count <= 65_536, let target = m.target,
+                      !target.isEmpty, target.utf8.count <= 64 else { throw PatterError(l("Select less text.", "请少选一些文字。")) }
+                try translateText(m) { route in
+                    let direction = TranslationDirection.resolve(text, primary: target, second: TranslationDirection.second(for: target))
+                    let result = try await TextTranslationService.shared.translate(text, to: direction.target, snapshot: route)
+                    let summary = TranslationEngineSummary(route)
+                    return ["translation":result, "source":direction.source ?? "", "target":direction.target,
+                            "engine":["model":summary.model, "provider":summary.provider, "host":summary.host, "exposure":"\(summary.exposure)"]]
+                }
+                return
+            }
             if m.type == "open" {
-                guard sessions.count < 12, sessions[m.session] == nil, !sessions.values.contains(where: {$0.tab == m.tab}),
+                guard sessions.count < 48, sessions[m.session] == nil, !sessions.values.contains(where: {$0.tab == m.tab}),
                       let target = m.target, !target.isEmpty, target.utf8.count <= 64 else { throw PatterError("Invalid tab session") }
                 let title = String((m.name ?? "").split(whereSeparator: \.isNewline).joined(separator: " ").prefix(100))
                 sessions[m.session] = Session(tab:m.tab,target:target,name:title.isEmpty ? "Chrome · \(m.tab)" : "Chrome · " + title)
+                var row = Self.engine(); row["id"] = m.id
+                reply(row); return
             } else {
                 guard let s = sessions[m.session], s.tab == m.tab else { throw PatterError("Tab session expired") }
                 switch m.type {
@@ -137,29 +165,65 @@ final class BrowserNativeHost {
                 case "close":
                     cancel(m.session)
                     sessions.removeValue(forKey:m.session)
-                case "audio", "text":
+                case "audio":
                     guard jobs.count < 32 else { throw PatterError("Patter is busy") }
-                    if m.type == "text" {
-                        guard let text = m.text, !text.isEmpty, text.utf8.count <= 6400 else { throw PatterError("Invalid text length") }
-                    } else {
-                        guard s.lease != nil, let data = m.pcm16Base64, data.utf8.count <= 220000 else { throw PatterError("Invalid audio segment") }
-                    }
+                    guard s.lease != nil, let data = m.pcm16Base64, data.utf8.count <= 220000 else { throw PatterError("Invalid audio segment") }
                     jobs.append(m); pump(); return
+                case "text", "texts":
+                    let texts = m.type == "text" ? [m.text ?? ""] : m.texts ?? []
+                    guard (1...64).contains(texts.count), texts.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 6400 }),
+                          texts.reduce(0, { $0 + $1.utf8.count }) <= 65_536 else { throw PatterError("Invalid text length") }
+                    try translateText(m) { route in
+                        let result = try await s.document.translate(texts, target: s.target, engine: .init(route: route)) {
+                            try await TextTranslationService.shared.translateBatch($0, to: s.target, snapshot: route)
+                        }
+                        return m.type == "text" ? ["translation":result[0]] : ["translations":result]
+                    }
+                    return
                 default: throw PatterError("Unknown browser request")
                 }
             }
             reply(["id":m.id])
         } catch { reply(["id":m.id,"error":error.localizedDescription]) }
     }
+    /// What a page needs to know before it sends anything: where its text goes, and in what portions.
+    private static func engine() -> [String:Any] {
+        guard let engine = TranslationEngineSummary.current(source: "com.google.Chrome") else { return [:] }
+        let local = engine.exposure == .thisMac
+        return ["engine":["model":engine.model, "provider":engine.provider, "host":engine.host, "exposure":"\(engine.exposure)"],
+                // The local model runs one request at a time. Small portions show the first lines sooner.
+                "items":local ? 8 : TranslationBatch.maxItems, "characters":local ? 1_600 : TranslationBatch.maxCharacters, "parallel":local ? 1 : 4,
+                "understood":UserDefaults.standard.stringArray(forKey: "understoodLanguages") ?? []]
+    }
+    private func translateText(_ request: BrowserMessage, _ perform: @escaping @MainActor (TextTranslationRoute) async throws -> [String:Any]) throws {
+        guard textWork.count < 32, textWork[request.id] == nil else { throw PatterError(l("Patter is busy", "Patter 正忙")) }
+        let route = try TextTranslationRoute.selected(source: "com.google.Chrome")
+        textWork[request.id] = TextWork(request: request, started: Date(), task: Task {
+            do { finishText(request, try await perform(route)) }
+            catch { finishText(request, ["error":error.localizedDescription]) }
+        })
+    }
+    private func finishText(_ request: BrowserMessage, _ fields: [String:Any]) {
+        guard textWork.removeValue(forKey: request.id) != nil else { return }
+        guard permitted else { revoke(); return }
+        var row = fields; row["id"] = request.id
+        reply(row)
+    }
     private func cancel(_ key: String, kind: String? = nil) {
         if kind != "text" { stopRunner(key) }
-        if kind != "audio" { sessions[key]?.document.clear() }
-        let affected: (BrowserMessage)->Bool = { $0.session == key && (kind == nil || $0.type == kind) }
+        if kind != "audio" {
+            sessions[key]?.document.clear()
+            for (id, work) in textWork where work.request.session == key {
+                work.task.cancel(); textWork[id] = nil
+                reply(["id":id, "error":"Cancelled"])
+            }
+        }
+        guard kind != "text" else { return }
+        let affected: (BrowserMessage)->Bool = { $0.session == key }
         for request in jobs.filter(affected) { reply(["id":request.id,"error":"Cancelled"]) }
         jobs.removeAll(where:affected)
         if let current=busy, affected(current) {
             busy=nil; position=nil
-            if current.type == "text" { textTask?.cancel(); textTask=nil }
             reply(["id":current.id,"error":"Cancelled"])
             pump()
         }
@@ -170,7 +234,7 @@ final class BrowserNativeHost {
     }
     private func finish(_ request: BrowserMessage, _ fields: [String:Any]) {
         guard busy?.id == request.id else { return }
-        busy=nil; textTask=nil; position=nil; lastWork=Date()
+        busy=nil; position=nil; lastWork=Date()
         guard permitted else { revoke(); return }
         if sessions[request.session] != nil {
             var row=fields; row["id"]=request.id
@@ -180,41 +244,31 @@ final class BrowserNativeHost {
     }
     private func pump() {
         guard !exiting, busy == nil, !jobs.isEmpty else { return }
-        let index = jobs.firstIndex(where: { $0.type == "audio" }) ?? 0
-        let request = jobs.remove(at:index)
+        let request = jobs.removeFirst()
         guard let session=sessions[request.session] else { pump(); return }
         busy=request; lastWork=Date()
-        if request.type == "text" {
-            textTask=Task {
-                do {
-                    let route = try TextTranslationRoute.selected(source: "com.google.Chrome")
-                    let result = try await session.document.translate(request.text!, target: session.target, engine: .init(route: route)) {
-                        try await TextTranslationService.shared.translate(request.text!, to: session.target, snapshot: route)
-                    }
-                    finish(request,["translation":result])
-                } catch { finish(request,["error":error.localizedDescription]) }
-            }
-            return
-        }
         do {
-            guard let raw=Data(base64Encoded:request.pcm16Base64!), !raw.isEmpty, raw.count<=160000,
+            let base64PCM = request.pcm16Base64!
+            guard let raw=Data(base64Encoded:base64PCM), !raw.isEmpty, raw.count<=160000,
                   raw.count.isMultiple(of:2) else { throw PatterError("Invalid 16 kHz PCM") }
-            let samples: [Float] = raw.withUnsafeBytes { bytes in
-                stride(from:0,to:bytes.count,by:2).map { Float(Int16(littleEndian:bytes.loadUnaligned(fromByteOffset:$0,as:Int16.self))) / 32768 }
-            }
+            let sampleCount = raw.count / 2
             let now = UInt64(Date().timeIntervalSince1970 * 1000)
             let time = request.endTimeMs ?? now
             guard time >= now - 3_600_000, time <= now + 60_000 else { throw PatterError("Invalid audio position") }
             let end = time * 1_000_000
             position = AudioPosition(key: .init(source: UInt64(session.tab), epoch: session.epoch, segment: session.nextSegment),
-                                     start: end - UInt64(samples.count) * 62_500, end: end)
+                                     start: end - UInt64(sampleCount) * 62_500, end: end)
             sessions[request.session]?.nextSegment += 1
             let route = try RemoteConfiguration.load().route(source: "com.google.Chrome")
+            let samples: [Float] = route.asr == nil ? [] : raw.withUnsafeBytes { bytes in
+                stride(from:0,to:bytes.count,by:2).map { Float(Int16(littleEndian:bytes.loadUnaligned(fromByteOffset:$0,as:Int16.self))) / 32768 }
+            }
             let worker = session.runner ?? RoutedInferenceWorker(asr:ModelLibrary.selectedURL(for:"asr"),mt:ModelLibrary.selectedURL(for:"mt"),
                                                  route:route,
                                                  diarizer:ModelLibrary.selectedDiarizer())
             sessions[request.session]?.runner = worker
-            worker.run(samples:samples,target:session.target,sourceID:request.session,route:route, original: { [weak self] original in
+            worker.run(samples:samples, pcm16Base64: route.asr == nil ? base64PCM : nil, streamPartials: false,
+                       target:session.target,sourceID:request.session,route:route, original: { [weak self] original in
                 DispatchQueue.main.async { self?.original(original, request: request) }
             }) { [weak self] result in
                 DispatchQueue.main.async { self?.receiveResult(result,request:request) }

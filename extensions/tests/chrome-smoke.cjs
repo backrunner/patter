@@ -45,17 +45,21 @@ while True:
  h=r.read(4)
  if len(h)!=4: break
  n=struct.unpack("<I",h)[0]; m=json.loads(r.read(n)); out={"id":m["id"]}
- if m["type"]=="text":
-  out["translation"]="هذه مكتبة عامة." if m.get("target")=="Arabic" else "译:"+m["text"]
-  if m["text"]=="Test wrapping.": out["translation"]="W"*240
-  if m["text"]=="See {1} for more information.": out["translation"]="丢失占位符"
-  if m["text"]=="Press {1} to inspect {2}.": out["translation"]="检查 {2} 时按 {1}。"
+ def mt(text):
+  special={"Test wrapping.":"W"*240,"See {1} for more information.":"丢失占位符","Press {1} to inspect {2}.":"检查 {2} 时按 {1}。"}
+  return special.get(text) or ("هذه مكتبة عامة." if m.get("target")=="Arabic" else "译:"+text)
+ log=open(${JSON.stringify(path.join(scratch,"native-log"))},"a")
+ if m["type"] in ("open","info"): out["engine"]={"model":"fixture","provider":"","host":"","exposure":"thisMac"}
+ if m["type"]=="texts":
+  out["translations"]=[mt(t) for t in m["texts"]]
+  for t in m["texts"]: log.write(json.dumps(["text",m["tab"],None,t])+"\\n")
  if m["type"]=="audio":
   a=array.array("h",base64.b64decode(m["pcm16Base64"])); active=[x for x in a if abs(x)>50]
   crossings=sum((i<0)!=(j<0) for i,j in zip(active,active[1:]))
   out["text"]="voice A" if crossings<2400 else "voice B"
   out["translation"]="音频A" if crossings<2400 else "音频B"
- open(${JSON.stringify(path.join(scratch,"native-log"))},"a").write(json.dumps([m["type"],m["tab"],out.get("text"),m.get("text")])+"\\n")
+ if m["type"]!="texts": log.write(json.dumps([m["type"],m["tab"],out.get("text"),m.get("text")])+"\\n")
+ log.close()
  b=json.dumps(out).encode();sys.stdout.buffer.write(struct.pack("<I",len(b))+b);sys.stdout.buffer.flush()
 `);
     fs.chmodSync(registration.path,0o755);

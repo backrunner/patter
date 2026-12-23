@@ -32,7 +32,7 @@ struct QuickPanelView: View {
     private var style = CaptionStyle()
     @AppStorage("captionClickThrough") private var clickThrough = false
     @AppStorage("captionPositionLocked") private var positionLocked = false
-    @AppStorage("screenShortcutsEnabled") private var shortcuts = false
+    @AppStorage(ScreenShortcuts.enabledKey) private var shortcuts = true
 
     init(state: AppState, reader: ScreenTranslation, model: QuickPanelModel) {
         self.state = state
@@ -46,9 +46,9 @@ struct QuickPanelView: View {
             header
             if let issue = state.issue { notice(issue) }
             updateBanner
+            translation
             captions
-            captionWindow
-            screen
+            if !state.active.isEmpty || !state.latest.isEmpty || model.floatingHidden { captionWindow }
             Divider()
             footer
         }
@@ -287,12 +287,12 @@ struct QuickPanelView: View {
         .accessibilityLabel(l("Caption size", "字号"))
     }
 
-    // MARK: Screen translation
+    // MARK: Translation
 
-    private var screen: some View {
+    private var translation: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                sectionTitle(l("Screen translation", "屏幕翻译"))
+                sectionTitle(l("Translate", "翻译"))
                 Spacer()
                 if reader.busy || !reader.lines.isEmpty {
                     Button(l("Dismiss", "关闭")) { model.perform(.dismissScreenTranslation) }
@@ -300,19 +300,20 @@ struct QuickPanelView: View {
                 }
             }
             HStack(spacing: 6) {
-                tile(l("Region", "框选"), icon: "viewfinder", shortcut: "⌃⌥R", action: .region)
-                tile(l("Display", "全屏"), icon: "display", shortcut: "⌃⌥F", action: .display)
-                tile(l("Selection", "选中文字"), icon: "character.cursor.ibeam", shortcut: "⌃⌥T", action: .selection)
+                tile(l("Type", "输入"), icon: "keyboard", action: .quick)
+                tile(l("Selection", "选中文字"), icon: "character.cursor.ibeam", action: .selection)
+                tile(l("Region", "框选"), icon: "viewfinder", action: .region)
+                tile(l("Display", "全屏"), icon: "display", action: .display)
             }
         }
     }
 
-    private func tile(_ title: String, icon: String, shortcut: String, action: ScreenShortcuts.Action) -> some View {
+    private func tile(_ title: String, icon: String, action: ScreenShortcuts.Action) -> some View {
         Button { model.perform(.translate(action)) } label: {
             VStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 16, weight: .medium)).frame(height: 20)
                 Text(title).font(.caption).lineLimit(1).minimumScaleFactor(0.8)
-                if shortcuts { Text(verbatim: shortcut).font(.caption2).foregroundStyle(.tertiary) }
+                if shortcuts, let keys = action.combination { Text(verbatim: keys.title).font(.caption2).foregroundStyle(.tertiary) }
             }
             .frame(maxWidth: .infinity).padding(.vertical, 9)
         }

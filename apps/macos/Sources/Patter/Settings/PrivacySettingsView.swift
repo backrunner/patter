@@ -33,7 +33,7 @@ struct PrivacySettingsView: View {
                     }
                 } label: {
                     SettingsLabel(title: l("Accessibility", "辅助功能"),
-                                  detail: l("Used only to read the text you select for translation.", "仅用于读取你选中并要翻译的文字。"),
+                                  detail: l("Used to read the text you select, and to replace it when you ask.", "用于读取你选中的文字，并在你要求时替换为译文。"),
                                   icon: "accessibility")
                 }
             } header: { Text(l("System access", "系统权限")) }

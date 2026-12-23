@@ -14,6 +14,18 @@ enum AppUpdatePackage {
         return team
     }
 
+    private static func detachMount(_ mount: URL) throws {
+        for attempt in 0..<3 {
+            if (try? run("/usr/bin/hdiutil", ["detach", mount.path], failureError: .unavailable)) != nil {
+                return
+            }
+            if attempt < 2 {
+                Thread.sleep(forTimeInterval: 0.15 * Double(attempt + 1))
+            }
+        }
+        try run("/usr/bin/hdiutil", ["detach", "-force", mount.path], failureError: .unavailable)
+    }
+
     /// Called off the main actor. Verify the image before mounting, then copy
     /// out and verify the app so installation never depends on a mounted DMG.
     static func prepare(image: URL, offer: AppUpdateOffer, directory: URL, team: String) throws -> URL {
@@ -37,18 +49,19 @@ enum AppUpdatePackage {
         // An attach that reports failure can still have mounted the volume.
         var needsDetach = true
         defer {
-            if needsDetach { _ = try? run("/usr/bin/hdiutil", ["detach", mount.path]) }
+            if needsDetach { try? detachMount(mount) }
             _ = mount.path.withCString { Darwin.rmdir($0) }
             try? FileManager.default.removeItem(at: image)
         }
-        try run("/usr/bin/hdiutil", ["attach", image.path, "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount.path])
+        try run("/usr/bin/hdiutil", ["attach", image.path, "-readonly", "-nobrowse", "-noautoopen", "-noindex", "-mountpoint", mount.path],
+                failureError: .unavailable)
         let source = mount.appendingPathComponent(AppUpdateConstants.appName)
         try verifyApp(source, version: offer.manifest.version, build: offer.manifest.buildNumber, team: team)
         try Task.checkCancellation()
         let staged = directory.appendingPathComponent(AppUpdateConstants.appName)
-        try run("/usr/bin/ditto", [source.path, staged.path])
+        try run("/usr/bin/ditto", [source.path, staged.path], failureError: .unavailable)
         try verifyApp(staged, version: offer.manifest.version, build: offer.manifest.buildNumber, team: team)
-        try run("/usr/bin/hdiutil", ["detach", mount.path])
+        try detachMount(mount)
         needsDetach = false
         try FileManager.default.removeItem(at: mount)
         return staged
@@ -84,18 +97,15 @@ enum AppUpdatePackage {
         }
         var requirement = "anchor apple generic and certificate leaf[subject.OU] = \"\(team)\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
         if let identifier { requirement += " and identifier \"\(identifier)\"" }
-        do {
-            try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures", "-R", "=" + requirement, target.path])
-        } catch {
-            throw AppUpdateError.invalidSignature
-        }
+        try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--all-architectures", "-R", "=" + requirement, target.path],
+                failureError: .invalidSignature)
     }
 
     private static func verifyNotarization(_ target: URL, app: Bool) throws {
         var arguments = ["--assess", "--raw", "--type", app ? "execute" : "open"]
         if !app { arguments += ["--context", "context:primary-signature"] }
         arguments.append(target.path)
-        let output = try run("/usr/sbin/spctl", arguments)
+        let output = try run("/usr/sbin/spctl", arguments, failureError: .invalidSignature)
         guard let assessment = try PropertyListSerialization.propertyList(from: output, format: nil) as? [String: Any],
               assessment["assessment:verdict"] as? Bool == true,
               let authority = assessment["assessment:authority"] as? [String: Any],
@@ -106,7 +116,8 @@ enum AppUpdatePackage {
 
     /// System tools only: installed apps do not require Xcode or notarytool.
     @discardableResult
-    static func run(_ executable: String, _ arguments: [String]) throws -> Data {
+    static func run(_ executable: String, _ arguments: [String], failureError: AppUpdateError = .invalidSignature) throws -> Data {
+        try Task.checkCancellation()
         let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent("patter-update-command-\(UUID().uuidString)")
         guard FileManager.default.createFile(atPath: outputURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
             throw AppUpdateError.unavailable
@@ -120,17 +131,21 @@ enum AppUpdatePackage {
         process.standardError = FileHandle.nullDevice
         try process.run()
         let deadline = Date().addingTimeInterval(120)
-        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+        while process.isRunning && Date() < deadline && !Task.isCancelled {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
         if process.isRunning {
             process.terminate()
             let grace = Date().addingTimeInterval(2)
             while process.isRunning && Date() < grace { Thread.sleep(forTimeInterval: 0.05) }
             if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
             process.waitUntilExit()
+            try Task.checkCancellation()
             throw AppUpdateError.unavailable
         }
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw AppUpdateError.invalidSignature }
+        try Task.checkCancellation()
+        guard process.terminationStatus == 0 else { throw failureError }
         try output.seek(toOffset: 0)
         let data = try output.read(upToCount: 1024 * 1024 + 1) ?? Data()
         guard data.count <= 1024 * 1024 else { throw AppUpdateError.unavailable }

@@ -177,6 +177,7 @@ public struct AutomaticPlayback {
             case .stopped: return 30
             case .waiting:
                 if playback.notBefore > now { return playback.notBefore - now }
+                if playback.requested { return 0.1 }
                 switch playback.signal {
                 case .ignored: return nil
                 case .sound: return playback.began + Self.settle - now

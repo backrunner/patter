@@ -341,6 +341,8 @@ struct ModelManagementView: View {
                 Text(HubModels.hyMTLanguageNote).font(.callout).foregroundStyle(.secondary)
                 Text(HubModels.hyMTTerms).font(.callout).foregroundStyle(.secondary)
                 Link(l("Read the upstream license", "查看原始许可"), destination: HubModels.hyMTLicense)
+            } else if model.license?.lowercased().contains("gemma") == true || HubModels.isTranslateGemma(model) {
+                Link(l("Read the Google Gemma Terms of Use", "查看 Google Gemma 使用条款"), destination: HubModels.gemmaTermsURL)
             }
             let canLocalQuantize = ["asr", "mt"].contains(model.kind) && !model.isCohere
                 && (model.quantizationBits == nil || (model.quantizationBits ?? 16) >= 16)
@@ -446,8 +448,8 @@ struct ModelManagementView: View {
             "把语音转成文字，字幕必需。可按需求与设备内存选择 Qwen3-ASR（30 语种）、Cohere Transcribe 2（14 语种）、Voxtral Realtime（原生流式 13 语种）或微软 VibeVoice-ASR（流式/50+ 语种大模型）。"
         )
         case "mt": return l(
-            "Translates captions and screen text. Dedicated HY-MT3 models are recommended (102 languages); Qwen3 is available as a general alternative. Choose 4-bit for best speed/memory balance, or 8-bit for near-BF16 accuracy on 24 GB+ Macs. Not needed for Original only.",
-            "翻译字幕和屏幕文字。优先推荐专为翻译优化的 HY-MT3 系列（102 种语言），亦可按需选用 Qwen3 通用模型。常规首选 4-bit（速度与内存最均衡）；24 GB 以上内存追求近无损精度可选 8-bit。选择「仅原文」时无需下载。"
+            "Translates captions and screen text. Dedicated translators HY-MT3 (102 languages) and Google TranslateGemma-4B-IT (55+ languages) are recommended; Qwen3 is available as a general alternative. Choose 4-bit for best speed/memory balance, or 8-bit for near-BF16 accuracy on 24 GB+ Macs. Not needed for Original only.",
+            "翻译字幕和屏幕文字。优先推荐专为翻译优化的 HY-MT3 系列（102 种语言）与 Google TranslateGemma-4B-IT（55+ 种语言），亦可按需选用 Qwen3 通用模型。常规首选 4-bit（速度与内存最均衡）；24 GB 以上内存追求近无损精度可选 8-bit。选择「仅原文」时无需下载。"
         )
         case "vad": return l("Filters out music and noise so they aren't transcribed as speech.", "过滤音乐和噪声，避免被误写成字幕。")
         case "separation": return l("Automatically separates simultaneous speakers at 16 kHz whenever Speaker identification detects overlap (zero cost on non-overlapping speech).", "配合「说话人区分」使用：检测到多人同时发言时自动启用 16 kHz 语音分离，单人轮流发言时零开销。")
@@ -700,6 +702,8 @@ private struct ModelGroupRow: View {
             StatusBadge(text: l("Recommended · Translation", "首选推荐 · 专用翻译"), tint: .teal)
         case "hy-mt3-7b":
             StatusBadge(text: l("High Accuracy · Translation", "高精度 · 专用翻译"), tint: .indigo)
+        case "translategemma-4b-it":
+            StatusBadge(text: l("Google · Dedicated MT", "Google · 专用翻译"), tint: .blue)
         case "qwen3-17b", "qwen3-4b-instruct-2507":
             StatusBadge(text: l("Qwen3 General", "Qwen3 通用"), tint: .secondary)
         case "qwen3-asr-17b":
@@ -728,6 +732,11 @@ private struct ModelGroupRow: View {
             return l(
                 "Flagship 102-language dedicated translator with superior accuracy for long sentences and technical terms.",
                 "旗舰级专用翻译模型（102 种语言），长难句、专有名词与上下文语境更准确。"
+            )
+        case "translategemma-4b-it":
+            return l(
+                "Google's RL-tuned dedicated translator built on Gemma 3 (55 core + 160+ template languages) — sweet-spot 4B accuracy (~2.4 GB in 4-bit) with fused MLX acceleration.",
+                "Google 基于 Gemma 3 强化学习微调的专用翻译模型（55 种核心精调语种），4B 黄金体积（4-bit 约占 2.4 GB 内存）兼顾长难句自然度与 MLX 融合极速推理。"
             )
         case "qwen3-17b":
             return l(

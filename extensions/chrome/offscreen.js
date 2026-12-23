@@ -36,8 +36,10 @@ async function start(m) {
       if (s.stopped) return;
       const bytes = new Uint8Array(e.data.buffer);
       const clock = analysis.getOutputTimestamp();
-      const endTimeMs = Math.round(performance.timeOrigin + clock.performanceTime
-          + (e.data.endFrame / analysis.sampleRate - clock.contextTime) * 1000);
+      const endTimeMs = clock.performanceTime > 0
+          ? Math.round(performance.timeOrigin + clock.performanceTime
+              + (e.data.endFrame / analysis.sampleRate - clock.contextTime) * 1000)
+          : Date.now();
       let packed = "";
       for (let i=0;i<bytes.length;i+=8192) packed += String.fromCharCode(...bytes.subarray(i,i+8192));
       report(s,"pcm",{pcm:btoa(packed),endTimeMs});

@@ -15,6 +15,7 @@ const DRAFT_INTERVAL: usize = FRAME * 18; // 360 ms live draft cadence matching 
 const RMS_FLOOR: f64 = 0.003;
 const SAMPLE_NS: u64 = 62_500;
 const CLOCK_TOLERANCE_NS: u64 = 200_000_000;
+const CLOCK_SUSPEND_NS: u64 = 2_000_000_000;
 const READY_LIMIT: usize = 3;
 
 pub(crate) struct AudioSegment {
@@ -109,6 +110,7 @@ impl Clock {
 pub(crate) struct Track {
     pub epoch: u64,
     clock: Option<Clock>,
+    last_end_ns: u64,
     frame: Vec<f32>,
     utterance: Utterance,
     next_id: u64,
@@ -124,6 +126,7 @@ impl Track {
         Self {
             epoch,
             clock: None,
+            last_end_ns: 0,
             frame: Vec::with_capacity(FRAME),
             utterance: Utterance::default(),
             next_id: 0,
@@ -137,6 +140,7 @@ impl Track {
 
     fn enqueue(&mut self, (start, pcm): (u64, Vec<f32>), clock: Clock) {
         let segment = clock.segment(self.next_id, start, pcm);
+        self.last_end_ns = self.last_end_ns.max(segment.end_ns);
         self.next_id += 1;
         if self.ready.len() == READY_LIMIT {
             self.ready.pop_front();
@@ -164,18 +168,36 @@ impl Track {
         ))
     }
 
-    fn consume_frame(&mut self, start: u64, clock: Clock) {
+    fn consume_frame(&mut self, start: u64, clock: Clock, hw_frame_end_ns: Option<u64>) {
         let completed = self.utterance.frame(start, &self.frame);
         self.frame.clear();
         if let Some(segment) = completed {
             self.enqueue(segment, clock);
+            if self.utterance.pcm.is_empty()
+                && let Some(hw_ns) = hw_frame_end_ns
+            {
+                let cut_sample = start + FRAME as u64;
+                let buffered = self.utterance.history.len() as u64;
+                let anchor_sample = cut_sample - buffered;
+                let anchor_ns = hw_ns
+                    .saturating_sub(buffered * SAMPLE_NS)
+                    .max(self.last_end_ns);
+                let updated = Clock {
+                    start: anchor_sample,
+                    time_ns: anchor_ns,
+                    next: clock.next,
+                };
+                if updated.time(clock.next).is_some() {
+                    self.clock = Some(updated);
+                }
+            }
         }
     }
 
     pub fn flush(&mut self) {
         if let Some(clock) = self.clock {
             if !self.frame.is_empty() {
-                self.consume_frame(clock.next - self.frame.len() as u64, clock);
+                self.consume_frame(clock.next - self.frame.len() as u64, clock, None);
             }
             if let Some(segment) = self.utterance.finish() {
                 self.enqueue(segment, clock);
@@ -204,18 +226,63 @@ impl Track {
                 return false;
             }
             let expected_ns = old.time(old.next).expect("accepted clock");
-            if start == old.next && expected_ns.abs_diff(ns) <= CLOCK_TOLERANCE_NS {
-                clock = Clock { next: end, ..old };
+            if start == old.next {
+                if ns.saturating_add(CLOCK_SUSPEND_NS) < expected_ns {
+                    return false;
+                }
+                if ns > expected_ns.saturating_add(CLOCK_SUSPEND_NS) {
+                    let worst_case = Clock {
+                        start,
+                        time_ns: ns.max(expected_ns).max(self.last_end_ns),
+                        next: end,
+                    };
+                    if worst_case.time(end).is_none() {
+                        return false;
+                    }
+                    self.flush();
+                    self.gaps += 1;
+                    clock = Clock {
+                        start,
+                        time_ns: ns.max(self.last_end_ns),
+                        next: end,
+                    };
+                } else if expected_ns.abs_diff(ns) <= CLOCK_TOLERANCE_NS
+                    || !self.utterance.pcm.is_empty()
+                {
+                    clock = Clock { next: end, ..old };
+                } else {
+                    let buffered = (self.frame.len() + self.utterance.history.len()) as u64;
+                    let anchor_sample = start - buffered;
+                    let anchor_ns = ns.saturating_sub(buffered * SAMPLE_NS).max(self.last_end_ns);
+                    clock = Clock {
+                        start: anchor_sample,
+                        time_ns: anchor_ns,
+                        next: end,
+                    };
+                }
                 if clock.time(end).is_none() {
                     return false;
                 }
             } else {
-                if ns < expected_ns {
+                if ns.saturating_add(CLOCK_SUSPEND_NS) < expected_ns {
+                    return false;
+                }
+                let candidate = Clock {
+                    start,
+                    time_ns: ns.max(expected_ns).max(self.last_end_ns),
+                    next: end,
+                };
+                if candidate.time(end).is_none() {
                     return false;
                 }
                 self.flush();
                 self.gaps += 1;
                 self.missing = self.missing.saturating_add(start - old.next);
+                clock = Clock {
+                    start,
+                    time_ns: ns.max(expected_ns).max(self.last_end_ns),
+                    next: end,
+                };
             }
         }
         self.clock = Some(clock);
@@ -233,7 +300,13 @@ impl Track {
                 }));
             offset += len;
             if self.frame.len() == FRAME {
-                self.consume_frame(start + offset as u64 - FRAME as u64, clock);
+                let active_clock = self.clock.expect("initialized clock");
+                let hw_frame_end_ns = ns.checked_add((offset as u64).saturating_mul(SAMPLE_NS));
+                self.consume_frame(
+                    start + offset as u64 - FRAME as u64,
+                    active_clock,
+                    hw_frame_end_ns,
+                );
             }
         }
         true

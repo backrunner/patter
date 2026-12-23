@@ -57,6 +57,7 @@ enum InterfacePreview {
         for page in AppState.Page.workspace { shots.append(("window-" + page.rawValue, page, .aqua, wide)) }
         for (name, page, appearance, size) in shots {
             let state = AppState(initialPage: page)
+            if page == .translate { state.quickTranslator.show("The library opens on Friday.", origin: .typed) }
             // The same window the app opens, so toolbar and sidebar glass match.
             let window = ControlWindow.make(size: size, state: state)
             window.appearance = NSAppearance(named: appearance)
@@ -69,6 +70,8 @@ enum InterfacePreview {
             settle(app)
             try snapshot(window, to: directory.appending(path: name + ".png"))
         }
+        try renderQuickWindow(in: directory, app)
+        try renderUsage(in: directory, app)
         // The quick panel opens from the menu bar icon. Here a plain window stands in for
         // the menu bar and sits behind the panel, so its glass samples a neutral backdrop.
         for (name, appearance) in [("quick-panel-light", NSAppearance.Name.aqua), ("quick-panel-dark", .darkAqua)] {
@@ -94,6 +97,55 @@ enum InterfacePreview {
             settle(app)
             guard let panel = host.view.window else { throw PatterError("The quick panel did not open") }
             try snapshot(panel, to: directory.appending(path: name + ".png"))
+        }
+    }
+
+    /// The usage page with invented counts in a temporary ledger.
+    static func renderUsage(in directory: URL, _ app: NSApplication) throws {
+        let url = FileManager.default.temporaryDirectory.appending(path: "patter-usage-\(getpid()).sqlite")
+        defer { for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: url.path + suffix) } }
+        let ledger = UsageLedger(url: url, recording: true)
+        let week = UsageRange.week.interval(containing: Date())
+        for day in 0..<7 {
+            for (index, (provider, model)) in [("", "hy-mt3-18b-4bit"), ("Example Cloud", "example-small"), ("Studio Mac", "patter-mt")].enumerated() {
+                var usage = TokenUsage()
+                usage.input = 1_400 + (day * 977 + index * 2_311) % 5_200
+                usage.output = 900 + (day * 613 + index * 1_709) % 3_900
+                usage.estimated = index != 1
+                ledger.record(provider: provider, model: model, usage: usage, at: week.start.addingTimeInterval(Double(day) * 86_400 + 40_000))
+            }
+        }
+        ledger.drain()
+        for (name, appearance) in [("usage-light", NSAppearance.Name.aqua), ("usage-dark", .darkAqua)] {
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 690, height: 640), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: appearance)
+            app.appearance = window.appearance
+            window.contentView = NSHostingView(rootView: UsageView(ledger: ledger))
+            window.center(); window.makeKeyAndOrderFront(nil)
+            defer { window.close() }
+            settle(app); settle(app)
+            try snapshot(window, to: directory.appending(path: name + ".png"))
+        }
+    }
+
+    /// The quick window with a finished translation, over a neutral backdrop.
+    static func renderQuickWindow(in directory: URL, _ app: NSApplication) throws {
+        for (name, appearance) in [("quick-translate-light", NSAppearance.Name.aqua), ("quick-translate-dark", .darkAqua)] {
+            let translator = QuickTranslator { text, target, _, _, _ in target == "English" ? "The library opens on Friday." : "图书馆星期五开放。" }
+            let window = NSWindow(contentRect: .zero, styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+            window.titlebarAppearsTransparent = true
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: appearance)
+            app.appearance = window.appearance
+            let host = NSHostingController(rootView: QuickTranslateWindow.makeContent(model: translator, onReplace: {}, onConnections: {}).padding(20))
+            host.sizingOptions = .preferredContentSize
+            window.contentViewController = host
+            translator.show("The library opens on Friday.", origin: .clipboard)
+            window.center(); window.makeKeyAndOrderFront(nil)
+            defer { window.close() }
+            settle(app)
+            try snapshot(window, to: directory.appending(path: name + ".png"))
         }
     }
 

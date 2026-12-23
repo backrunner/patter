@@ -202,6 +202,103 @@ final class HYMTAdapterTests: XCTestCase {
 
         // Verify <think> sanitizer protects non-HY-MT models (e.g. Qwen3) while leaving HY-MT untouched.
         XCTAssertEqual(TranslationEngine.cleanOutput("<think>reasoning</think>\n你好世界", isHYMT: false), "你好世界")
+        XCTAssertEqual(TranslationEngine.cleanOutput("你好世界<end_of_turn>\n", isHYMT: false), "你好世界")
         XCTAssertEqual(TranslationEngine.cleanOutput("你好世界", isHYMT: true), "你好世界")
+    }
+
+    func testTranslateGemmaAdapterLanguageMappingAndDetection() throws {
+        // Every built-in Patter target language code and name must map to a verified TranslateGemma code.
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "Chinese", script: .simplified), "zh-Hans")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "Chinese", script: .traditional), "zh-Hant")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "Simplified Chinese"), "zh-Hans")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "Traditional Chinese"), "zh-Hant")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "Cantonese"), "zh-Hant")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "yue"), "zh-Hant")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "zh-CN"), "zh-Hans")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "zh-TW"), "zh-TW")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "zh-HK"), "zh-Hant")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "Filipino"), "fil-PH")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "fil"), "fil-PH")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "Brazilian Portuguese"), "pt-BR")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "pt_BR"), "pt-BR")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "es-MX"), "es")
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "fr-CA"), "fr")
+        XCTAssertNil(TranslateGemmaAdapter.languageCode(for: "Klingon"))
+
+        for lang in ["English", "Chinese", "Japanese", "Korean", "French", "German", "Spanish",
+                     "Portuguese", "Russian", "Arabic", "Hindi", "Vietnamese", "Thai", "Indonesian",
+                     "Turkish", "Italian", "Dutch", "Polish", "Swedish", "Danish", "Finnish", "Greek",
+                     "Czech", "Hungarian", "Romanian", "Ukrainian", "Hebrew", "Persian", "Filipino", "Malay"] {
+            let code = try XCTUnwrap(TranslateGemmaAdapter.languageCode(for: lang), "Missing \(lang)")
+            XCTAssertTrue(TranslateGemmaAdapter.supportedCodes.contains(code), "Unverified code \(code) for \(lang)")
+        }
+
+        // Structured message generation + source fallback when source == nil.
+        let zhOut = try TranslateGemmaAdapter.messages(
+            text: "Good morning.",
+            source: nil,
+            target: "Chinese",
+            targetScript: .traditional
+        )
+        XCTAssertEqual(zhOut.sourceCode, "en")
+        XCTAssertEqual(zhOut.targetCode, "zh-Hant")
+        XCTAssertEqual(zhOut.messages.count, 1)
+        XCTAssertEqual(zhOut.messages[0]["role"] as? String, "user")
+        let content = try XCTUnwrap(zhOut.messages[0]["content"] as? [[String: String]])
+        XCTAssertEqual(content.count, 1)
+        XCTAssertEqual(content[0]["type"], "text")
+        XCTAssertEqual(content[0]["source_lang_code"], "en")
+        XCTAssertEqual(content[0]["target_lang_code"], "zh-Hant")
+        XCTAssertEqual(content[0]["text"], "Good morning.")
+
+        let enOut = try TranslateGemmaAdapter.messages(text: "早上好。", source: nil, target: "English")
+        XCTAssertEqual(enOut.sourceCode, "zh-Hans")
+        XCTAssertEqual(enOut.targetCode, "en")
+
+        // Mixed-language speech whose dominant script matches target must NOT prompt source == target;
+        // whereas Chinese script conversion (`zh-Hans` -> `zh-Hant`) MUST preserve distinct Chinese codes.
+        let mixedZh = try TranslateGemmaAdapter.messages(
+            text: "大家同意了 plus free lunch",
+            source: "Chinese",
+            target: "Chinese",
+            targetScript: .simplified
+        )
+        XCTAssertEqual(mixedZh.sourceCode, "en")
+        XCTAssertEqual(mixedZh.targetCode, "zh-Hans")
+
+        let scriptConvert = try TranslateGemmaAdapter.messages(
+            text: "早上好。",
+            source: "zh-Hans",
+            target: "Chinese",
+            targetScript: .traditional
+        )
+        XCTAssertEqual(scriptConvert.sourceCode, "zh-Hans")
+        XCTAssertEqual(scriptConvert.targetCode, "zh-Hant")
+
+        // Non-Chinese language must ignore Chinese script parameter.
+        XCTAssertEqual(TranslateGemmaAdapter.languageCode(for: "French", script: .traditional), "fr")
+        XCTAssertThrowsError(try TranslateGemmaAdapter.messages(text: "Hi", source: "en", target: "Klingon"))
+
+        // Detection across marker file, directory name, and chat_template.jinja.
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        defer { try? fm.removeItem(at: base) }
+
+        let plainDir = base.appending(path: "generic-mt", directoryHint: .isDirectory)
+        try fm.createDirectory(at: plainDir, withIntermediateDirectories: true)
+        XCTAssertFalse(TranslateGemmaAdapter.isTranslateGemma(in: plainDir))
+
+        try Data("translategemma\n".utf8).write(to: plainDir.appending(path: "patter-translation-adapter"))
+        XCTAssertTrue(TranslateGemmaAdapter.isTranslateGemma(in: plainDir))
+
+        let namedDir = base.appending(path: "translategemma-4b-it-4bit", directoryHint: .isDirectory)
+        try fm.createDirectory(at: namedDir, withIntermediateDirectories: true)
+        XCTAssertTrue(TranslateGemmaAdapter.isTranslateGemma(in: namedDir))
+
+        let jinjaDir = base.appending(path: "hub-imported-gemma", directoryHint: .isDirectory)
+        try fm.createDirectory(at: jinjaDir, withIntermediateDirectories: true)
+        try Data("{{ content['source_lang_code'] }} -> {{ content['target_lang_code'] }}".utf8)
+            .write(to: jinjaDir.appending(path: "chat_template.jinja"))
+        XCTAssertTrue(TranslateGemmaAdapter.isTranslateGemma(in: jinjaDir))
     }
 }

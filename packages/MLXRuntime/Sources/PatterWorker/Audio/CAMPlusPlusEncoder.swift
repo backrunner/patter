@@ -25,6 +25,22 @@ final class CAMPlusPlusEncoder: VoiceprintEncoder {
         }
     }
 
+    private static let compiledBNReLU: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = MLX.compile(shapeless: true) { x, s, b in
+        MLX.maximum(x * s + b, Float(0))
+    }
+
+    private static let compiledBNAddReLU: @Sendable (MLXArray, MLXArray, MLXArray, MLXArray) -> MLXArray = MLX.compile(shapeless: true) { x, s, b, sc in
+        MLX.maximum((x * s + b) + sc, Float(0))
+    }
+
+    private static let compiledReLU: @Sendable (MLXArray) -> MLXArray = MLX.compile(shapeless: true) { x in
+        MLX.maximum(x, Float(0))
+    }
+
+    private static let compiledMaskGate: @Sendable (MLXArray, MLXArray) -> MLXArray = MLX.compile(shapeless: true) { y, logits in
+        y * MLX.sigmoid(logits)
+    }
+
     private struct FoldedBN {
         let scale: MLXArray
         let shift: MLXArray
@@ -56,6 +72,10 @@ final class CAMPlusPlusEncoder: VoiceprintEncoder {
         func callAsFunction(_ x: MLXArray) -> MLXArray {
             x * scale + shift
         }
+
+        func relu(_ x: MLXArray) -> MLXArray {
+            CAMPlusPlusEncoder.compiledBNReLU(x, scale, shift)
+        }
     }
 
     private struct ResBlock2D {
@@ -84,15 +104,15 @@ final class CAMPlusPlusEncoder: VoiceprintEncoder {
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
             let s1 = IntOrPair((freqStride, 1))
-            var out = MLX.maximum(bn1(MLX.conv2d(x, conv1W, stride: s1, padding: IntOrPair((1, 1)))), Float(0))
-            out = bn2(MLX.conv2d(out, conv2W, stride: IntOrPair((1, 1)), padding: IntOrPair((1, 1))))
+            let out1 = bn1.relu(MLX.conv2d(x, conv1W, stride: s1, padding: IntOrPair((1, 1))))
+            let conv2Out = MLX.conv2d(out1, conv2W, stride: IntOrPair((1, 1)), padding: IntOrPair((1, 1)))
             let sc: MLXArray
             if let sw = shortcutW, let sbn = shortcutBN {
                 sc = sbn(MLX.conv2d(x, sw, stride: s1, padding: IntOrPair((0, 0))))
             } else {
                 sc = x
             }
-            return MLX.maximum(out + sc, Float(0))
+            return CAMPlusPlusEncoder.compiledBNAddReLU(conv2Out, bn2.scale, bn2.shift, sc)
         }
     }
 
@@ -120,15 +140,15 @@ final class CAMPlusPlusEncoder: VoiceprintEncoder {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            var h = MLX.matmul(MLX.maximum(bn1(x), Float(0)), linear1W)
-            h = MLX.maximum(bn2(h), Float(0))
+            var h = MLX.matmul(bn1.relu(x), linear1W)
+            h = bn2.relu(h)
             let y = MLX.conv1d(h, localW, stride: 1, padding: dilation, dilation: dilation)
             let globalMean = h.mean(axis: 1, keepDims: true)
             let seg = CAMPlusPlusEncoder.segmentAveragePool(h, segLen: 100)
             let ctx = globalMean + seg
-            let m1 = MLX.maximum(MLX.matmul(ctx, camL1W) + camL1B, Float(0))
-            let mask = MLX.sigmoid(MLX.matmul(m1, camL2W) + camL2B)
-            return MLX.concatenated([x, y * mask], axis: -1)
+            let m1 = CAMPlusPlusEncoder.compiledReLU(MLX.addMM(camL1B, ctx, camL1W))
+            let gated = CAMPlusPlusEncoder.compiledMaskGate(y, MLX.addMM(camL2B, m1, camL2W))
+            return MLX.concatenated([x, gated], axis: -1)
         }
     }
 
@@ -142,7 +162,7 @@ final class CAMPlusPlusEncoder: VoiceprintEncoder {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
-            MLX.matmul(MLX.maximum(bn(x), Float(0)), linearW)
+            MLX.matmul(bn.relu(x), linearW)
         }
     }
 
@@ -340,21 +360,28 @@ final class CAMPlusPlusEncoder: VoiceprintEncoder {
         vDSP_mmul(powerMatrix, 1, melBank, 1, &feats, 1,
                   vDSP_Length(numFrames), vDSP_Length(numMel), vDSP_Length(numBins))
 
-        // Log + per-mel-bin mean normalization (CMN).
+        // Vectorized floor + natural log via Accelerate vvlogf + per-mel-bin CMN.
+        var lo: Float = 1e-10
+        var hi: Float = Float.greatestFiniteMagnitude
+        let totalCount = feats.count
+        vDSP_vclip(feats, 1, &lo, &hi, &feats, 1, vDSP_Length(totalCount))
+        var n32 = Int32(totalCount)
+        vvlogf(&feats, feats, &n32)
+
         var colMeans = [Float](repeating: 0, count: numMel)
         for f in 0..<numFrames {
             let base = f * numMel
-            for m in 0..<numMel {
-                let v = log(max(feats[base + m], 1e-10))
-                feats[base + m] = v
-                colMeans[m] += v
+            feats.withUnsafeBufferPointer { src in
+                vDSP_vadd(colMeans, 1, src.baseAddress! + base, 1, &colMeans, 1, vDSP_Length(numMel))
             }
         }
-        let invF = 1.0 / Float(max(1, numFrames))
-        for m in 0..<numMel { colMeans[m] *= invF }
+        var invF = 1.0 / Float(max(1, numFrames))
+        vDSP_vsmul(colMeans, 1, &invF, &colMeans, 1, vDSP_Length(numMel))
         for f in 0..<numFrames {
             let base = f * numMel
-            for m in 0..<numMel { feats[base + m] -= colMeans[m] }
+            feats.withUnsafeMutableBufferPointer { dst in
+                vDSP_vsub(colMeans, 1, dst.baseAddress! + base, 1, dst.baseAddress! + base, 1, vDSP_Length(numMel))
+            }
         }
         return (feats, numFrames)
     }
@@ -369,17 +396,17 @@ final class CAMPlusPlusEncoder: VoiceprintEncoder {
 
         // [numFrames, 80] -> [1, 80, numFrames, 1] (NHWC with H=freq, W=time)
         var x = MLXArray(feats, [numFrames, 80]).transposed(1, 0).reshaped(1, 80, numFrames, 1).asType(.float16)
-        x = MLX.maximum(headBN1(MLX.conv2d(x, headConv1W, stride: IntOrPair((1, 1)), padding: IntOrPair((1, 1)))), Float(0))
+        x = headBN1.relu(MLX.conv2d(x, headConv1W, stride: IntOrPair((1, 1)), padding: IntOrPair((1, 1))))
         x = headLayer1_0(x)
         x = headLayer1_1(x)
         x = headLayer2_0(x)
         x = headLayer2_1(x)
-        x = MLX.maximum(headBN2(MLX.conv2d(x, headConv2W, stride: IntOrPair((2, 1)), padding: IntOrPair((1, 1)))), Float(0))
+        x = headBN2.relu(MLX.conv2d(x, headConv2W, stride: IntOrPair((2, 1)), padding: IntOrPair((1, 1))))
 
         // [1, 10, T, 32] -> [1, T, 32 * 10 = 320] (matches PyTorch (B, C, F, T).reshape(B, C*F, T))
         let fDim = x.dim(1), tDim = x.dim(2), cDim = x.dim(3)
         x = x.transposed(0, 2, 3, 1).reshaped(1, tDim, cDim * fDim)
-        x = MLX.maximum(tdnnBN(MLX.conv1d(x, tdnnW, stride: 2, padding: 2)), Float(0))
+        x = tdnnBN.relu(MLX.conv1d(x, tdnnW, stride: 2, padding: 2))
 
         for bIdx in 0..<blocks.count {
             for layer in blocks[bIdx] {
@@ -389,7 +416,7 @@ final class CAMPlusPlusEncoder: VoiceprintEncoder {
             asyncEval(x)
         }
 
-        let outF32 = MLX.maximum(outBN(x), Float(0)).asType(.float32) // [1, T', 512]
+        let outF32 = outBN.relu(x).asType(.float32) // [1, T', 512]
         let tOut = max(1, outF32.dim(1))
         let mean = outF32.mean(axis: 1) // [1, 512]
         let diff = outF32 - mean.expandedDimensions(axis: 1)
@@ -462,16 +489,16 @@ final class CAMPlusPlusEncoder: VoiceprintEncoder {
                 }
             }
             var x = MLXArray(paddedBatch, [b, maxFrames, 80]).transposed(0, 2, 1).reshaped(b, 80, maxFrames, 1).asType(.float16)
-            x = MLX.maximum(headBN1(MLX.conv2d(x, headConv1W, stride: IntOrPair((1, 1)), padding: IntOrPair((1, 1)))), Float(0))
+            x = headBN1.relu(MLX.conv2d(x, headConv1W, stride: IntOrPair((1, 1)), padding: IntOrPair((1, 1))))
             x = headLayer1_0(x)
             x = headLayer1_1(x)
             x = headLayer2_0(x)
             x = headLayer2_1(x)
-            x = MLX.maximum(headBN2(MLX.conv2d(x, headConv2W, stride: IntOrPair((2, 1)), padding: IntOrPair((1, 1)))), Float(0))
+            x = headBN2.relu(MLX.conv2d(x, headConv2W, stride: IntOrPair((2, 1)), padding: IntOrPair((1, 1))))
 
             let fDim = x.dim(1), tDim = x.dim(2), cDim = x.dim(3)
             x = x.transposed(0, 2, 3, 1).reshaped(b, tDim, cDim * fDim)
-            x = MLX.maximum(tdnnBN(MLX.conv1d(x, tdnnW, stride: 2, padding: 2)), Float(0))
+            x = tdnnBN.relu(MLX.conv1d(x, tdnnW, stride: 2, padding: 2))
 
             for bIdx in 0..<blocks.count {
                 for layer in blocks[bIdx] {
@@ -481,7 +508,7 @@ final class CAMPlusPlusEncoder: VoiceprintEncoder {
                 asyncEval(x)
             }
 
-            let outF32 = MLX.maximum(outBN(x), Float(0)).asType(.float32) // [B, tOutMax, 512]
+            let outF32 = outBN.relu(x).asType(.float32) // [B, tOutMax, 512]
             let tOutMax = max(1, outF32.dim(1))
             var maskData = [Float](repeating: 0, count: b * tOutMax)
             var countsData = [Float](repeating: 1, count: b)

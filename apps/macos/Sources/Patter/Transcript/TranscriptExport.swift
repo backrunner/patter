@@ -97,7 +97,15 @@ enum TranscriptExport {
                 try handle?.close()
                 let safeName = row.source.components(separatedBy: CharacterSet(charactersIn: "/:\\").union(.controlCharacters))
                     .joined(separator: "-")
-                let stem = String(decoding: safeName.utf8.prefix(96), as: UTF8.self)
+                var stem = ""
+                var utf8Count = 0
+                for ch in safeName {
+                    let chBytes = ch.utf8.count
+                    if utf8Count + chBytes > 96 { break }
+                    stem.append(ch)
+                    utf8Count += chBytes
+                }
+                if stem.isEmpty { stem = "Track" }
                 let file = split ? stage.appending(path: "\(row.sourceID)-\(stem).\(format.rawValue)") : stage
                 try Data((format == .vtt ? "WEBVTT\n\n" : "").utf8).write(to: file, options: .withoutOverwriting)
                 handle = try FileHandle(forWritingTo: file)

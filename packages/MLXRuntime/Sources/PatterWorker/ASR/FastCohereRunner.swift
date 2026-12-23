@@ -31,11 +31,17 @@ struct CohereProjection {
         return widths.allSatisfy { partitions($0) == merged }
     }
 
-    func callAsFunction(_ x: MLXArray) -> [MLXArray] {
+    func packedIfFusable(_ x: MLXArray) -> MLXArray? {
         guard Self.canFuse(rows: x.dim(1), input: x.dim(-1), widths: widths, group: group) else {
+            return nil
+        }
+        return packed(x)
+    }
+
+    func callAsFunction(_ x: MLXArray) -> [MLXArray] {
+        guard let y = packedIfFusable(x) else {
             return original.map { $0(x) }
         }
-        let y = packed(x)
         if widths.count == 2 { return split(y, parts: 2, axis: -1) }
         return split(y, indices: [widths[0], widths[0] + widths[1]], axis: -1)
     }
@@ -58,6 +64,7 @@ final class FastCohereRunner {
     private let embedding: Embedding
     private let decoder: [DecoderBlock]
     private let norm: RMSNorm
+    private let decoderAddRMSNorm: (@Sendable (MLXArray, MLXArray, MLXArray) -> (MLXArray, MLXArray))?
     private let output: Linear?
 
     private enum Unsupported: Error { case layout, missing(String) }
@@ -117,6 +124,13 @@ final class FastCohereRunner {
         embedding = try m.get("model.decoder.embed_tokens")
         decoder = try (0..<d.numHiddenLayers).map { try DecoderBlock(m, "model.decoder.layers.\($0)", d) }
         norm = try m.get("model.decoder.norm")
+        let decEps = norm.eps
+        let uniformDecoderEps = decoder.allSatisfy {
+            abs($0.beforeSelf.eps - decEps) < 1e-12
+                && abs($0.beforeCross.eps - decEps) < 1e-12
+                && abs($0.beforeMLP.eps - decEps) < 1e-12
+        }
+        decoderAddRMSNorm = uniformDecoderEps ? FusedOps.makeAddRMSNorm(eps: decEps) : nil
         output = c.tieWordEmbeddings ? nil : try m.get("proj_out")
         eval(filters, window)
     }
@@ -130,6 +144,9 @@ final class FastCohereRunner {
         }
 
         func callAsFunction(_ x: MLXArray) -> MLXArray {
+            if let merged = gateUp.packedIfFusable(x) {
+                return down(FusedOps.gateUpSwiglu(merged))
+            }
             let parts = gateUp(x)
             return down(FusedOps.swiglu(parts[0], parts[1]))
         }
@@ -146,6 +163,7 @@ final class FastCohereRunner {
         let dim: Int
         let scale: Float
         let rope: RoPE
+        let invFreq: MLXArray?
 
         init(_ m: Modules, _ path: String, heads: Int, kv: Int, dim: Int, theta: Float, cross: Bool = false) throws {
             self.heads = heads
@@ -158,6 +176,11 @@ final class FastCohereRunner {
             qNorm = try m.get(path + ".q_norm")
             kNorm = try m.get(path + ".k_norm")
             out = try m.get(path + ".o_proj")
+            if !cross, abs(qNorm.eps - kNorm.eps) < 1e-12, dim == 64 || dim == 128 || dim == 256 {
+                invFreq = FusedMetalKernels.makeInvFreq(headDim: dim, base: theta)
+            } else {
+                invFreq = nil
+            }
         }
 
         func memory(_ x: MLXArray) -> (MLXArray, MLXArray) {
@@ -173,18 +196,51 @@ final class FastCohereRunner {
             let t = x.dim(1)
             let y: MLXArray
             if let memory, let query {
-                let q = qNorm(query(x).reshaped(1, t, heads, dim)).transposed(0, 2, 1, 3)
+                let q = t == 1
+                    ? MLXFast.rmsNorm(query(x).reshaped(1, heads, 1, dim), weight: qNorm.weight, eps: qNorm.eps)
+                    : qNorm(query(x).reshaped(1, t, heads, dim)).transposed(0, 2, 1, 3)
                 y = MLXFast.scaledDotProductAttention(queries: q, keys: memory.0, values: memory.1, scale: scale, mask: mask)
             } else {
-                let qkv = projection(x)
                 let offset = cache?.offset ?? 0
-                let q = qNorm(qkv[0].reshaped(1, t, heads, dim)).transposed(0, 2, 1, 3)
-                let k = kNorm(qkv[1].reshaped(1, t, kvHeads, dim)).transposed(0, 2, 1, 3)
-                let v = qkv[2].reshaped(1, t, kvHeads, dim).transposed(0, 2, 1, 3)
-                y = attentionWithCacheUpdate(queries: rope(q, offset: offset), keys: rope(k, offset: offset),
-                                             values: v, cache: cache, scale: scale, mask: mask)
+                let q: MLXArray
+                let k: MLXArray
+                let v: MLXArray
+                if let invFreq,
+                   let fusedQKV = projection.packedIfFusable(x),
+                   let split = FusedMetalKernels.qkvSplitNormRoPE(
+                       fusedQKV,
+                       qWeight: qNorm.weight,
+                       kWeight: kNorm.weight,
+                       invFreq: invFreq,
+                       offset: offset,
+                       eps: qNorm.eps,
+                       numHeads: heads,
+                       numKvHeads: kvHeads,
+                       headDim: dim,
+                       normFirst: true
+                   ) {
+                    (q, k, v) = split
+                } else {
+                    let qkv = projection(x)
+                    if t == 1 {
+                        q = rope(MLXFast.rmsNorm(qkv[0].reshaped(1, heads, 1, dim), weight: qNorm.weight, eps: qNorm.eps), offset: offset)
+                        k = rope(MLXFast.rmsNorm(qkv[1].reshaped(1, kvHeads, 1, dim), weight: kNorm.weight, eps: kNorm.eps), offset: offset)
+                        v = qkv[2].reshaped(1, kvHeads, 1, dim)
+                    } else {
+                        q = rope(qNorm(qkv[0].reshaped(1, t, heads, dim)).transposed(0, 2, 1, 3), offset: offset)
+                        k = rope(kNorm(qkv[1].reshaped(1, t, kvHeads, dim)).transposed(0, 2, 1, 3), offset: offset)
+                        v = qkv[2].reshaped(1, t, kvHeads, dim).transposed(0, 2, 1, 3)
+                    }
+                }
+                if let cache {
+                    let (ck, cv) = cache.update(keys: k, values: v)
+                    y = MLXFast.scaledDotProductAttention(queries: q, keys: ck, values: cv, scale: scale, mask: mask)
+                } else {
+                    y = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: mask)
+                }
             }
-            return out(y.transposed(0, 2, 1, 3).reshaped(1, t, -1))
+            let outIn = t == 1 ? y.reshaped(1, 1, -1) : y.transposed(0, 2, 1, 3).reshaped(1, t, -1)
+            return out(outIn)
         }
     }
 
@@ -193,7 +249,7 @@ final class FastCohereRunner {
         let attention: Attention
         let beforeFirst, beforeSecond, beforeAttention, beforeConv: RMSNorm
         let expand, depthwise, contract: Conv1d
-        let mean, inverseStd, weight, bias: MLXArray
+        let bnScale, bnShift: MLXArray
 
         init(_ m: Modules, _ path: String, _ c: CohereTranscribe2EncoderConfig) throws {
             first = try FeedForward(m, path + ".feed_forward1")
@@ -211,32 +267,35 @@ final class FastCohereRunner {
             let params = Dictionary(uniqueKeysWithValues: norm.parameters().flattened())
             guard let mean = params["running_mean"], let variance = params["running_var"],
                   let weight = params["weight"], let bias = params["bias"] else { throw Unsupported.layout }
-            self.mean = mean
-            self.weight = weight
-            self.bias = bias
-            inverseStd = rsqrt(variance + Float(1e-5))
-            eval(inverseStd)
+            let invStd = rsqrt(variance.asType(.float32) + Float(1e-5))
+            let scaleF32 = weight.asType(.float32) * invStd
+            let shiftF32 = bias.asType(.float32) - mean.asType(.float32) * scaleF32
+            bnScale = scaleF32.asType(weight.dtype)
+            bnShift = shiftF32.asType(weight.dtype)
+            eval(bnScale, bnShift)
         }
 
         func callAsFunction(_ x: MLXArray, mask: MLXArray, valid: MLXArray) -> MLXArray {
-            var x = x + 0.5 * first(beforeFirst(x))
+            var x = FastCohereRunner.halfResidual(x, first(beforeFirst(x)))
             x = x + attention(beforeAttention(x), mask: .array(mask))
             let parts = split(expand(beforeConv(x)), parts: 2, axis: -1)
             let gated = FastCohereRunner.maskedGLU(parts[0], parts[1], valid)
-            let activated = FastCohereRunner.batchNormSiLU([depthwise(gated), mean, inverseStd, weight, bias])[0]
+            let activated = FastCohereRunner.foldedBatchNormSiLU(depthwise(gated), bnScale, bnShift)
             x = x + contract(activated)
-            return x + 0.5 * second(beforeSecond(x))
+            return FastCohereRunner.halfResidual(x, second(beforeSecond(x)))
         }
     }
+
+    private static let halfResidual: @Sendable (MLXArray, MLXArray) -> MLXArray =
+        MLX.compile(shapeless: true) { x, delta in x + Float(0.5) * delta }
 
     private static let maskedGLU: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray =
         MLX.compile(shapeless: true) { signal, gate, valid in signal * sigmoid(gate) * valid }
 
-    private static let batchNormSiLU: @Sendable ([MLXArray]) -> [MLXArray] =
-        MLX.compile(shapeless: true) { inputs in
-            let x = (inputs[0] - inputs[1]) * inputs[2]
-            let y = inputs[3] * x + inputs[4]
-            return [y * sigmoid(y)]
+    private static let foldedBatchNormSiLU: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray =
+        MLX.compile(shapeless: true) { x, scale, shift in
+            let y = x * scale + shift
+            return y * sigmoid(y)
         }
 
     private struct DecoderBlock {
@@ -294,16 +353,37 @@ final class FastCohereRunner {
         }
         func predict(_ ids: MLXArray) -> MLXArray {
             var x = embedding(ids)
-            for (i, layer) in decoder.enumerated() {
-                x = x + layer.attention(layer.beforeSelf(x), mask: ids.dim(1) > 1 ? .causal : .none, cache: caches[i])
-                x = x + layer.cross(layer.beforeCross(x), mask: .array(mask), memory: cross[i])
-                x = x + layer.mlp(layer.beforeMLP(x))
+            let selfMask: MLXFast.ScaledDotProductAttentionMaskMode = ids.dim(1) > 1 ? .causal : .none
+            let crossMask: MLXFast.ScaledDotProductAttentionMaskMode = .array(mask)
+            let hidden: MLXArray
+            if let addNorm = decoderAddRMSNorm, !decoder.isEmpty {
+                var normed = decoder[0].beforeSelf(x)
+                for i in 0..<decoder.count {
+                    let layer = decoder[i]
+                    let selfDelta = layer.attention(normed, mask: selfMask, cache: caches[i])
+                    let (afterSelf, crossNormed) = addNorm(x, selfDelta, layer.beforeCross.weight)
+                    let crossDelta = layer.cross(crossNormed, mask: crossMask, memory: cross[i])
+                    let (afterCross, mlpNormed) = addNorm(afterSelf, crossDelta, layer.beforeMLP.weight)
+                    let mlpDelta = layer.mlp(mlpNormed)
+                    let nextW = (i + 1 < decoder.count) ? decoder[i + 1].beforeSelf.weight : norm.weight
+                    (x, normed) = addNorm(afterCross, mlpDelta, nextW)
+                }
+                hidden = normed
+            } else {
+                for (i, layer) in decoder.enumerated() {
+                    x = x + layer.attention(layer.beforeSelf(x), mask: selfMask, cache: caches[i])
+                    x = x + layer.cross(layer.beforeCross(x), mask: crossMask, memory: cross[i])
+                    x = x + layer.mlp(layer.beforeMLP(x))
+                }
+                hidden = norm(x)
             }
-            let hidden = norm(x)
-            let logits = output.map { $0(hidden) } ?? embedding.asLinear(hidden)
+            // Project ONLY the final token through the vocabulary head (eliminates ~prompt.count x prefill lm_head FLOPs).
+            let last = hidden.dim(1) == 1 ? hidden : hidden[0..., (hidden.dim(1) - 1)..., 0...]
+            let logits = output.map { $0(last) } ?? embedding.asLinear(last)
             return argMax(logits[0..., -1, 0...].asType(.float32), axis: -1)
         }
         var tokens: [Int] = []
+        var lastEmitCount = 0
         var next = predict(MLXArray(prompt.map(Int32.init)).reshaped(1, -1))
         asyncEval(next)
         for i in 0..<budget {
@@ -317,9 +397,12 @@ final class FastCohereRunner {
             let token = current.item(Int.self)
             if token == config.eosTokenId { break }
             tokens.append(token)
-            if let onPartial, tokens.count % 4 == 0 {
+            if let onPartial, lastEmitCount == 0 || tokens.count - lastEmitCount >= 3 {
                 let text = tokenizer.decode(tokens: tokens, skipSpecialTokens: true)
-                if !text.hasSuffix("\u{FFFD}") { onPartial(text) }
+                if !text.isEmpty, !text.hasSuffix("\u{FFFD}") {
+                    lastEmitCount = tokens.count
+                    onPartial(text)
+                }
             }
         }
         return tokenizer.decode(tokens: tokens, skipSpecialTokens: true)

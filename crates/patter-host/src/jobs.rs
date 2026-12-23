@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -21,39 +21,60 @@ const RETENTION: Duration = Duration::from_secs(180);
 const PER_DEVICE: usize = 4096;
 
 #[derive(Default)]
+struct RecentWindow {
+    order: VecDeque<(String, Instant)>,
+    ids: HashSet<String>,
+}
+
+impl RecentWindow {
+    fn prune(&mut self, now: Instant) {
+        while self.order.front().is_some_and(|(_, until)| *until <= now) {
+            if let Some((id, _)) = self.order.pop_front() {
+                self.ids.remove(&id);
+            }
+        }
+    }
+    fn insert(&mut self, id: String, until: Instant) {
+        if self.ids.insert(id.clone()) {
+            self.order.push_back((id, until));
+        }
+    }
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+}
+
+#[derive(Default)]
 pub struct Jobs {
     pub active: HashMap<Key, Job>,
-    recent: HashMap<String, VecDeque<(String, Instant)>>,
+    active_per_device: HashMap<String, usize>,
+    recent: HashMap<String, RecentWindow>,
 }
 impl Jobs {
     fn prune(&mut self, now: Instant) {
-        self.recent.retain(|_, entries| {
-            while entries.front().is_some_and(|(_, until)| *until <= now) {
-                entries.pop_front();
-            }
-            !entries.is_empty()
+        self.recent.retain(|_, window| {
+            window.prune(now);
+            !window.is_empty()
         });
     }
     fn admit(&mut self, key: &Key, now: Instant) -> Result<(), Rejected> {
         self.prune(now);
         let recent = self.recent.get(&key.0);
-        if self.active.contains_key(key)
-            || recent.is_some_and(|entries| entries.iter().any(|(id, _)| id == &key.1))
-        {
+        if self.active.contains_key(key) || recent.is_some_and(|w| w.ids.contains(&key.1)) {
             return Err(Rejected::Duplicate);
         }
-        let active = self
-            .active
-            .keys()
-            .filter(|(owner, _)| owner == &key.0)
-            .count();
-        if active + recent.map_or(0, VecDeque::len) >= PER_DEVICE {
+        let active = self.active_per_device.get(&key.0).copied().unwrap_or(0);
+        if active + recent.map_or(0, RecentWindow::len) >= PER_DEVICE {
             return Err(Rejected::Full);
         }
         Ok(())
     }
     pub fn start(&mut self, key: Key, job: Job) -> Result<(), Rejected> {
         self.admit(&key, Instant::now())?;
+        *self.active_per_device.entry(key.0.clone()).or_insert(0) += 1;
         self.active.insert(key, job);
         Ok(())
     }
@@ -61,7 +82,7 @@ impl Jobs {
         self.recent
             .entry(owner)
             .or_default()
-            .push_back((id, now + RETENTION));
+            .insert(id, now + RETENTION);
     }
     pub fn cancel(&mut self, key: Key) -> Result<(), Rejected> {
         if let Some(job) = self.active.get(&key) {
@@ -78,6 +99,12 @@ impl Jobs {
     }
     pub fn finish(&mut self, key: Key) {
         if self.active.remove(&key).is_some() {
+            if let Some(count) = self.active_per_device.get_mut(&key.0) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.active_per_device.remove(&key.0);
+                }
+            }
             self.retire(key, Instant::now());
         }
     }

@@ -30,6 +30,7 @@ private struct Request: Decodable {
     let nativeLanguage: String?
     let allowNativeCaptions: Bool?
     let emitOriginal: Bool?
+    let streamPartials: Bool?
     let text: String?
     let texts: [String]?
     let sourceLanguage: String?
@@ -191,9 +192,12 @@ private final class Runtime {
     var recognizer: ASRModel?
     var translator: ModelContainer?
     var hymtVariant: HYMTAdapter.Variant?
+    var isTranslateGemma = false
     var draftTranslator: ModelContainer?
     var draftHymtVariant: HYMTAdapter.Variant?
+    var draftIsTranslateGemma = false
     var detector: SileroVAD?
+    var fastDetector: FastSileroVADRunner?
     var separator: MossFormer2Separator?
     var separator3: MossFormer2Separator?
     var voiceprinter: (any VoiceprintEncoder)?
@@ -308,6 +312,7 @@ private final class Runtime {
         translationEngine.clearAll()
         translator = nil
         hymtVariant = nil
+        isTranslateGemma = false
         if let mt = options.mt { leases.release(mt) }
     }
 
@@ -316,6 +321,7 @@ private final class Runtime {
         draftTranslationEngine.clearAll()
         draftTranslator = nil
         draftHymtVariant = nil
+        draftIsTranslateGemma = false
         if let draft = options.draftMT { leases.release(draft) }
     }
 
@@ -342,6 +348,7 @@ private final class Runtime {
     private func evictVAD() {
         guard detector != nil else { return }
         detector = nil
+        fastDetector = nil
         if let vad = options.vad { leases.release(vad) }
     }
 
@@ -437,10 +444,15 @@ private final class Runtime {
 
     private func ensureSeparator2(now: UInt64) throws -> MossFormer2Separator? {
         guard let dir = options.separator else { return nil }
-        try leases.hold(dir)
         if separator == nil {
-            separator = try MossFormer2Separator(directory: dir)
-            separatorLoads += 1
+            try leases.hold(dir)
+            do {
+                separator = try MossFormer2Separator(directory: dir)
+                separatorLoads += 1
+            } catch {
+                leases.release(dir)
+                throw error
+            }
         }
         lastSepUse = now
         return separator
@@ -448,10 +460,15 @@ private final class Runtime {
 
     private func ensureSeparator3(now: UInt64) throws -> MossFormer2Separator? {
         guard let dir = options.separator3 else { return nil }
-        try leases.hold(dir)
         if separator3 == nil {
-            separator3 = try MossFormer2Separator(directory: dir)
-            separator3Loads += 1
+            try leases.hold(dir)
+            do {
+                separator3 = try MossFormer2Separator(directory: dir)
+                separator3Loads += 1
+            } catch {
+                leases.release(dir)
+                throw error
+            }
         }
         lastSep3Use = now
         return separator3
@@ -459,12 +476,17 @@ private final class Runtime {
 
     private func ensureVoiceprinter(now: UInt64) throws -> (any VoiceprintEncoder)? {
         guard let dir = options.voiceprint else { return nil }
-        try leases.hold(dir)
         if voiceprinter == nil {
-            let loaded = try VoiceprintFactory.load(from: dir)
-            identityResolver.configure(for: loaded)
-            voiceprinter = loaded
-            voiceprintLoads += 1
+            try leases.hold(dir)
+            do {
+                let loaded = try VoiceprintFactory.load(from: dir)
+                identityResolver.configure(for: loaded)
+                voiceprinter = loaded
+                voiceprintLoads += 1
+            } catch {
+                leases.release(dir)
+                throw error
+            }
         }
         lastVoiceprintUse = now
         return voiceprinter
@@ -558,10 +580,15 @@ private final class Runtime {
                 if newlyLeased {
                     try leases.hold(mt)
                     hymtVariant = HYMTAdapter.variant(in: mt)
+                    isTranslateGemma = hymtVariant == nil && TranslateGemmaAdapter.isTranslateGemma(in: mt)
                 }
                 if let variant = hymtVariant, HYMTAdapter.language(target, variant: variant) == nil {
                     if newlyLeased { leases.release(mt) }
                     throw HYMTAdapter.AdapterError.unsupportedLanguage(target, variant)
+                }
+                if isTranslateGemma, TranslateGemmaAdapter.languageCode(for: target, script: destination.script) == nil {
+                    if newlyLeased { leases.release(mt) }
+                    throw TranslateGemmaAdapter.AdapterError.unsupportedLanguage(target)
                 }
                 if translator == nil {
                     do {
@@ -580,6 +607,7 @@ private final class Runtime {
                 let translated = try await translateBatchItems(
                     pendingItems,
                     target: target,
+                    targetScript: destination.script,
                     using: loaded,
                     engine: translationEngine,
                     hymtVariant: hymtVariant,
@@ -596,6 +624,32 @@ private final class Runtime {
             return batchResponse
         }
 
+        let nativeSetting = request.nativeLanguage?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let native = (nativeSetting?.isEmpty == false) ? nativeSetting : nil
+        let allowNativeCaptions = request.allowNativeCaptions ?? true
+
+        let requestedRaw = request.targetLanguage?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let alternateRaw = request.alternateTargetLanguage?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validPrimaryDestination: TranslationTarget? = {
+            guard let requestedRaw, !requestedRaw.isEmpty, requestedRaw.count <= 64,
+                  !requestedRaw.contains(where: { $0.isNewline }) else { return nil }
+            return TranslationTarget(requestedRaw)
+        }()
+        let altDestination: TranslationTarget? = {
+            guard let primary = validPrimaryDestination, let alternateRaw, !alternateRaw.isEmpty,
+                  alternateRaw.count <= 64, !alternateRaw.contains(where: { $0.isNewline }) else { return nil }
+            let candidate = TranslationTarget(alternateRaw)
+            guard LanguageDetection.languageName(candidate.modelLanguage) != LanguageDetection.languageName(primary.modelLanguage) else {
+                return nil
+            }
+            return candidate
+        }()
+        let bidirectionalLanguages: Set<String> = {
+            guard let primary = validPrimaryDestination, let alt = altDestination else { return [] }
+            return [LanguageDetection.languageName(primary.modelLanguage), LanguageDetection.languageName(alt.modelLanguage)]
+        }()
+        let nativeCoveredByBidirectional = native.map { bidirectionalLanguages.contains(LanguageDetection.languageName($0)) } ?? false
+
         let scope = request.cacheScope.flatMap { !$0.isEmpty && $0.utf8.count <= 256 ? $0 : nil }
         defer { if request.isDraft != true { speech.finish(scope) } }
         let text: String
@@ -605,8 +659,8 @@ private final class Runtime {
         var timedWords: [TimedWord]?
         if let input = request.text {
             guard request.audioPath == nil, request.pcm16Base64 == nil,
-                  request.targetLanguage?.isEmpty == false, input.utf8.count <= 32_768 else {
-                throw WorkerError.invalid("Text translation requires a target language and up to 32 KiB of text.")
+                  request.targetLanguage?.isEmpty == false, input.utf8.count <= 65_536 else {
+                throw WorkerError.invalid("Text translation requires a target language and up to 64 KiB of text.")
             }
             text = input.trimmingCharacters(in: .whitespacesAndNewlines)
             language = request.sourceLanguage ?? LanguageDetection.dominantName(text)
@@ -618,11 +672,25 @@ private final class Runtime {
             if let path = options.vad {
                 if detector == nil {
                     try leases.hold(path)
-                    detector = try SileroVAD.fromModelDirectory(path)
+                    do {
+                        let loadedVAD = try SileroVAD.fromModelDirectory(path)
+                        detector = loadedVAD
+                        fastDetector = FastSileroVADRunner(wrapping: loadedVAD)
+                    } catch {
+                        leases.release(path)
+                        throw error
+                    }
                 }
                 lastVADUse = now
                 if let detector {
-                    let timestamps = try detector.getSpeechTimestamps(audio, threshold: 0.45, minSpeechDurationMs: 80)
+                    let timestamps: [SileroVADTimestamp]
+                    if let fastDetector {
+                        timestamps = try fastDetector.getSpeechTimestamps(
+                            audio, samples: samples, threshold: 0.45, minSpeechDurationMs: 80
+                        )
+                    } else {
+                        timestamps = try detector.getSpeechTimestamps(audio, threshold: 0.45, minSpeechDurationMs: 80)
+                    }
                     if timestamps.isEmpty {
                         vadRejected += 1
                         return Response(id: request.id, text: "")
@@ -643,7 +711,12 @@ private final class Runtime {
             guard let asr = options.asr else { throw WorkerError.invalid("Transcription model is unavailable.") }
             if recognizer == nil {
                 try leases.hold(asr)
-                recognizer = try await ASRModel.load(from: asr)
+                do {
+                    recognizer = try await ASRModel.load(from: asr)
+                } catch {
+                    leases.release(asr)
+                    throw error
+                }
                 speech.resetModelState()
                 asrLoads += 1
                 Memory.clearCache()
@@ -651,12 +724,22 @@ private final class Runtime {
             lastASRUse = now
             guard let recognizer else { throw WorkerError.invalid("Unable to load ASR model.") }
             if let directory = options.diarization, let source = request.sourceID, !source.isEmpty {
-                try leases.hold(directory)
+                let newlyLeasedDiar = !speakers.isLoaded
+                if newlyLeasedDiar { try leases.hold(directory) }
                 usedDiar = true
                 lastDiarUse = now
                 // Speaker turns already have independent sub-segment offsets.
                 let speakerOptions = request.cohere.map { CohereTranscription(language: $0.language, clean: $0.clean) }
-                let spans = try await speakers.regions(audio: audio, source: source, directory: directory)
+                let spans: [SpeakerTracker.Region]
+                do {
+                    spans = try await speakers.regions(audio: audio, source: source, directory: directory)
+                } catch {
+                    if newlyLeasedDiar && !speakers.isLoaded {
+                        usedDiar = false
+                        leases.release(directory)
+                    }
+                    throw error
+                }
                 let overlapSeconds = spans.reduce(0.0) { $0 + ($1.speakers.count > 1 ? max(0, $1.end - $1.start) : 0) }
                 let hasAnySeparator = options.separator != nil || options.separator3 != nil
                 var recognized = [SpeakerTurn]()
@@ -895,7 +978,7 @@ private final class Runtime {
                             recognizer,
                             audio: slice,
                             samples: sliceSamples,
-                            scope: scope,
+                            scope: spans.count == 1 ? scope : nil,
                             vadSpans: sliceVADSpans,
                             allowShortPauseSplit: allowShortPauseSplit,
                             isDraft: request.isDraft == true,
@@ -916,7 +999,11 @@ private final class Runtime {
                 language = turns.allSatisfy { $0.language != nil } && asrLanguages.count == 1 ? asrLanguages.first : nil
             } else {
                 let reqID = request.id
+                // Unlabelled tokens may belong to a language the user has hidden.
+                // Wait for the draft's language decision before publishing any of them.
                 let streamASR = request.emitOriginal == true
+                    && request.streamPartials != false
+                    && (allowNativeCaptions || native == nil || nativeCoveredByBidirectional)
                 let asrPartialHandler: ((String) -> Void)? = streamASR ? { partial in
                     try? emit(Response(id: reqID, stage: "asr_partial", text: partial))
                 } : nil
@@ -937,32 +1024,6 @@ private final class Runtime {
                 asrLanguages = result.languages
             }
         }
-
-        let nativeSetting = request.nativeLanguage?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let native = (nativeSetting?.isEmpty == false) ? nativeSetting : nil
-        let allowNativeCaptions = request.allowNativeCaptions ?? true
-
-        let requestedRaw = request.targetLanguage?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let alternateRaw = request.alternateTargetLanguage?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let validPrimaryDestination: TranslationTarget? = {
-            guard let requestedRaw, !requestedRaw.isEmpty, requestedRaw.count <= 64,
-                  !requestedRaw.contains(where: { $0.isNewline }) else { return nil }
-            return TranslationTarget(requestedRaw)
-        }()
-        let altDestination: TranslationTarget? = {
-            guard let primary = validPrimaryDestination, let alternateRaw, !alternateRaw.isEmpty,
-                  alternateRaw.count <= 64, !alternateRaw.contains(where: { $0.isNewline }) else { return nil }
-            let candidate = TranslationTarget(alternateRaw)
-            guard LanguageDetection.languageName(candidate.modelLanguage) != LanguageDetection.languageName(primary.modelLanguage) else {
-                return nil
-            }
-            return candidate
-        }()
-        let bidirectionalLanguages: Set<String> = {
-            guard let primary = validPrimaryDestination, let alt = altDestination else { return [] }
-            return [LanguageDetection.languageName(primary.modelLanguage), LanguageDetection.languageName(alt.modelLanguage)]
-        }()
-        let nativeCoveredByBidirectional = native.map { bidirectionalLanguages.contains(LanguageDetection.languageName($0)) } ?? false
 
         // Apply native-language policy before emitting captions or loading MT (unless bidirectional mode explicitly translates native speech).
         if isAudioRequest, let native, !nativeCoveredByBidirectional, !text.isEmpty {
@@ -1094,8 +1155,7 @@ private final class Runtime {
                 }
                 if source == nil,
                    knownASRLangs.contains("chinese"),
-                   line.range(of: #"\p{sc=Han}"#, options: .regularExpression) != nil,
-                   line.range(of: #"[\p{L}&&[^\p{Han}]]"#, options: .regularExpression) == nil {
+                   TranslationTarget("zh-Hans").chineseOriginal(line, language: "Chinese") != nil {
                     source = "Chinese"
                 }
                 let names = LanguageDetection.names(in: line, reported: source)
@@ -1157,9 +1217,15 @@ private final class Runtime {
                 if newlyLeased {
                     try leases.hold(activeMTFolder)
                     draftHymtVariant = HYMTAdapter.variant(in: activeMTFolder)
+                    draftIsTranslateGemma = draftHymtVariant == nil && TranslateGemmaAdapter.isTranslateGemma(in: activeMTFolder)
                 }
                 if let variant = draftHymtVariant,
                    neededTargets.contains(where: { HYMTAdapter.language($0, variant: variant) == nil }) {
+                    if newlyLeased { leases.release(activeMTFolder) }
+                    return response
+                }
+                if draftIsTranslateGemma,
+                   neededTargets.contains(where: { TranslateGemmaAdapter.languageCode(for: $0) == nil }) {
                     if newlyLeased { leases.release(activeMTFolder) }
                     return response
                 }
@@ -1185,11 +1251,17 @@ private final class Runtime {
                 if newlyLeased {
                     try leases.hold(activeMTFolder)
                     hymtVariant = HYMTAdapter.variant(in: activeMTFolder)
+                    isTranslateGemma = hymtVariant == nil && TranslateGemmaAdapter.isTranslateGemma(in: activeMTFolder)
                 }
                 if let variant = hymtVariant,
                    let unsupported = neededTargets.first(where: { HYMTAdapter.language($0, variant: variant) == nil }) {
                     if newlyLeased { leases.release(activeMTFolder) }
                     throw HYMTAdapter.AdapterError.unsupportedLanguage(unsupported, variant)
+                }
+                if isTranslateGemma,
+                   let unsupported = neededTargets.first(where: { TranslateGemmaAdapter.languageCode(for: $0) == nil }) {
+                    if newlyLeased { leases.release(activeMTFolder) }
+                    throw TranslateGemmaAdapter.AdapterError.unsupportedLanguage(unsupported)
                 }
                 if translator == nil {
                     do {
@@ -1210,7 +1282,7 @@ private final class Runtime {
                 activeEngine = translationEngine
             }
             var lines = [String](repeating: "", count: parts.count)
-            let streamPartials = request.emitOriginal == true
+            let streamPartials = request.emitOriginal == true && request.streamPartials != false
             if !streamPartials && pendingPartIndices.count >= 2 {
                 for index in parts.indices where parts[index].understoodText != nil {
                     let original = parts[index].understoodText!
@@ -1218,18 +1290,25 @@ private final class Runtime {
                     lines[index] = original
                 }
                 var groupsByTarget = [String: [Int]]()
+                var scriptByTarget = [String: TranslationTarget.ChineseScript]()
                 var targetOrder = [String]()
                 for index in pendingPartIndices {
-                    let partTarget = parts[index].destination.modelLanguage
-                    if groupsByTarget[partTarget] == nil { targetOrder.append(partTarget) }
-                    groupsByTarget[partTarget, default: []].append(index)
+                    let dest = parts[index].destination
+                    let groupKey = dest.script?.rawValue ?? dest.modelLanguage
+                    if groupsByTarget[groupKey] == nil {
+                        targetOrder.append(groupKey)
+                        scriptByTarget[groupKey] = dest.script
+                    }
+                    groupsByTarget[groupKey, default: []].append(index)
                 }
-                for partTarget in targetOrder {
-                    guard let indices = groupsByTarget[partTarget], !indices.isEmpty else { continue }
+                for groupKey in targetOrder {
+                    guard let indices = groupsByTarget[groupKey], !indices.isEmpty else { continue }
+                    let partTarget = parts[indices[0]].destination.modelLanguage
                     let pendingItems = indices.map { (text: parts[$0].text, source: parts[$0].language) }
                     let translatedBatch = try await translateBatchItems(
                         pendingItems,
                         target: partTarget,
+                        targetScript: scriptByTarget[groupKey],
                         using: activeTranslator,
                         engine: activeEngine,
                         hymtVariant: activeVariant,
@@ -1268,7 +1347,8 @@ private final class Runtime {
                         } else {
                             partialHandler = nil
                         }
-                        let translated = try await translate(part.text, target: part.destination.modelLanguage, source: part.language,
+                        let translated = try await translate(part.text, target: part.destination.modelLanguage,
+                                                             targetScript: part.destination.script, source: part.language,
                                                              using: activeTranslator, engine: activeEngine,
                                                              hymtVariant: activeVariant, modelKey: activeMTFolder.path,
                                                              written: request.text != nil,
@@ -1314,6 +1394,7 @@ private final class Runtime {
     private func translateBatchItems(
         _ items: [(text: String, source: String?)],
         target: String,
+        targetScript: TranslationTarget.ChineseScript? = nil,
         using translator: ModelContainer,
         engine: TranslationEngine,
         hymtVariant: HYMTAdapter.Variant?,
@@ -1334,6 +1415,7 @@ private final class Runtime {
         let rawResults = try await engine.translateBatch(
             flatChunks,
             target: target,
+            targetScript: targetScript,
             model: translator,
             modelKey: modelKey,
             hymtVariant: hymtVariant,
@@ -1397,7 +1479,8 @@ private final class Runtime {
         return (completed: completed, trailing: remainder.isEmpty ? nil : remainder)
     }
 
-    private func translate(_ text: String, target: String, source: String?, using translator: ModelContainer,
+    private func translate(_ text: String, target: String, targetScript: TranslationTarget.ChineseScript? = nil,
+                           source: String?, using translator: ModelContainer,
                            engine: TranslationEngine, hymtVariant: HYMTAdapter.Variant?,
                            modelKey: String, written: Bool = false, isDraft: Bool = false,
                            onPartial: (@Sendable (String) -> Void)? = nil) async throws -> String {
@@ -1408,6 +1491,7 @@ private final class Runtime {
                 let result = try await engine.translate(
                     sentence,
                     target: target,
+                    targetScript: targetScript,
                     source: source,
                     model: translator,
                     modelKey: modelKey,
@@ -1428,6 +1512,7 @@ private final class Runtime {
                 let result = try await engine.translate(
                     trailing,
                     target: target,
+                    targetScript: targetScript,
                     source: source,
                     model: translator,
                     modelKey: modelKey,
@@ -1449,6 +1534,7 @@ private final class Runtime {
             let rawResults = try await engine.translateBatch(
                 chunks.map { (text: $0, source: source) },
                 target: target,
+                targetScript: targetScript,
                 model: translator,
                 modelKey: modelKey,
                 hymtVariant: hymtVariant,
@@ -1477,6 +1563,7 @@ private final class Runtime {
             let result = try await engine.translate(
                 chunk,
                 target: target,
+                targetScript: targetScript,
                 source: source,
                 model: translator,
                 modelKey: modelKey,
@@ -1577,6 +1664,8 @@ enum Worker {
                     // Also probe the tokenizer chat template expected by the translation path.
                     if let variant = HYMTAdapter.variant(in: directory) {
                         _ = try await HYMTAdapter.translate("Bonjour.", target: "English", source: "French", model: model, variant: variant, maxTokens: 2)
+                    } else if TranslateGemmaAdapter.isTranslateGemma(in: directory) {
+                        try await TranslateGemmaAdapter.validateProbe(model: model)
                     } else {
                         let chat = ChatSession(
                             model,

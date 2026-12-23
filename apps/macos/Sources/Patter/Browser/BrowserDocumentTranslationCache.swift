@@ -49,7 +49,7 @@ final class BrowserDocumentTranslationCache {
     private var scope: Scope?
     private var generation: UInt64 = 0
 
-    init(maxEntries: Int = 128, maxBytes: Int = 256 * 1024) {
+    init(maxEntries: Int = 4_096, maxBytes: Int = 4 * 1024 * 1024) {
         self.maxEntries = maxEntries
         self.maxBytes = maxBytes
     }
@@ -64,19 +64,40 @@ final class BrowserDocumentTranslationCache {
 
     func translate(_ text: String, target: String, engine: Engine?,
                    perform: () async throws -> String) async throws -> String {
+        try await translate([text], target: target, engine: engine) { _ in [try await perform()] }[0]
+    }
+
+    /// Translates each distinct passage once and returns results in the caller's order.
+    func translate(_ texts: [String], target: String, engine: Engine?,
+                   perform: ([String]) async throws -> [String]) async throws -> [String] {
         try Task.checkCancellation()
-        guard let engine else { clear(); return try await perform() }
-        let next = Scope(target: target, engine: engine)
-        if next != scope { clear(); scope = next }
-        let key = Data(SHA256.hash(data: Data(text.utf8)))
-        if let value = entries[key] { return value }
-        let started = generation
-        let result = try await perform()
-        try Task.checkCancellation()
+        if let engine {
+            let next = Scope(target: target, engine: engine)
+            if next != scope { clear(); scope = next }
+        } else { clear() }
+        let keys = texts.map { Data(SHA256.hash(data: Data($0.utf8))) }
+        var known: [Data: String] = [:]
+        var missing: [(key: Data, text: String)] = []
+        for (key, text) in zip(keys, texts) where known[key] == nil {
+            if let value = entries[key] { known[key] = value } else { known[key] = ""; missing.append((key, text)) }
+        }
+        if !missing.isEmpty {
+            let started = generation
+            let results = try await perform(missing.map(\.text))
+            try Task.checkCancellation()
+            guard results.count == missing.count else { throw PatterError(l("The translation is incomplete.", "译文不完整。")) }
+            for (item, result) in zip(missing, results) {
+                known[item.key] = result
+                if engine != nil, generation == started { store(result, for: item.key) }
+            }
+        }
+        return keys.map { known[$0]! }
+    }
+
+    /// FIFO eviction bounds both retained payload and metadata.
+    private func store(_ result: String, for key: Data) {
         let cost = key.count + result.utf8.count
-        guard generation == started, !result.isEmpty, cost <= maxBytes, maxEntries > 0,
-              entries[key] == nil else { return result }
-        // The host admits one inference request at a time. FIFO eviction bounds both retained payload and metadata.
+        guard !result.isEmpty, cost <= maxBytes, maxEntries > 0, entries[key] == nil else { return }
         while order.count >= maxEntries || usedBytes + cost > maxBytes {
             let oldest = order.removeFirst()
             if let value = entries.removeValue(forKey: oldest) { usedBytes -= oldest.count + value.utf8.count }
@@ -84,6 +105,5 @@ final class BrowserDocumentTranslationCache {
         order.append(key)
         entries[key] = result
         usedBytes += cost
-        return result
     }
 }

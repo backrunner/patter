@@ -150,6 +150,7 @@ private final class InputTrack {
     var route = InferenceRoute.local
     var runner: RoutedInferenceWorker?
     var musicFilter: AudioMusicFilter?
+    var musicFilterID: UUID?
 
     init(name: String, epoch: UInt64, capture: ProcessAudioInput, channel: Int?, origin: UInt64) {
         self.name = name
@@ -269,6 +270,18 @@ final class LivePipeline {
     private struct ActiveRequest {
         let token: UUID
         let start: Date
+        var lastPartialStage: String?
+        var lastPartialTime: UInt64 = 0
+
+        // Preserve the first ASR and MT tokens and every stage boundary. A burst of
+        // tokens between display frames doesn't need a SwiftUI update per token.
+        mutating func shouldPublish(_ stage: String?, at now: UInt64) -> Bool {
+            guard stage == "asr_partial" || stage == "partial" else { return true }
+            if lastPartialStage == stage, now - lastPartialTime < 16_000_000 { return false }
+            lastPartialStage = stage
+            lastPartialTime = now
+            return true
+        }
     }
     private var busy = [UInt64: ActiveRequest]()
     private var target: String?
@@ -517,6 +530,7 @@ final class LivePipeline {
                         attachMusicFilter(to: track, id: id, epoch: track.epoch)
                     }
                 } else if track.musicFilter != nil {
+                    track.musicFilterID = nil
                     track.musicFilter?.finish()
                     track.musicFilter = nil
                     emit(.musicSuppressed(id, false))
@@ -527,9 +541,12 @@ final class LivePipeline {
 
     private func attachMusicFilter(to track: InputTrack, id: UInt64, epoch: UInt64) {
         track.musicFilter?.finish()
+        let filterID = UUID()
+        track.musicFilterID = filterID
         track.musicFilter = makeMusicFilter { [weak self] suppressed in
             self?.queue.async { [weak self] in
-                guard let self, self.tracks[id]?.epoch == epoch else { return }
+                guard let self, let current = self.tracks[id], current.epoch == epoch,
+                      current.musicFilterID == filterID else { return }
                 self.emit(.musicSuppressed(id, suppressed))
             }
         }
@@ -630,7 +647,7 @@ final class LivePipeline {
             remove(id)
         }
         // The GPU scheduler has one local child. Independent network stages and multi-source
-        // queues can progress concurrently without waiting for the next 35 ms timer tick.
+        // queues can progress concurrently without waiting for the next timer tick.
         let maxInFlight = max(4, min(8, tracks.count))
         guard !tracks.isEmpty, busy.count < maxInFlight else { return }
         let now = DispatchTime.now().uptimeNanoseconds
@@ -692,6 +709,7 @@ final class LivePipeline {
                     if self.powerMode == .hot && (isDraft || reply.stage == "asr_partial" || reply.stage == "partial") {
                         return
                     }
+                    guard self.busy[id]?.shouldPublish(reply.stage, at: DispatchTime.now().uptimeNanoseconds) == true else { return }
                     let line = Caption(id: key, sourceID: id, source: name, start: start, end: end, text: text, translation: reply.translation,
                                        speakerTurns: track.turns(for: reply, start: start, end: end), languages: reply.languages ?? [], words: reply.words,
                                        timelineOrigin: track.timelineOrigin, translationPending: translating)

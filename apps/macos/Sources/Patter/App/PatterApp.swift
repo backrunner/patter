@@ -138,10 +138,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private var popoverClosedAt = Date.distantPast
     private var window: NSWindow?
     private var overlay: SubtitlePanel?
-    private lazy var screenShortcuts = ScreenShortcuts { [weak self] action in
-        if action == .selection { self?.quickSelection() }
-        else { self?.quickTranslate(region: action == .region) }
+    private lazy var screenShortcuts = ScreenShortcuts { [weak self] action in self?.translate(action) }
+    private lazy var quickWindow = QuickTranslateWindow(model: state.quickTranslator) { [weak self] in
+        self?.state.page = .connections
+        self?.showControls()
     }
+    private let rewriter = TextRewriter()
+    private lazy var services = TranslationServices { [weak self] text in
+        self?.state.quickTranslator.show(text, origin: .typed)
+        self?.quickWindow.show(near: nil)
+    }
+    private var selectionTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
     private var activityObservers = Set<AnyCancellable>()
     private var browserActive = false
@@ -173,7 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         mainMenu.addItem(appEntry)
         appEntry.submenu = appMenu
         let edit = NSMenu(title: l("Edit", "编辑"))
-        for (title, action, key) in [(l("Copy", "复制"), "copy:", "c"), (l("Paste", "粘贴"), "paste:", "v"),
+        for (title, action, key) in [(l("Undo", "撤销"), "undo:", "z"), (l("Cut", "剪切"), "cut:", "x"), (l("Copy", "复制"), "copy:", "c"), (l("Paste", "粘贴"), "paste:", "v"),
                                      (l("Select All", "全选"), "selectAll:", "a")] {
             edit.addItem(withTitle: title, action: Selector(action), keyEquivalent: key)
         }
@@ -181,12 +188,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         mainMenu.addItem(editEntry)
         editEntry.submenu = edit
         let translate = NSMenu(title: l("Translate", "翻译"))
+        translate.addItem(withTitle: l("Quick translate…", "快速翻译…"), action: #selector(openQuickTranslate), keyEquivalent: "").target = self
         translate.addItem(withTitle: l("Translate selected region…", "框选翻译…"), action: #selector(quickRegion), keyEquivalent: "").target = self
         translate.addItem(withTitle: l("Translate full display", "全屏快译"), action: #selector(quickDisplay), keyEquivalent: "").target = self
         let translateEntry = NSMenuItem()
         mainMenu.addItem(translateEntry)
         translateEntry.submenu = translate
         NSApp.mainMenu = mainMenu
+        UsageLedger.shared.start()
+        NSApp.servicesProvider = services
         configureStatusItem()
         browserActive = BrowserCaptureLease.hasOpenSessions
         quickPanel.browserActive = browserActive
@@ -269,6 +279,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if state.running || state.screenTranslation.busy || BrowserCaptureLease.hasOpenSessions {
             menu.addItem(withTitle: l("Stop all capture", "停止全部采集"), action: #selector(stop), keyEquivalent: "").target = self
         }
+        menu.addItem(withTitle: l("Quick translate…", "快速翻译…"), action: #selector(openQuickTranslate), keyEquivalent: "").target = self
+        menu.addItem(withTitle: l("Translate selection or clipboard", "翻译选中文字或剪贴板"), action: #selector(quickSelection), keyEquivalent: "").target = self
+        menu.addItem(withTitle: l("Replace selection with its translation", "将选中文字替换为译文"), action: #selector(rewriteSelection), keyEquivalent: "").target = self
+        menu.addItem(.separator())
         let automatic = menu.addItem(withTitle: l("Automatic captions", "自动字幕"), action: #selector(toggleAutomaticCaptions), keyEquivalent: "")
         automatic.target = self
         automatic.state = state.automaticCaptions ? .on : .off
@@ -279,10 +293,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if UserDefaults.standard.bool(forKey: "captionClickThrough") {
             menu.addItem(withTitle: l("Make captions clickable", "恢复浮窗鼠标操作"), action: #selector(restoreCaptionClicks), keyEquivalent: "").target = self
         }
-        menu.addItem(withTitle: l("Audio sources", "音频来源"), action: #selector(showSources), keyEquivalent: "").target = self
+        menu.addItem(withTitle: l("Live captions…", "实时字幕…"), action: #selector(showSources), keyEquivalent: "").target = self
         menu.addItem(withTitle: l("Transcript", "转写记录"), action: #selector(showTranscript), keyEquivalent: "").target = self
         menu.addItem(withTitle: l("Screen translation…", "屏幕翻译…"), action: #selector(showScreen), keyEquivalent: "").target = self
-        menu.addItem(withTitle: l("Translate selected text", "翻译选中文字"), action: #selector(quickSelection), keyEquivalent: "").target = self
         if state.screenTranslation.busy || !state.screenTranslation.lines.isEmpty {
             menu.addItem(withTitle: l("Dismiss screen translation", "关闭屏幕翻译"), action: #selector(stopScreen), keyEquivalent: "").target = self
         }
@@ -339,12 +352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             // Close first so the panel is not part of the capture.
             closeQuickPanel(animated: false)
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                switch request {
-                case .region: quickTranslate(region: true)
-                case .display: quickTranslate(region: false)
-                case .selection: quickSelection()
-                }
+                self?.translate(request)
             }
         case .dismissScreenTranslation:
             stopScreen()
@@ -407,9 +415,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     @objc private func showScreen() { state.page = .screen; showControls() }
     @objc private func quickRegion() { quickTranslate(region: true) }
     @objc private func quickDisplay() { quickTranslate(region: false) }
+    private func translate(_ action: ScreenShortcuts.Action) {
+        switch action {
+        case .quick: quickWindow.toggle()
+        case .selection: quickSelection()
+        case .rewrite: rewriteSelection()
+        case .region: quickTranslate(region: true)
+        case .display: quickTranslate(region: false)
+        }
+    }
+    @objc private func openQuickTranslate() { quickWindow.show(near: nil) }
+    @objc private func rewriteSelection() { rewriter.rewrite(state.screenTranslation.selectionSource, excluded: state.blocked) }
+
+    /// The selection if there is one, otherwise the newest clipboard text.
     @objc private func quickSelection() {
-        let target = UserDefaults.standard.string(forKey: "screenTargetLanguage") ?? PatterLanguages.localTarget
-        state.screenTranslation.readSelectedText(target: target, state: state) { [weak self] in self?.showScreen() }
+        selectionTask?.cancel()
+        let translator = state.quickTranslator
+        selectionTask = Task {
+            do {
+                let selection = try await SelectionAccess.grab(state.screenTranslation.selectionSource, excluded: state.blocked)
+                let name = NSRunningApplication(processIdentifier: selection.pid)?.localizedName ?? selection.bundle
+                translator.show(selection.text, origin: .selection(name), app: selection.bundle, replacement: selection)
+                quickWindow.show(near: selection.selected?.bounds ?? NSRect(origin: NSEvent.mouseLocation, size: .zero))
+            } catch {
+                guard !Task.isCancelled else { return }
+                translator.clear()
+                do {
+                    guard let issue = error as? SelectionIssue else { throw error }
+                    // An excluded app or a protected field stays unread, whatever the clipboard holds.
+                    switch issue { case .blocked, .protected: throw issue; default: break }
+                    guard let text = try PasteboardExchange.text(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw issue }
+                    translator.show(text, origin: .clipboard)
+                    if case .permission = issue { translator.note(accessibility: true) }
+                } catch { translator.report(error) }
+                quickWindow.show(near: nil)
+            }
+        }
     }
     private func quickTranslate(region: Bool) {
         let target = UserDefaults.standard.string(forKey: "screenTargetLanguage") ?? PatterLanguages.localTarget
@@ -417,11 +458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                                         onProblem: { [weak self] in self?.showScreen() })
     }
     private func applyScreenShortcuts() {
-        do { try screenShortcuts.configure(enabled: UserDefaults.standard.bool(forKey: "screenShortcutsEnabled")) }
-        catch {
-            UserDefaults.standard.set(false, forKey: "screenShortcutsEnabled")
-            state.issue = error.localizedDescription
-        }
+        screenShortcuts.configure(enabled: ScreenShortcuts.enabled)
     }
     @objc func showSettings() {
         state.page = AppState.Page.lastSettings
@@ -536,6 +573,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         catalogTimer?.invalidate()
         screenShortcuts.invalidate()
         state.screenTranslation.stop()
+        rewriter.stop()
+        UsageLedger.shared.drain()
         state.pipeline.shutdown()
         LocalInferencePool.shared.shutdown()
         state.archive.drain()

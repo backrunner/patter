@@ -1,18 +1,22 @@
 {
-  "speaker": { "message": "说话人" },
+  "speaker": {
+    "message": "说话人"
+  },
   "description": {
-    "message": "使用 macOS 上的 Patter 翻译当前网页或为此标签页的音频生成字幕。"
+    "message": "用 macOS 上的 Patter 翻译网页、选中的文字和标签页音频。"
   },
   "language": {
     "message": "翻译为"
   },
   "captions": {
-    "message": "标签页字幕"
+    "message": "标签页音频"
   },
   "playerCaptions": {
     "message": "正在显示播放器字幕。关闭播放器的 CC 即可显示 Patter 译文。"
   },
-  "showCaptions": { "message": "在本页显示 Patter 字幕" },
+  "showCaptions": {
+    "message": "在本页显示 Patter 字幕"
+  },
   "start": {
     "message": "开始字幕"
   },
@@ -20,7 +24,7 @@
     "message": "停止字幕"
   },
   "page": {
-    "message": "网页翻译"
+    "message": "当前网页"
   },
   "original": {
     "message": "原文"
@@ -50,7 +54,141 @@
     "message": "Patter 连接已断开，可在应用的 Chrome 设置中重新连接。"
   },
   "partial": {
-    "message": "部分网页文字未能翻译。切回原文后可以重试。"
+    "message": "部分段落未能翻译。"
+  },
+  "translating": {
+    "message": "正在翻译…"
+  },
+  "copy": {
+    "message": "复制"
+  },
+  "copied": {
+    "message": "已复制"
+  },
+  "replaceSelection": {
+    "message": "替换"
+  },
+  "selectText": {
+    "message": "请先选中文字。"
+  },
+  "notEditable": {
+    "message": "这段文字不可编辑，请改用仅翻译。"
+  },
+  "fieldChanged": {
+    "message": "翻译期间文字已改变，因此没有替换。"
+  },
+  "menuSelection": {
+    "message": "翻译“%s”"
+  },
+  "menuRewrite": {
+    "message": "翻译并替换选中的文字"
+  },
+  "menuPage": {
+    "message": "翻译此网页或显示原文"
+  },
+  "commandSelection": {
+    "message": "翻译选中的文字"
+  },
+  "onThisMac": {
+    "message": "在此 Mac 上翻译"
+  },
+  "pageLanguage": {
+    "message": "此网页使用$LANGUAGE$。",
+    "placeholders": {
+      "language": {
+        "content": "$1"
+      }
+    }
+  },
+  "alreadyTarget": {
+    "message": "此网页已经是$LANGUAGE$，只会翻译其中的其他语言。",
+    "placeholders": {
+      "language": {
+        "content": "$1"
+      }
+    }
+  },
+  "progress": {
+    "message": "正在翻译屏幕上的内容…"
+  },
+  "always": {
+    "message": "始终翻译$LANGUAGE$网页",
+    "placeholders": {
+      "language": {
+        "content": "$1"
+      }
+    }
+  },
+  "neverSite": {
+    "message": "不翻译 $SITE$",
+    "placeholders": {
+      "site": {
+        "content": "$1"
+      }
+    }
+  },
+  "alwaysAccess": {
+    "message": "Chrome 会请求访问所有网站，以便 Patter 在网页打开时识别语言。"
+  },
+  "look": {
+    "message": "译文样式"
+  },
+  "plain": {
+    "message": "普通"
+  },
+  "muted": {
+    "message": "淡化"
+  },
+  "line": {
+    "message": "下划线"
+  },
+  "bar": {
+    "message": "侧边线"
+  },
+  "retry": {
+    "message": "重试"
+  },
+  "engineLocal": {
+    "message": "在此 Mac 上翻译，内容不会离开本机。"
+  },
+  "engineDevice": {
+    "message": "由你网络中的 $NAME$ 翻译。",
+    "placeholders": {
+      "name": {
+        "content": "$1"
+      }
+    }
+  },
+  "engineThird": {
+    "message": "翻译的文字会发送给第三方 $HOST$。",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "onDevice": {
+    "message": "由 $NAME$ 翻译",
+    "placeholders": {
+      "name": {
+        "content": "$1"
+      }
+    }
+  },
+  "sentTo": {
+    "message": "发送至 $HOST$",
+    "placeholders": {
+      "host": {
+        "content": "$1"
+      }
+    }
+  },
+  "selectionHint": {
+    "message": "选中文字后按 $KEY$ 即可翻译。",
+    "placeholders": {
+      "key": {
+        "content": "$1"
+      }
+    }
   }
 }
-

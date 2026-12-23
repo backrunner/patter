@@ -2,6 +2,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 import NaturalLanguage
+import PatterLanguageKit
 
 /// High-throughput, low-memory local translation engine with:
 /// 1. Token-exact KV prompt prefix caching (in-place `trimPromptCache` rewind, zero per-utterance KV reallocation)
@@ -16,6 +17,7 @@ final class TranslationEngine {
         let source: String
         let written: Bool
         let text: String
+        let maxTokens: Int
     }
 
     private final class PrefixSlot: @unchecked Sendable {
@@ -43,9 +45,9 @@ final class TranslationEngine {
         let text: String
         let cacheKey: ResultKey
         let modeKey: String
-        let messages: [[String: String]]
-        let probeMessagesA: [[String: String]]
-        let probeMessagesB: [[String: String]]
+        let messages: [[String: any Sendable]]
+        let probeMessagesA: [[String: any Sendable]]
+        let probeMessagesB: [[String: any Sendable]]
         let additionalContext: [String: any Sendable]?
     }
 
@@ -65,6 +67,7 @@ final class TranslationEngine {
     private var fastRunner: (any FastTextTranslationRunner)?
     private var fastRunnerInitialized = false
     private var declaredEOSByModelPath: [String: Set<Int>] = [:]
+    private var translateGemmaByModelPath: [String: Bool] = [:]
 
     private var results: [ResultKey: String] = [:]
     private var resultOrder: [ResultKey] = []
@@ -85,6 +88,7 @@ final class TranslationEngine {
         fastRunner = nil
         fastRunnerInitialized = false
         declaredEOSByModelPath.removeAll()
+        translateGemmaByModelPath.removeAll()
         clearResultCache()
     }
 
@@ -112,6 +116,7 @@ final class TranslationEngine {
     func translate(
         _ chunk: String,
         target: String,
+        targetScript: TranslationTarget.ChineseScript? = nil,
         source: String?,
         model: ModelContainer,
         modelKey: String,
@@ -125,10 +130,12 @@ final class TranslationEngine {
             index: 0,
             chunk: chunk,
             target: target,
+            targetScript: targetScript,
             source: source,
             modelKey: modelKey,
             hymtVariant: hymtVariant,
-            written: written
+            written: written,
+            maxTokens: maxTokens
         )
         if let cached = results[prepared.cacheKey] {
             resultCacheHits += 1
@@ -163,6 +170,7 @@ final class TranslationEngine {
     func translateBatch(
         _ items: [(text: String, source: String?)],
         target: String,
+        targetScript: TranslationTarget.ChineseScript? = nil,
         model: ModelContainer,
         modelKey: String,
         hymtVariant: HYMTAdapter.Variant?,
@@ -174,6 +182,7 @@ final class TranslationEngine {
             let single = try await translate(
                 items[0].text,
                 target: target,
+                targetScript: targetScript,
                 source: items[0].source,
                 model: model,
                 modelKey: modelKey,
@@ -187,22 +196,29 @@ final class TranslationEngine {
         var outputs = [String](repeating: "", count: items.count)
         var uncachedByMode = [String: [BatchItem]]()
         var modeOrder = [String]()
+        var firstIndex = [ResultKey: Int]()
+        var duplicates = [(index: Int, first: Int)]()
 
         for (index, item) in items.enumerated() {
             let prepared = try makeItem(
                 index: index,
                 chunk: item.text,
                 target: target,
+                targetScript: targetScript,
                 source: item.source,
                 modelKey: modelKey,
                 hymtVariant: hymtVariant,
-                written: written
+                written: written,
+                maxTokens: maxTokens
             )
             if let cached = results[prepared.cacheKey] {
                 resultCacheHits += 1
                 touchResultKey(prepared.cacheKey)
                 outputs[index] = cached
+            } else if let first = firstIndex[prepared.cacheKey] {
+                duplicates.append((index, first))
             } else {
+                firstIndex[prepared.cacheKey] = index
                 if uncachedByMode[prepared.modeKey] == nil {
                     modeOrder.append(prepared.modeKey)
                 }
@@ -254,6 +270,8 @@ final class TranslationEngine {
             }
         }
 
+        // A repeated line in the same request cannot hit the LRU until the batch finishes.
+        for (index, first) in duplicates { outputs[index] = outputs[first] }
         return outputs
     }
 
@@ -261,10 +279,12 @@ final class TranslationEngine {
         index: Int,
         chunk: String,
         target: String,
+        targetScript: TranslationTarget.ChineseScript? = nil,
         source: String?,
         modelKey: String,
         hymtVariant: HYMTAdapter.Variant?,
-        written: Bool
+        written: Bool,
+        maxTokens: Int
     ) throws -> BatchItem {
         let effectiveSource = source ?? LanguageDetection.dominantName(chunk)
         let cacheKey = ResultKey(
@@ -272,7 +292,8 @@ final class TranslationEngine {
             target: target,
             source: hymtVariant != nil ? (effectiveSource.flatMap { HYMTAdapter.language($0, variant: hymtVariant!)?.isChinese == true ? "zh" : "other" } ?? "other") : "",
             written: written,
-            text: chunk
+            text: chunk,
+            maxTokens: maxTokens
         )
 
         if let variant = hymtVariant {
@@ -286,6 +307,33 @@ final class TranslationEngine {
                 probeMessagesA: [["role": "user", "content": prefix + "Hello."]],
                 probeMessagesB: [["role": "user", "content": prefix + "你好。"]],
                 additionalContext: ["add_generation_prompt": variant.addGenerationPrompt]
+            )
+        } else if isTranslateGemma(for: modelKey) {
+            let main = try TranslateGemmaAdapter.messages(
+                text: chunk, source: effectiveSource, target: target, targetScript: targetScript
+            )
+            let probeA = try TranslateGemmaAdapter.messages(
+                text: "Hello.", source: effectiveSource, target: target, targetScript: targetScript
+            )
+            let probeB = try TranslateGemmaAdapter.messages(
+                text: "你好。", source: effectiveSource, target: target, targetScript: targetScript
+            )
+            return BatchItem(
+                originalIndex: index,
+                text: chunk,
+                cacheKey: ResultKey(
+                    modelKey: modelKey,
+                    target: main.targetCode,
+                    source: main.sourceCode,
+                    written: written,
+                    text: chunk,
+                    maxTokens: maxTokens
+                ),
+                modeKey: "translategemma:\(main.sourceCode)->\(main.targetCode)",
+                messages: main.messages,
+                probeMessagesA: probeA.messages,
+                probeMessagesB: probeB.messages,
+                additionalContext: nil
             )
         } else {
             let instructions = Self.genericInstructions(for: chunk, target: target, written: written)
@@ -330,13 +378,26 @@ final class TranslationEngine {
         return ids
     }
 
+    private func isTranslateGemma(for modelKey: String) -> Bool {
+        if let cached = translateGemmaByModelPath[modelKey] { return cached }
+        let detected = TranslateGemmaAdapter.isTranslateGemma(
+            in: URL(fileURLWithPath: modelKey, isDirectory: true)
+        )
+        translateGemmaByModelPath[modelKey] = detected
+        return detected
+    }
+
+    static func isoLanguageCode(for raw: String) -> String {
+        TranslateGemmaAdapter.languageCode(for: raw) ?? "en"
+    }
+
     private func runWithPrefixCache(
         chunk: String,
         model: ModelContainer,
         modeKey: String,
-        messages: [[String: String]],
-        probeMessagesA: [[String: String]],
-        probeMessagesB: [[String: String]],
+        messages: [[String: any Sendable]],
+        probeMessagesA: [[String: any Sendable]],
+        probeMessagesB: [[String: any Sendable]],
         additionalContext: [String: any Sendable]?,
         extraEOS: Set<Int>,
         isHYMT: Bool,
@@ -469,7 +530,8 @@ final class TranslationEngine {
                reusedTokens >= 3,
                let prevOut = slot?.draftOutputTokens,
                prevOut.count >= 4 {
-                specCandidate = Array(prevOut.prefix(min(prevOut.count - 2, 48)))
+                // A correction can shorten the prompt and lower this pass's decode budget.
+                specCandidate = Array(prevOut.prefix(min(prevOut.count - 2, 48, dynamicMax)))
             } else {
                 specCandidate = []
             }
@@ -504,7 +566,7 @@ final class TranslationEngine {
                     }
                 }
                 let trimCount = k - matched
-                if !hitEOSDuringSpec && trimCount > 0 {
+                if trimCount > 0 {
                     _ = trimPromptCache(activeCache, numTokens: trimCount)
                 }
                 localSpecVerified = matched
@@ -690,7 +752,7 @@ final class TranslationEngine {
             }
 
             // Warm the shared prefix KV cache once if absent.
-            if slot == nil || !slot!.cache.allSatisfy({ $0 is KVCacheSimple && $0.offset == slot!.prefixTokens.count }) {
+            if slot == nil || !slot!.cache.allSatisfy({ $0.isTrimmable && $0.currentKeyValues() != nil && $0.offset == slot!.prefixTokens.count }) {
                 let firstPrompt = try Self.tokenizeMessages(itemMessages[0], using: context.tokenizer, additionalContext: additionalContext)
                 slot = try Self.buildPrefixSlot(
                     modeKey: modeKey,
@@ -708,7 +770,7 @@ final class TranslationEngine {
             guard let activeSlot = slot,
                   activeSlot.prefixTokens.count >= 6,
                   activeSlot.cache.count == fast.layerCount,
-                  activeSlot.cache.allSatisfy({ $0 is KVCacheSimple && $0.offset == activeSlot.prefixTokens.count }) else {
+                  activeSlot.cache.allSatisfy({ $0.isTrimmable && $0.currentKeyValues() != nil && $0.offset == activeSlot.prefixTokens.count }) else {
                 return (nil, slot, fast, localHits, localMisses, 0)
             }
 
@@ -777,6 +839,15 @@ final class TranslationEngine {
                 let batchSize = batchIndices.count
                 if batchSize == 1 {
                     // Single leftover item: run compiled single-token decode path directly on activeSlot.
+                    if !activeSlot.cache.allSatisfy({ $0.offset == prefixLen }) {
+                        let fresh = try context.model.newCache(parameters: nil)
+                        for entry in fresh {
+                            if let simple = entry as? KVCacheSimple { simple.step = Self.kvCacheStep }
+                        }
+                        fast.prefillOnly(MLXArray(activeSlot.prefixTokens.map(Int32.init)), cache: fresh)
+                        eval(fresh)
+                        activeSlot.cache = fresh
+                    }
                     let idx = batchIndices[0]
                     let suffix = suffixes[idx]
                     let dynamicMax = min(maxTokens, max(minHeadroom, suffix.count * 3 + extraHeadroom))
@@ -785,23 +856,35 @@ final class TranslationEngine {
                     asyncEval(curTok)
                     var gen = [Int]()
                     gen.reserveCapacity(min(dynamicMax, 96))
+                    var pendingSpec: MLXArray?
                     for step in 0..<dynamicMax {
                         let nextTok: MLXArray? = step + 1 < dynamicMax ? fast.decodeNextToken(curTok, cache: activeSlot.cache) : nil
                         if let nextTok { asyncEval(nextTok) }
                         let token = curTok.item(Int.self)
-                        if eosTokens.contains(token) { break }
+                        if eosTokens.contains(token) {
+                            pendingSpec = nextTok
+                            break
+                        }
                         gen.append(token)
                         if let trimTo = Self.detectRepetitionTrimLength(gen) {
                             gen.removeSubrange(trimTo...)
+                            pendingSpec = nextTok
                             break
                         }
                         if let nextTok { curTok = nextTok }
                     }
+                    if let pendingSpec { eval(pendingSpec) }
                     decodedOut[idx] = context.tokenizer.decode(tokenIds: gen, skipSpecialTokens: true)
                     let curOffset = activeSlot.cache.first?.offset ?? prefixLen
                     activeSlot.peakOffset = max(activeSlot.peakOffset, curOffset)
                     let extra = curOffset - prefixLen
-                    if extra > 0 { _ = trimPromptCache(activeSlot.cache, numTokens: extra) }
+                    if extra > 0 {
+                        let trimmed = trimPromptCache(activeSlot.cache, numTokens: extra)
+                        if trimmed != extra || !activeSlot.cache.allSatisfy({ $0.offset == prefixLen }) {
+                            // Force clean cache rebuild if a sliding-window cache wrapped past its maxSize.
+                            activeSlot.peakOffset = Self.compactCacheThreshold + 1
+                        }
+                    }
                     continue
                 }
 
@@ -855,22 +938,27 @@ final class TranslationEngine {
                     batchCache.append(cache)
                 }
 
-                // Pre-build a reusable decode mask buffer [B, 1, 1, prefixLen + maxSuffix + maxSteps]
-                // and slice [:totalLen] on each step (zero per-step Swift array allocation!).
+                // Pre-build an optional reusable decode mask buffer [B, 1, 1, prefixLen + maxSuffix + maxSteps]
+                // when left-padding is present; skip mask allocation & pass `.none` to SDPA when all pads == 0!
                 let maxDecodeCols = prefillCols + maxSteps
-                var decodeMaskData = [Bool](repeating: true, count: batchSize * maxDecodeCols)
-                for b in 0..<batchSize {
-                    let pad = pads[b]
-                    if pad > 0 {
-                        let baseB = b * maxDecodeCols
-                        for k in prefixLen..<(prefixLen + pad) {
-                            decodeMaskData[baseB + k] = false
+                var activeRows = Array(0..<batchSize)
+                var activePads = pads
+                var activeLengths = batchSuffixes.map { Int32(prefixLen + $0.count) }
+                var hasAnyPad = activePads.contains { $0 > 0 }
+                var activeDecodeMask: MLXArray?
+                if hasAnyPad {
+                    var decodeMaskData = [Bool](repeating: true, count: batchSize * maxDecodeCols)
+                    for b in 0..<batchSize {
+                        let pad = pads[b]
+                        if pad > 0 {
+                            let baseB = b * maxDecodeCols
+                            for k in prefixLen..<(prefixLen + pad) {
+                                decodeMaskData[baseB + k] = false
+                            }
                         }
                     }
+                    activeDecodeMask = MLXArray(decodeMaskData).reshaped(batchSize, 1, 1, maxDecodeCols)
                 }
-                let fullDecodeMask = MLXArray(decodeMaskData).reshaped(batchSize, 1, 1, maxDecodeCols)
-                var stepRoPE = MLXArray(batchSuffixes.map { Int32(prefixLen + $0.count) })
-                let oneInt32 = MLXArray(Int32(1))
 
                 var curTokensArr = fast.prefillAndFirstTokensBatch(
                     paddedTokens,
@@ -887,15 +975,23 @@ final class TranslationEngine {
                 for step in 0..<maxSteps {
                     let nextTokensArr: MLXArray?
                     if step + 1 < maxSteps {
-                        let totalCols = prefillCols + step + 1
-                        let stepMask = fullDecodeMask[0..., 0..., 0..., 0..<totalCols]
-                        let next = fast.decodeNextTokensBatch(
-                            curTokensArr,
-                            cache: batchCache,
-                            ropeOffset: stepRoPE,
-                            mask: stepMask
-                        )
-                        stepRoPE = stepRoPE + oneInt32
+                        let next: MLXArray
+                        if activeRows.count == 1 && !hasAnyPad {
+                            next = fast.decodeNextToken(curTokensArr, cache: batchCache)
+                        } else {
+                            let totalCols = prefillCols + step + 1
+                            let stepMask: MLXArray? = hasAnyPad
+                                ? activeDecodeMask?[0..., 0..., 0..., 0..<totalCols]
+                                : nil
+                            let stepRoPE = MLXArray(activeLengths)
+                            next = fast.decodeNextTokensBatch(
+                                curTokensArr,
+                                cache: batchCache,
+                                ropeOffset: stepRoPE,
+                                mask: stepMask
+                            )
+                        }
+                        for k in 0..<activeLengths.count { activeLengths[k] += 1 }
                         asyncEval(next)
                         nextTokensArr = next
                     } else {
@@ -903,8 +999,10 @@ final class TranslationEngine {
                     }
 
                     let stepTokens = curTokensArr.asArray(Int32.self)
-                    for b in 0..<batchSize where !finished[b] {
-                        let tok = Int(stepTokens[b])
+                    for slotIdx in 0..<activeRows.count {
+                        let b = activeRows[slotIdx]
+                        if finished[b] { continue }
+                        let tok = Int(stepTokens[slotIdx])
                         if eosTokens.contains(tok) {
                             finished[b] = true
                             remaining -= 1
@@ -922,8 +1020,54 @@ final class TranslationEngine {
                             remaining -= 1
                         }
                     }
-                    if remaining == 0 { break }
-                    if let nextTokensArr { curTokensArr = nextTokensArr }
+                    if remaining == 0 {
+                        if let nextTokensArr { eval(nextTokensArr) }
+                        break
+                    }
+                    guard var nextArr = nextTokensArr else { break }
+
+                    // Dynamic Active Batch Compaction: shed finished rows whenever crossing MLX qmv_wide's
+                    // 5-row tile boundary (e.g. >5 -> <=5 halves model weight reads!), dropping >= 2 rows,
+                    // or reaching M == 1 (switching to single-row qmv_quad + unmasked decodeNextToken).
+                    let oldCount = activeRows.count
+                    if remaining < oldCount {
+                        let crossesWideTile = ((remaining + 4) / 5) < ((oldCount + 4) / 5)
+                        if crossesWideTile || remaining == 1 || (oldCount - remaining) >= 2 {
+                            var keepSlots = [Int]()
+                            keepSlots.reserveCapacity(remaining)
+                            for slotIdx in 0..<oldCount where !finished[activeRows[slotIdx]] {
+                                keepSlots.append(slotIdx)
+                            }
+                            let keepIdx = MLXArray(keepSlots.map(Int32.init))
+                            nextArr = MLX.take(nextArr, keepIdx, axis: 0)
+                            var evalBatch = [nextArr]
+                            evalBatch.reserveCapacity(1 + batchCache.count * 2)
+                            for cIdx in batchCache.indices {
+                                let st = batchCache[cIdx].state
+                                if st.count == 2 {
+                                    let ck = MLX.take(st[0], keepIdx, axis: 0)
+                                    let cv = MLX.take(st[1], keepIdx, axis: 0)
+                                    batchCache[cIdx].state = [ck, cv]
+                                    evalBatch.append(ck)
+                                    evalBatch.append(cv)
+                                }
+                            }
+                            activeRows = keepSlots.map { activeRows[$0] }
+                            activePads = keepSlots.map { activePads[$0] }
+                            activeLengths = keepSlots.map { activeLengths[$0] }
+                            hasAnyPad = activePads.contains { $0 > 0 }
+                            if hasAnyPad, let mask = activeDecodeMask {
+                                let cm = MLX.take(mask, keepIdx, axis: 0)
+                                activeDecodeMask = cm
+                                evalBatch.append(cm)
+                            } else {
+                                activeDecodeMask = nil
+                            }
+                            asyncEval(evalBatch)
+                        }
+                    }
+
+                    curTokensArr = nextArr
                 }
 
                 for b in 0..<batchSize {
@@ -990,8 +1134,8 @@ final class TranslationEngine {
         modeKey: String,
         chunk: String,
         promptTokens: [Int],
-        probeMessagesA: [[String: String]],
-        probeMessagesB: [[String: String]],
+        probeMessagesA: [[String: any Sendable]],
+        probeMessagesB: [[String: any Sendable]],
         additionalContext: [String: any Sendable]?,
         context: ModelContext,
         fast: (any FastTextTranslationRunner)?
@@ -1090,7 +1234,7 @@ final class TranslationEngine {
         return nil
     }
 
-    /// Strips accidental `<think>...</think>` blocks emitted by non-HY-MT reasoning models.
+    /// Strips accidental `<think>...</think>` blocks or trailing turn markers emitted by non-HY-MT models.
     static func cleanOutput(_ raw: String, isHYMT: Bool) -> String {
         var text = raw
         if !isHYMT, text.contains("<think>") {
@@ -1100,18 +1244,41 @@ final class TranslationEngine {
                 text = String(text[..<startRange.lowerBound])
             }
         }
+        if let eot = text.range(of: "<end_of_turn>") {
+            text = String(text[..<eot.lowerBound])
+        }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func tokenizeMessages(
-        _ messages: [[String: String]],
+        _ messages: [[String: any Sendable]],
         using tokenizer: Tokenizer,
         additionalContext: [String: any Sendable]?
     ) throws -> [Int] {
-        if let additionalContext {
-            return try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: additionalContext)
+        do {
+            if let additionalContext {
+                return try tokenizer.applyChatTemplate(messages: messages, tools: nil, additionalContext: additionalContext)
+            }
+            return try tokenizer.applyChatTemplate(messages: messages)
+        } catch {
+            // Automatic NoSystemMessage fallback for Hub checkpoints (Gemma, Gemma2, Gemma3, Mistral)
+            // whose Jinja chat_template rejects `"role": "system"`.
+            guard messages.count >= 2,
+                  (messages[0]["role"] as? String) == "system",
+                  let sys = messages[0]["content"] as? String,
+                  (messages[1]["role"] as? String) == "user",
+                  let usr = messages[1]["content"] as? String else {
+                throw error
+            }
+            var folded: [[String: any Sendable]] = [["role": "user", "content": sys + "\n\n" + usr]]
+            if messages.count > 2 {
+                folded.append(contentsOf: messages.dropFirst(2))
+            }
+            if let additionalContext {
+                return try tokenizer.applyChatTemplate(messages: folded, tools: nil, additionalContext: additionalContext)
+            }
+            return try tokenizer.applyChatTemplate(messages: folded)
         }
-        return try tokenizer.applyChatTemplate(messages: messages)
     }
 
     private static func eosTokenIDs(for context: ModelContext, extra: Set<Int>) -> Set<Int> {
@@ -1119,6 +1286,12 @@ final class TranslationEngine {
         if let eos = context.tokenizer.eosTokenId { ids.insert(eos) }
         for token in context.configuration.extraEOSTokens {
             if let id = context.tokenizer.convertTokenToId(token) { ids.insert(id) }
+        }
+        let unk = context.tokenizer.unknownTokenId
+        for turnEnd in ["<end_of_turn>", "<turn|>", "<|eot_id|>", "<|im_end|>"] {
+            if let id = context.tokenizer.convertTokenToId(turnEnd), id != unk {
+                ids.insert(id)
+            }
         }
         return ids
     }
@@ -1148,6 +1321,7 @@ final class TranslationEngine {
     }
 
     private func storeResult(_ value: String, for key: ResultKey) {
+        guard !value.isEmpty else { return }
         let cost = key.text.utf8.count + value.utf8.count
         guard cost <= Self.maxResultBytes / 4 else { return }
         if let old = results.removeValue(forKey: key) {

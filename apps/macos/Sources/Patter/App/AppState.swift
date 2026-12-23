@@ -6,27 +6,30 @@ import SwiftUI
 @MainActor
 final class AppState: ObservableObject {
     enum Page: String, CaseIterable, Identifiable {
-        case sources, transcript, screen
-        case captions, languages, models, connections, privacy, updates
+        case translate, sources, screen, transcript
+        case captions, languages, models, connections, usage, privacy, updates
         var id: Self { self }
-        static let workspace: [Page] = [.sources, .transcript, .screen]
-        static let settings: [Page] = [.captions, .languages, .models, .connections, .privacy, .updates]
+        static let workspace: [Page] = [.translate, .screen, .sources, .transcript]
+        static let settings: [Page] = [.captions, .languages, .models, .connections, .usage, .privacy, .updates]
         var isSettings: Bool { Self.settings.contains(self) }
         var title: String {
             switch self {
-            case .sources: return l("Sources", "音频来源")
+            case .translate: return l("Translate", "翻译")
+            case .sources: return l("Live captions", "实时字幕")
             case .transcript: return l("Transcript", "转写记录")
             case .screen: return l("Screen translation", "屏幕翻译")
             case .captions: return l("Appearance", "字幕外观")
             case .languages: return l("Languages", "语言")
             case .models: return l("Models", "模型")
             case .connections: return l("Connections", "连接")
+            case .usage: return l("Usage", "用量")
             case .privacy: return l("Privacy", "隐私")
             case .updates: return l("Updates", "软件更新")
             }
         }
         var icon: String {
             switch self {
+            case .translate: return "translate"
             case .sources: return "waveform"
             case .transcript: return "text.alignleft"
             case .screen: return "viewfinder"
@@ -34,6 +37,7 @@ final class AppState: ObservableObject {
             case .languages: return "globe"
             case .models: return "square.stack.3d.up"
             case .connections: return "link"
+            case .usage: return "chart.bar.xaxis"
             case .privacy: return "hand.raised"
             case .updates: return "arrow.triangle.2.circlepath"
             }
@@ -50,12 +54,13 @@ final class AppState: ObservableObject {
     let updater: AppUpdater
     @Published var remoteConfiguration = (try? RemoteConfiguration.load()) ?? RemoteConfiguration()
     let screenTranslation = ScreenTranslation()
+    let quickTranslator = QuickTranslator()
     let archive: TranscriptArchive
     private let saveTranscripts: () -> Bool
     private var archiveSession = UUID()
     private var deletedArchiveSession: String?
     private var archiveDate = Date()
-    @Published var page: Page? = .sources {
+    @Published var page: Page? = .translate {
         didSet { if let page, page.isSettings { UserDefaults.standard.set(page.rawValue, forKey: "settingsPane") } }
     }
     @Published var sources: [AudioProcessSource] = []
@@ -116,6 +121,8 @@ final class AppState: ObservableObject {
     private var automaticSources = Set<UInt32>()
     private var playbackObserver: AnyObject?
     private var playbackTimer: Timer?
+    private var playbackCheckTask: Task<Void, Never>?
+    private var playbackCheckGeneration: UInt64 = 0
     private var playbackChanged = false
     private var displayAwake = Set<String>()
     private let readDisplayWake: @Sendable () -> Set<String>
@@ -154,7 +161,7 @@ final class AppState: ObservableObject {
          pipeline: LivePipeline = LivePipeline(),
          updater: AppUpdater? = nil,
          enableUpdater: Bool = false,
-         initialPage: Page = .sources,
+         initialPage: Page = .translate,
          chromeLeaseDirectory: URL = BrowserIntegration.support,
          enumerateSources: @escaping @Sendable () throws -> [AudioProcessSource] = { try AudioSourceCatalog.processes() },
          enumerateInputs: @escaping @Sendable () throws -> [AudioInputDevice] = { try AudioInputCatalog.devices() },
@@ -722,8 +729,19 @@ final class AppState: ObservableObject {
             previous?.translationPending = false
             latest[key.source] = previous
             if captionLanes.isEmpty { onCaption?() }
-        case .caption(let line):
-            guard !excludedWhileActive.contains(line.sourceID), activeEpochs[line.sourceID] == line.id.epoch else { return }
+        case .caption(let live):
+            let id = live.id
+            guard !excludedWhileActive.contains(live.sourceID), activeEpochs[live.sourceID] == id.epoch else { return }
+            // MT can publish every two tokens. Only the panel follows those updates.
+            // The transcript and SQLite keep the final original until MT finishes.
+            if live.translationPending, live.translation != nil {
+                if let current = latest[live.sourceID], current.id == id, current.translationPending {
+                    present(live)
+                }
+                return
+            }
+            var line = live
+            line.translationPending = false
             if let floor = trimmedSegments[line.sourceID], line.id.segment <= floor {
                 if line.translation != nil { archiveFinal(line, updateOnly: true) }
                 return
@@ -736,8 +754,8 @@ final class AppState: ObservableObject {
                 // enriches that row in place and a repeated original cannot erase it.
                 guard line.translation != nil else {
                     // A failed translation leaves the committed original as the only line.
-                    if !line.translationPending, let current = latest[line.sourceID], current.id == line.id,
-                       current.translationPending, current.translation == nil { latest[line.sourceID] = line }
+                    if !live.translationPending, let current = latest[line.sourceID], current.id == id,
+                       current.translationPending { present(line) }
                     return
                 }
                 guard let row = captions.lastIndex(where: { $0.id == line.id }) else { return }
@@ -747,7 +765,7 @@ final class AppState: ObservableObject {
             } else { captions.append(line) }
             archiveFinal(line, updateOnly: !isNew)
             if latest[line.sourceID].map({ $0.id.segment <= line.id.segment }) ?? true {
-                present(line)
+                present(live)
             }
             trimTranscript()
         case let .interrupted(id, name, error):
@@ -756,7 +774,14 @@ final class AppState: ObservableObject {
             if !retrying { issue = name + " · " + error.localizedDescription }
         case let .musicSuppressed(id, suppressed):
             guard active[id] != nil else { return }
-            if suppressed { musicSuppressedTracks.insert(id) } else { musicSuppressedTracks.remove(id) }
+            if suppressed {
+                musicSuppressedTracks.insert(id)
+                // A song after speech must not leave the last spoken line covering the video.
+                latest.removeValue(forKey: id)
+                if captionLanes.isEmpty { onCaption?() }
+            } else {
+                musicSuppressedTracks.remove(id)
+            }
         case .issue(let message): issue = message
         case .powerMode(let mode): captionPowerMode = mode
         case .sessionFailure(let message): issue = message; stopSystemMonitoring()
@@ -800,6 +825,9 @@ extension AppState {
     }
     private func suspendAutomaticCaptions() {
         playbackObserver = nil
+        playbackCheckGeneration &+= 1
+        playbackCheckTask?.cancel()
+        playbackCheckTask = nil
         playbackTimer?.invalidate()
         playbackTimer = nil
         holdingPlayback = false
@@ -901,6 +929,9 @@ extension AppState {
     /// Core Audio announces sound that starts or stops. A video claiming the display and the
     /// passing of time go unannounced.
     private func schedulePlaybackCheck() {
+        playbackCheckGeneration &+= 1
+        playbackCheckTask?.cancel()
+        playbackCheckTask = nil
         playbackTimer?.invalidate()
         playbackTimer = nil
         guard !monitoringSystem else { return }
@@ -916,10 +947,15 @@ extension AppState {
     }
     private func checkPlayback(rereading: Bool) {
         if rereading { refresh(); return }
+        let generation = playbackCheckGeneration
         let readWake = readDisplayWake
-        Task { [weak self] in
-            let awake = await Task.detached(priority: .utility) { readWake() }.value
-            self?.followPlayback(displayAwake: awake)
+        playbackCheckTask = Task { [weak self] in
+            let awake = await Task.detached(priority: .utility) { () -> Set<String>? in
+                guard !Task.isCancelled else { return nil }
+                return readWake()
+            }.value
+            guard let self, !Task.isCancelled, self.playbackCheckGeneration == generation, let awake else { return }
+            self.followPlayback(displayAwake: awake)
         }
     }
 

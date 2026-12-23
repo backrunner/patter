@@ -170,7 +170,7 @@ private final class BenchmarkSession {
                     record("remaining_source_final", fields)
                 }
             }
-            if let translation = caption.translation, !translation.isEmpty {
+            if !caption.translationPending, let translation = caption.translation, !translation.isEmpty {
                 if track.translations == 0 { record("first_final_translation", fields) }
                 if detail { record("translation", fields) }
                 track.translations += 1

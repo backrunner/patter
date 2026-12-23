@@ -30,7 +30,8 @@ struct ControlView: View {
                 .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
         } detail: {
             Group {
-                switch state.page ?? .sources {
+                switch state.page ?? .translate {
+                case .translate: TranslateView(state: state)
                 case .sources: SourcesView(state: state)
                 case .transcript: TranscriptView(state: state)
                 case .screen: ScreenTranslationView(state: state, reader: state.screenTranslation)
@@ -38,6 +39,7 @@ struct ControlView: View {
                 case .languages: LanguageSettingsView(state: state)
                 case .models: ModelManagementView(library: state.library, running: state.running)
                 case .connections: ConnectionSettingsView(state: state)
+                case .usage: UsageView()
                 case .privacy: PrivacySettingsView(state: state)
                 case .updates: UpdateSettingsView(updater: state.updater)
                 }
