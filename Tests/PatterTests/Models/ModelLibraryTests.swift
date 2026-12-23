@@ -232,12 +232,12 @@ final class ModelLibraryTests: XCTestCase {
 
     /// Two translation models and a library that downloads them from memory.
     @MainActor private func translators(in root: URL, fetch: @escaping () async throws -> Void = {}) -> (ModelLibrary, ModelPreset, ModelPreset) {
+        let contents = self.contents
         let digest = SHA256.hash(data: contents).map { String(format: "%02x", $0) }.joined()
         let models = ["small", "large"].map { id in
             ModelPreset(kind: "mt", name: id, revision: id, files: [.init(url: URL(string: "https://example.com/\(id)")!, path: "model.safetensors",
                 size: Int64(contents.count), sha256: digest)], storage: id)
         }
-        let contents = contents
         let library = ModelLibrary(directory: root, catalog: models) { url in
             try await fetch()
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
