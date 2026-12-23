@@ -30,7 +30,7 @@ Patter is a native macOS menu bar application built with **Swift**, **Rust**, an
 
 ## Key Features
 
-- **Quick Translate** — `⌃⌥D` opens a small window for a word or phrase. Text in your language goes to your second language, and everything else comes back, without choosing a direction.
+- **Quick Translate** — `⌃⌥D` opens a small window for a word or phrase. Text in your language goes to your second language, and everything else comes back, without choosing a direction. Click the pin to keep the window open while you work elsewhere.
 - **Selection, Clipboard & Rewrite** — `⌃⌥T` translates the text selected in any app, or the clipboard when nothing is selected. `⌃⌥E` replaces selected text in place, in native apps too. Both are also in the macOS **Services** menu.
 - **Immersive Webpage Translation** — Recognizes the page's language from its text, skips passages you can already read, and translates what is near the viewport first. Works on selected text and inside input fields as well.
 - **Usage** — Tokens by model or provider for any day, week, month or year. Only counts are stored, on this Mac.
@@ -114,7 +114,7 @@ SIGN_IDENTITY=- make package-dmg
 
 ### Quick Workflow
 
-1. **Download Models** — Open **Settings → Models** and download a transcription (ASR) model; add a translation (MT) model for text, webpages and bilingual captions.
+1. **Download Models** — Open **Settings → Models**. For **Translation** and **Transcription**, choose a model, then a format, and click **Download and Use**. Patter switches to it when it is ready.
 2. **Translate Text** — Press `⌃⌥D` and type, or select text anywhere and press `⌃⌥T`.
 3. **Choose Audio Sources** — Turn on **Automatic Captions** to caption whichever video or call plays next, or select one or more playing apps, toggle **System Audio** (respecting your exclusion list in **Settings → Privacy**), or open a local audio file.
 4. **Start Captions** — Pick a target language (or **Original Only**) and click **Start Captions**. Automatic captions need no click.
@@ -148,13 +148,15 @@ Change these at `chrome://extensions/shortcuts`.
 
 Bilingual mode adds the translation below each original passage as you scroll, including headings, lists, tables and newly loaded paragraphs, and continues when a site changes pages without reloading. The translation can be plain, muted, underlined or marked with a side line. Inline code and key names appear verbatim. It reads the tab’s top-level document and leaves alone text already in your language, numbers, addresses, forms, editors, code blocks, navigation, hidden content and translation opt-outs.
 
-**Always translate pages in…** opens pages in that language translated. Chrome asks for access to all sites first, because Patter has to read a page to recognize its language. Exclude individual sites in the same popup. Without this option, the extension can read a page only after you click it or use a shortcut.
+**Always translate…** opens pages in that language translated. Chrome asks for access to all sites first, because Patter has to read a page to recognize its language. Exclude individual sites in the same popup. Without this option, the extension can read a page only after you click it or use a shortcut.
 
-When a player enables its standard captions or subtitles, Patter hides its own inline or fullscreen captions and continues transcribing and translating. Turn off the player’s CC to resume Patter captions. For custom players, cross-origin embeds or burned-in subtitles, uncheck **Show Patter captions on this page** in the popup. Capturing the entire Chrome process from the desktop app and capturing tab audio from the extension are mutually exclusive. Starting captions in a tab takes over from an automatic capture of Chrome.
+When a player enables its standard captions or subtitles, Patter hides its own inline or fullscreen captions and continues transcribing and translating. Turn off the player’s CC to resume Patter captions. For custom players, cross-origin embeds or burned-in subtitles, turn off **Show captions on page** in the popup. Capturing the entire Chrome process from the desktop app and capturing tab audio from the extension are mutually exclusive. Starting captions in a tab takes over from an automatic capture of Chrome.
 
 ### Shortcuts
 
-Global shortcuts are on by default. Change or remove each one on the **Translate** page.
+Global shortcuts are on by default. Change or remove each one under **Settings → Shortcuts**.
+
+Patter warns you when a shortcut is already used by another Patter action, by macOS, by a common command such as Copy, or by a running app, and offers free keys instead. macOS does not reveal every app's shortcuts, so a clash can still go unnoticed. The defaults below match those of the window managers Rectangle and Magnet.
 
 | Shortcut | Action |
 | :--- | :--- |
@@ -168,7 +170,7 @@ Reading and replacing a selection in other apps requires the Accessibility permi
 
 ### Third-Party Models
 
-Add OpenAI, Google Gemini, DeepSeek, OpenRouter, Alibaba Qwen, Ollama, LM Studio or any OpenAI-compatible service under **Settings → Connections**, and choose a model from the list the service returns. Patter sends short passages together, runs several requests at once, turns off reasoning where the service allows it, slows down when it is rate limited, and streams longer results. The API key is stored in the Keychain.
+Add OpenAI, Google Gemini, DeepSeek, OpenRouter, Alibaba Qwen, Ollama, LM Studio or any OpenAI-compatible service under **Settings → Models**: open Translation or Transcription, switch to **Online**, pick the service, enter its key and choose a model from the list it returns. Patter tries the model once before switching to it, and you can go back to a model on this Mac at any time. Patter sends short passages together, runs several requests at once, turns off reasoning where the service allows it, slows down when it is rate limited, and streams longer results. The API key is stored in the Keychain.
 
 **Usage** shows the tokens each service reports. Local models and services that report none are estimated from the text and marked with ≈.
 
@@ -196,11 +198,11 @@ Built-in models are downloaded on demand to `~/Library/Application Support/Patte
 | **Voiceprint** *(optional)* | `WeSpeaker-ResNet34-LM` / `CAM++-ZH-EN-16K` | `FP16` (~26.5 MB / ~14 MB) | Multilingual / bilingual speaker refinement &amp; persistent IDs | MIT / Apache-2.0 |
 | **Speech Gate** *(optional)* | `Silero VAD` | ~2.2 MB | Filters non-speech audio before ASR | MIT |
 
-After selecting either Cohere model, open **Settings → Language** to choose automatic detection or a spoken language, enable clean transcription, or save word timestamps for WebVTT. Local MLX generates successive drafts from the available audio. Word alignment runs on final captions only. Speaker turns retain segment timing.
+After selecting either Cohere model, open **Settings → Languages** to choose automatic detection or a spoken language, enable clean transcription, or save word timestamps for WebVTT. Local MLX generates successive drafts from the available audio. Word alignment runs on final captions only. Speaker turns retain segment timing.
 
 ### Importing Custom Hugging Face Models
 
-In **Settings → Models**, enter a Hugging Face repo ID, model URL, pinned `owner/model@revision`, or `/tree/` URL. Patter inspects the model architecture, weight shards, tokenizer, and digests, downloads and verifies files, and trial-loads the snapshot in an isolated MLX worker before adding it to your library. Unquantized BF16/FP16 checkpoints can also be quantized to 4-bit MLX locally on your Mac. Read tokens for gated repositories stay in memory only. Dedicated translation models such as **Hy-MT3** and **Google TranslateGemma** (`4B` / `12B` / `27B`) are recommended first; general models starting from **Qwen3** are supported with non-thinking mode enabled automatically.
+In **Settings → Models → Translation** or **Transcription**, choose **Add from Hugging Face…** and enter a Hugging Face repo ID, model URL, pinned `owner/model@revision`, or `/tree/` URL. Patter inspects the model architecture, weight shards, tokenizer, and digests, downloads and verifies files, and trial-loads the snapshot in an isolated MLX worker before adding it to your library. Unquantized BF16/FP16 checkpoints can also be quantized to 4-bit MLX locally on your Mac. Read tokens for gated repositories stay in memory only. Dedicated translation models such as **Hy-MT3** and **Google TranslateGemma** (`4B` / `12B` / `27B`) are recommended first; general models starting from **Qwen3** are supported with non-thinking mode enabled automatically.
 
 ---
 

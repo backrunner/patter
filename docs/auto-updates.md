@@ -26,7 +26,7 @@ Version comparison uses full semantic ordering independent of GitHub publish tim
 
 In signed builds installed under `/Applications` or `~/Applications`:
 
-1. **Background check**: runs 15 seconds after launch and then polls hourly, gated to at most once every 24 hours per channel (can be toggled in **Settings → Updates**). Manual checks enforce a 60-second cooldown to avoid GitHub API rate limits.
+1. **Background check**: runs 15 seconds after launch and then polls hourly, gated to at most once every 24 hours per channel (can be toggled in **Settings → General**). Manual checks enforce a 60-second cooldown to avoid GitHub API rate limits.
 2. **Release discovery**: paginates up to 5 pages of public releases from `api.github.com`, ignores drafts, mismatched prerelease flags, missing manifests, and non-matching asset URLs, and selects the highest version compatible with the current macOS version.
 3. **Download**: streams the DMG over HTTPS (allowlisted GitHub hosts only, bounded size) into a private `0o700` user cache directory (`~/Library/Caches/app.patter.mac/updates/<uuid>/`).
 4. **Verification & staging**:
