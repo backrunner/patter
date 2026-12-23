@@ -130,6 +130,10 @@ cp "$CARGO_TARGET_DIR/$mode/patter-host" "$app/Contents/Helpers/"
 cp apps/macos/Resources/Info.plist "$app/Contents/"
 cp apps/macos/Resources/Assets/Coast.jpg "$app/Contents/Resources/"
 cp -R apps/macos/Resources/*.lproj "$app/Contents/Resources/"
+# Holds the accent color, which AppKit can only read from a compiled catalog.
+xcrun actool apps/macos/Resources/Assets.xcassets --compile "$app/Contents/Resources" --platform macosx \
+    --minimum-deployment-target "$MACOSX_DEPLOYMENT_TARGET" --accent-color AccentColor \
+    --output-partial-info-plist "$staging/assets.plist" >/dev/null
 
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $short_version" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_number" "$app/Contents/Info.plist"

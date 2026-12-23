@@ -61,7 +61,7 @@ struct SourcesView: View {
                     if search.isEmpty {
                         Button(showInactive ? l("Hide Inactive", "隐藏未播放的进程") : l("Show All", "显示全部进程")) {
                             withAnimation { showInactive.toggle() }
-                        }.buttonStyle(.link).font(.callout)
+                        }.buttonStyle(PatterLinkStyle()).font(.callout)
                     }
                 }
             }
@@ -91,7 +91,7 @@ struct SourcesView: View {
                                 Button(l("Privacy Settings…", "前往隐私设置…")) {
                                     showExcluded = false
                                     state.page = .privacy
-                                }.buttonStyle(.link)
+                                }.buttonStyle(PatterLinkStyle())
                                 Spacer()
                             }
                         }.padding().frame(minWidth: 320, maxWidth: 400)
@@ -213,7 +213,7 @@ struct SourcesView: View {
             }
             Spacer()
             if state.isInputEnrolled(device) {
-                StatusBadge(text: l("Captioning", "字幕中"), tint: .accentColor)
+                StatusBadge(text: l("Captioning", "字幕中"), tint: .patterText)
             }
             if device.channelCount >= 2 {
                 Menu {
@@ -265,7 +265,7 @@ struct SourcesView: View {
             }
             Spacer()
             if state.isBlocked(item) { StatusBadge(text: l("Excluded", "已排除"), tint: .secondary) }
-            else if state.isEnrolled(item) { StatusBadge(text: l("Captioning", "字幕中"), tint: .accentColor) }
+            else if state.isEnrolled(item) { StatusBadge(text: l("Captioning", "字幕中"), tint: .patterText) }
             else if item.isRunningOutput {
                 Image(systemName: "speaker.wave.2.fill").foregroundStyle(.secondary)
                     .accessibilityLabel(l("Playing", "正在播放"))
@@ -318,7 +318,7 @@ struct SourcesView: View {
                             .padding(.horizontal, 6)
                     }
                     .glassButtonStyle(prominent: true).controlSize(.large)
-                    .tint(state.running ? .red : .accentColor)
+                    .tint(state.running ? .red : .patter)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!state.running && !state.canStart)
                 }

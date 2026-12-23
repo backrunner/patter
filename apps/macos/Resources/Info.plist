@@ -3,6 +3,7 @@
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>Patter</string>
 <key>CFBundleName</key><string>Patter</string>
+<key>NSAccentColorName</key><string>AccentColor</string>
 <key>CFBundleIconFile</key><string>Patter.icns</string>
 <key>NSLocalNetworkUsageDescription</key><string>Patter connects to the inference device you choose for transcription or translation.</string>
 <key>NSBonjourServices</key><array><string>_patter._tcp</string></array>
