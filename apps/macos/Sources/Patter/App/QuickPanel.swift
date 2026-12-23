@@ -29,6 +29,7 @@ struct QuickPanelView: View {
     @ObservedObject var reader: ScreenTranslation
     @ObservedObject var updater: AppUpdater
     @ObservedObject var model: QuickPanelModel
+    @ObservedObject private var conflicts = ShortcutConflicts.shared
     private var style = CaptionStyle()
     @AppStorage("captionClickThrough") private var clickThrough = false
     @AppStorage("captionPositionLocked") private var positionLocked = false
@@ -46,6 +47,7 @@ struct QuickPanelView: View {
             header
             if let issue = state.issue { notice(issue) }
             updateBanner
+            if !conflicts.found.isEmpty { shortcutBanner }
             translation
             captions
             if !state.active.isEmpty || !state.latest.isEmpty || model.floatingHidden { captionWindow }
@@ -54,35 +56,52 @@ struct QuickPanelView: View {
         }
         .padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 8)
         .frame(width: 320)
+        .tint(.patter)
     }
 
     @ViewBuilder private var updateBanner: some View {
         switch updater.state {
         case .ready(let version):
             HStack(spacing: 8) {
-                Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.patter).accessibilityHidden(true)
                 Text(l("Update \(version) ready", "更新 \(version) 已就绪"))
                     .font(.callout).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 Button(l("Restart", "重启更新")) { Task { await updater.install() } }
                     .controlSize(.small).buttonStyle(.borderedProminent)
             }
             .padding(.horizontal, 10).padding(.vertical, 8)
-            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(Color.patter.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         case .available(let version):
-            Button { model.perform(.open(.updates)) } label: {
+            Button { model.perform(.open(.general)) } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor).accessibilityHidden(true)
+                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.patter).accessibilityHidden(true)
                     Text(l("Version \(version) available", "发现新版本 \(version)"))
                         .font(.callout).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
                 }
                 .padding(.horizontal, 10).padding(.vertical, 8)
-                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Color.patter.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .buttonStyle(.plain)
         default:
             EmptyView()
         }
+    }
+
+    private var shortcutBanner: some View {
+        Button { model.perform(.open(.shortcuts)) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
+                Text(conflicts.found.count == 1 ? l("1 shortcut is already in use", "1 个快捷键已被占用")
+                     : l("\(conflicts.found.count) shortcuts are already in use", "\(conflicts.found.count) 个快捷键已被占用"))
+                    .font(.callout).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(l("Review shortcuts", "查看快捷键"))
     }
 
     // MARK: Header
@@ -220,7 +239,7 @@ struct QuickPanelView: View {
                     .frame(maxWidth: .infinity)
             }
             .glassButtonStyle(prominent: true).controlSize(.large)
-            .tint(state.running ? .red : .accentColor)
+            .tint(state.running ? .red : .patter)
             .keyboardShortcut(.return, modifiers: .command)
             .disabled(!state.running && !state.canStart)
             .padding(.top, 4)
@@ -296,7 +315,7 @@ struct QuickPanelView: View {
                 Spacer()
                 if reader.busy || !reader.lines.isEmpty {
                     Button(l("Dismiss", "关闭")) { model.perform(.dismissScreenTranslation) }
-                        .buttonStyle(.link).font(.caption)
+                        .buttonStyle(PatterLinkStyle()).font(.caption)
                 }
             }
             HStack(spacing: 6) {
@@ -393,7 +412,7 @@ private struct QuickToggle: View {
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(lit ? Color.white : Color.primary)
                     .frame(width: 34, height: 34)
-                    .background(Circle().fill(lit ? Color.accentColor : Color.primary.opacity(0.08)))
+                    .background(Circle().fill(lit ? Color.patter : Color.primary.opacity(0.08)))
                 Text(title).font(.caption2).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
             }
             .frame(maxWidth: .infinity)

@@ -61,7 +61,7 @@ struct ScreenTranslationView: View {
                         }.disabled(reader.busy)
                         .help(l("Translate the current selection", "翻译当前选区"))
                     }
-                } footer: { SettingsFooter(l("Change the global shortcuts in Translate.", "可在「翻译」页更改全局快捷键。")) }
+                } footer: { SettingsFooter(l("Change the global shortcuts under Shortcuts.", "可在「快捷键」页更改全局快捷键。")) }
                 if !reader.lines.isEmpty {
                     Section {
                         ForEach(reader.lines) { line in

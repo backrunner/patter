@@ -1,4 +1,6 @@
+import AppKit
 import Network
+import SwiftUI
 import XCTest
 @testable import Patter
 
@@ -192,5 +194,48 @@ final class EndpointTuningTests: XCTestCase {
         XCTAssertEqual(lock.withLock { seen.last }, "Bonjour")
         let plain = try await server.endpoint(model: "refuses").translate("Hello there", to: "French") { _ in }
         XCTAssertEqual(plain, "Bonjour à tous")
+    }
+
+    /// Connect, try the model once, then hand it over. A model that fails is only used when asked again.
+    @MainActor func testSettingUpAServiceTriesTheModelBeforeUsingIt() async throws {
+        for works in [true, false] {
+            let server = try await MockEndpoint { request, _ in
+                if request["messages"] == nil { return .init(body: Data(#"{"data":[{"id":"small"},{"id":"large"}]}"#.utf8)) }
+                return works ? MockEndpoint.chat("图书馆开着。") : .init(status: 404, body: Data(#"{"error":{"message":"no such model"}}"#.utf8))
+            }
+            let address = try server.endpoint().profile.baseURL.absoluteString
+            var saved: [(RemoteProfile, String)] = []
+            let sheet = OnlineModelSheet(start: .new(.preset(EndpointPreset(name: "Mock", address: address))), kind: "mt", running: false, model: "small") { saved.append(($0, $1)) }
+            let window = NSWindow(contentRect: NSRect(x: -20_000, y: -20_000, width: 480, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = NSHostingView(rootView: sheet)
+            window.orderBack(nil)
+            defer { window.close() }
+            func wait(_ done: () -> Bool) async throws { for _ in 0..<250 where !done() { try await Task.sleep(for: .milliseconds(20)) } }
+            func pressReturn() {
+                let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                             context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+                _ = window.performKeyEquivalent(with: event)
+            }
+            try await wait { server.requests.count == 1 }
+            XCTAssertEqual(server.requests.count, 1, "a server on this Mac connects by itself")
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertTrue(saved.isEmpty)
+            pressReturn()
+            try await wait { server.requests.count >= 2 && (!works || !saved.isEmpty) }
+            XCTAssertEqual(server.requests.last?["model"] as? String, "small")
+            if !works {
+                try await Task.sleep(for: .milliseconds(300))
+                XCTAssertTrue(saved.isEmpty, "a failed try doesn't switch")
+                let tried = server.requests.count
+                pressReturn()
+                try await wait { !saved.isEmpty }
+                XCTAssertEqual(server.requests.count, tried)
+            }
+            XCTAssertEqual(saved.count, 1)
+            XCTAssertEqual(saved.first?.0.mtModel, "small")
+            XCTAssertEqual(saved.first?.0.asrModel, "")
+            XCTAssertEqual(saved.first?.1, "mt")
+        }
     }
 }

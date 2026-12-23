@@ -11,18 +11,40 @@ struct PrivacySettingsView: View {
     @State private var accessibilityAllowed = AXIsProcessTrusted()
     @State private var showManualExclude = false
 
+    /// Outside services that receive text or audio, by host.
+    private var outside: [String] {
+        let config = state.remoteConfiguration
+        let used = Set(([config.stages] + config.overrides.values).flatMap { [$0.asr, $0.mt] }.compactMap { $0 })
+        return Set(config.devices.filter { used.contains($0.id) && $0.exposure == .thirdParty }.compactMap { $0.baseURL.host }).sorted()
+    }
+
     var body: some View {
         Form {
             Section {
                 LabeledContent {
+                    Button(l("Connections…", "查看连接…")) { state.page = .connections }
+                } label: {
+                    if outside.isEmpty {
+                        SettingsLabel(title: l("No outside service receives your data", "没有外部服务接收你的数据"),
+                                      detail: l("Text and audio stay on this Mac and devices you added.", "文字和音频只在此 Mac 及你添加的设备上处理。"),
+                                      icon: "lock.laptopcomputer")
+                    } else {
+                        SettingsLabel(title: l("Some data goes to ", "部分数据会发送至 ") + ListFormatter.localizedString(byJoining: outside),
+                                      detail: l("Its privacy policy applies to what it receives.", "其收到的内容适用该服务的隐私政策。"),
+                                      icon: "arrow.up.forward.circle")
+                    }
+                }
+            } header: { Text(l("Where your data goes", "数据去向")) }
+            Section {
+                LabeledContent {
                     HStack(spacing: 8) {
-                        if screenAllowed { StatusBadge(text: l("Allowed", "已允许")) }
+                        StatusBadge(text: screenAllowed ? l("Allowed", "已允许") : l("Not allowed", "未允许"), tint: screenAllowed ? .green : .orange)
                         Button(l("Open…", "打开…")) { SystemPrivacy.openScreenRecording() }
                     }
                 } label: {
                     SettingsLabel(title: l("Screen & System Audio Recording", "屏幕与系统录音"),
-                                  detail: l("Used to hear apps and to read text on screen. macOS asks the first time.",
-                                            "用于收听应用声音和识别屏幕文字。首次使用时由 macOS 询问。"),
+                                  detail: l("To hear apps and read text on screen.",
+                                            "用于收听应用声音和识别屏幕文字。"),
                                   icon: "rectangle.dashed.badge.record")
                 }
                 LabeledContent {
@@ -33,29 +55,28 @@ struct PrivacySettingsView: View {
                     }
                 } label: {
                     SettingsLabel(title: l("Accessibility", "辅助功能"),
-                                  detail: l("Used to read the text you select, and to replace it when you ask.", "用于读取你选中的文字，并在你要求时替换为译文。"),
+                                  detail: l("To read the text you select, and replace it when you ask.", "用于读取你选中的文字，并在你要求时替换。"),
                                   icon: "accessibility")
                 }
-            } header: { Text(l("System access", "系统权限")) }
+            } header: { Text(l("Permissions", "系统权限")) }
             Section {
                 Toggle(isOn: $archive) {
-                    SettingsLabel(title: l("Save new captions on this Mac", "在本机保存新定稿"),
-                                  detail: l("Finished lines are kept so you can reopen and export them later.", "定稿会保存在本机，之后可重新打开和导出。"))
+                    SettingsLabel(title: l("Save transcripts on this Mac", "在此 Mac 上保存转写记录"),
+                                  detail: l("Reopen and export them later. Audio is never saved.", "之后可重新打开和导出。音频不会保存。"))
                 }
                 LabeledContent(l("Saved sessions", "已保存的会话")) {
                     Button(l("Show Transcript", "查看转写记录")) { state.page = .transcript }
                 }
-            } header: { Text(l("Transcript history", "转写历史")) }
-              footer: { SettingsFooter(l("Audio stays in memory.", "原始音频仅在内存中处理。")) }
+            } header: { Text(l("Transcripts", "转写记录")) }
             Section {
                 if state.blocked.isEmpty {
-                    Text(l("No excluded apps or processes", "暂无排除的应用或进程")).foregroundStyle(.secondary)
+                    Text(l("None", "无")).foregroundStyle(.secondary)
                 }
                 ForEach(state.blocked.sorted(), id: \.self) { identity in
                     ExcludedSourceRow(identity: identity) { state.allow(identity) }
                 }
                 ProcessRuleMenu(
-                    title: l("Exclude a Process or App…", "排除进程或应用…"),
+                    title: l("Add an App…", "添加应用…"),
                     state: state,
                     existing: state.blocked,
                     chooseApplications: { state.chooseExcludedApplications() },
@@ -63,9 +84,8 @@ struct PrivacySettingsView: View {
                     onSelectSource: { state.exclude($0) },
                     onManualEntry: { showManualExclude = true }
                 )
-            } header: { Text(l("Excluded processes & apps", "已排除的进程与应用")) }
-              footer: { SettingsFooter(l("Patter never captures these apps or processes in any mode, including Automatic Captions and System Audio.",
-                               "Patter 在任何模式下都不会采集这些应用或进程，包括自动字幕与系统声音。")) }
+            } header: { Text(l("Apps Patter never hears", "从不收听的应用")) }
+              footer: { SettingsFooter(l("Applies everywhere, including automatic captions and System audio.", "在所有模式下生效，包括自动字幕和系统声音。")) }
         }
         .formStyle(.grouped)
         .sheet(isPresented: $showManualExclude) {

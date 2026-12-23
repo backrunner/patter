@@ -2,11 +2,11 @@ import AppKit
 import SwiftUI
 
 /// Software updates: stable/beta channels, automatic background checking, and verified DMG installation.
-struct UpdateSettingsView: View {
+struct UpdateSections: View {
     @ObservedObject var updater: AppUpdater
 
     var body: some View {
-        Form {
+        Group {
             Section {
                 HStack(spacing: 14) {
                     Image(nsImage: NSApp.applicationIconImage)
@@ -24,9 +24,6 @@ struct UpdateSettingsView: View {
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.tertiary)
                         }
-                        Text(l("Apple Silicon · macOS 14.2+", "Apple Silicon · macOS 14.2+"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 8)
                     statusBadge
@@ -64,6 +61,7 @@ struct UpdateSettingsView: View {
                             if let url = updater.releaseURL {
                                 Link(l("Release Notes", "查看更新说明"), destination: url)
                                     .font(.caption)
+                                    .foregroundStyle(.patterText)
                             }
                         }
                     }
@@ -88,8 +86,7 @@ struct UpdateSettingsView: View {
                             ? l("Receive stable releases only. Switching channels never downgrades.",
                                 "只接收正式版，切换通道不会降级。")
                             : l("Receive beta builds as well as newer stable releases.",
-                                "提前体验 Beta 新功能，也接收后续正式版。"),
-                        icon: "arrow.triangle.branch"
+                                "提前体验 Beta 新功能，也接收后续正式版。")
                     )
                 }
                 .pickerStyle(.segmented)
@@ -98,30 +95,26 @@ struct UpdateSettingsView: View {
                 Toggle(isOn: Binding(get: { updater.automaticallyChecks }, set: { updater.setAutomaticallyChecks($0) })) {
                     SettingsLabel(
                         title: l("Check for updates automatically", "自动检查更新"),
-                        detail: l("Check GitHub Releases daily in the background.", "每天在后台检查 GitHub Releases。"),
-                        icon: "clock.arrow.2.circlepath"
+                        detail: l("Once a day.", "每天一次。")
                     )
                 }
 
                 Toggle(isOn: Binding(get: { updater.automaticallyDownloads }, set: { updater.setAutomaticallyDownloads($0) })) {
                     SettingsLabel(
                         title: l("Download updates automatically", "自动下载更新"),
-                        detail: l("Verify signatures and notarization in the background. You decide when to restart.",
-                                  "在后台下载并验证签名与公证，由你决定何时重启安装。"),
-                        icon: "arrow.down.circle"
+                        detail: l("You decide when to restart.", "由你决定何时重启安装。")
                     )
                 }
                 .disabled(!updater.automaticallyChecks)
             } header: {
-                Text(l("Preferences", "更新设置"))
+                Text(l("Automatic updates", "自动更新"))
             } footer: {
                 SettingsFooter(l(
-                    "Updates are downloaded directly from GitHub Releases and verified against Apple Developer ID signing and notarization before installation. Your models, transcripts, and settings stay intact.",
-                    "更新直接从 GitHub Releases 下载，安装前会校验 SHA-256、Apple Developer ID 签名与公证票据。已下载的模型、转写记录和设置都会保留。"
+                    "Updates come from GitHub Releases and are verified before they install. Models, transcripts and settings are kept.",
+                    "更新来自 GitHub Releases，安装前会经过验证。模型、转写记录和设置都会保留。"
                 ))
             }
         }
-        .formStyle(.grouped)
     }
 
     @ViewBuilder private var statusBadge: some View {
@@ -129,9 +122,9 @@ struct UpdateSettingsView: View {
         case .current:
             StatusBadge(text: l("Up to date", "已是最新"), tint: .green)
         case .available(let version):
-            StatusBadge(text: l("Update \(version)", "新版本 \(version)"), tint: .accentColor)
+            StatusBadge(text: l("Update \(version)", "新版本 \(version)"), tint: .patterText)
         case .ready(let version):
-            StatusBadge(text: l("Ready · \(version)", "已就绪 · \(version)"), tint: .accentColor)
+            StatusBadge(text: l("Ready · \(version)", "已就绪 · \(version)"), tint: .patterText)
         case .failed:
             StatusBadge(text: l("Attention", "需要处理"), tint: .orange)
         default:
@@ -194,7 +187,7 @@ struct UpdateSettingsView: View {
     private var statusColor: Color {
         switch updater.state {
         case .current: return .green
-        case .available, .ready: return .accentColor
+        case .available, .ready: return .patter
         case .failed: return .orange
         default: return .secondary
         }

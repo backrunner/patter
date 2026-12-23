@@ -229,4 +229,128 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertTrue(PatterLanguages.isASRSupported("Ukrainian", profile: vibeProfile))
         XCTAssertFalse(PatterLanguages.isASRSupported("Ukrainian", profile: PatterLanguages.asrProfile(forSelectedStorage: "qwen3-asr-17b")))
     }
+
+    /// Two translation models and a library that downloads them from memory.
+    @MainActor private func translators(in root: URL, fetch: @escaping () async throws -> Void = {}) -> (ModelLibrary, ModelPreset, ModelPreset) {
+        let digest = SHA256.hash(data: contents).map { String(format: "%02x", $0) }.joined()
+        let models = ["small", "large"].map { id in
+            ModelPreset(kind: "mt", name: id, revision: id, files: [.init(url: URL(string: "https://example.com/\(id)")!, path: "model.safetensors",
+                size: Int64(contents.count), sha256: digest)], storage: id)
+        }
+        let contents = contents
+        let library = ModelLibrary(directory: root, catalog: models) { url in
+            try await fetch()
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let temp = root.appending(path: "temp-" + UUID().uuidString)
+            try contents.write(to: temp)
+            return (temp, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        return (library, models[0], models[1])
+    }
+    @MainActor private func finish(_ library: ModelLibrary) async throws {
+        for _ in 0..<200 where !library.downloads.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(library.downloads.isEmpty)
+    }
+
+    @MainActor func testAModelIsUsedOnceItsDownloadIsReady() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (library, small, large) = translators(in: root)
+        library.use(small)
+        try await finish(library)
+        XCTAssertEqual(library.model(inUseFor: "mt")?.id, "small")
+        library.use(large)
+        XCTAssertEqual(library.model(inUseFor: "mt")?.id, "small", "the current model stays in use during the download")
+        XCTAssertEqual(library.switching, ["mt": "large"])
+        try await finish(library)
+        XCTAssertEqual(library.model(inUseFor: "mt")?.id, "large")
+        XCTAssertTrue(library.switching.isEmpty)
+    }
+
+    @MainActor func testChoicesWaitForCaptionsAndTheLatestOneWins() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (library, small, large) = translators(in: root)
+        library.use(small)
+        try await finish(library)
+        library.sessionActive = true
+        library.use(large)
+        try await finish(library)
+        XCTAssertEqual(library.model(inUseFor: "mt")?.id, "small", "captions keep the model they started with")
+        library.sessionActive = false
+        XCTAssertEqual(library.model(inUseFor: "mt")?.id, "large")
+
+        library.remove("large")
+        library.use(large)
+        library.select(small)
+        try await finish(library)
+        XCTAssertEqual(library.model(inUseFor: "mt")?.id, "small", "a later choice isn't replaced by an earlier download")
+    }
+
+    /// Picking a model on this Mac is what moves a task back from an online one.
+    @MainActor func testUsingALocalModelIsReportedOnlyWhenItTakesOver() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (library, small, large) = translators(in: root)
+        var used = [String]()
+        library.onUse = { used.append($0) }
+        library.use(small)
+        XCTAssertEqual(used, [], "not while it downloads")
+        try await finish(library)
+        XCTAssertEqual(used, ["mt"])
+        library.use(small)
+        XCTAssertEqual(used, ["mt", "mt"], "the model that was already selected can take the task back")
+        library.sessionActive = true
+        library.use(small)
+        XCTAssertEqual(used.count, 2)
+        library.sessionActive = false
+        XCTAssertEqual(used.count, 3)
+
+        library.use(large)
+        library.keepCurrent("mt")
+        try await finish(library)
+        XCTAssertEqual(used.count, 3, "an online model chosen during the download stays in use")
+        XCTAssertEqual(library.model(inUseFor: "mt")?.id, "small")
+    }
+
+    @MainActor func testAFailedDownloadKeepsItsReasonUntilItIsRetriedOrDismissed() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var offline = true
+        let (library, small, _) = translators(in: root) { if offline { throw URLError(.notConnectedToInternet) } }
+        library.use(small)
+        try await finish(library)
+        XCTAssertNotNil(library.failures["small"])
+        offline = false
+        library.use(small)
+        XCTAssertNil(library.failures["small"])
+        try await finish(library)
+        XCTAssertEqual(library.model(inUseFor: "mt")?.id, "small")
+
+        library.remove("small"); offline = true
+        library.use(small)
+        try await finish(library)
+        library.cancel("small")
+        XCTAssertTrue(library.failures.isEmpty && library.switching.isEmpty && library.paused.isEmpty)
+        XCTAssertNil(library.error)
+    }
+
+    func testDownloadProgressCoversTheWholeModel() {
+        var download = ModelDownload(phase: .downloading, received: 1_000, total: 4_000)
+        XCTAssertEqual(download.fraction, 0.25)
+        XCTAssertNil(download.secondsLeft, "no estimate before the speed is known")
+        download.measure(500, after: 1)
+        XCTAssertEqual(download.secondsLeft, 6)
+        download.measure(0, after: 1)
+        XCTAssertEqual(download.speed, 350, accuracy: 0.001, "one slow moment doesn't reset the estimate")
+        XCTAssertFalse(download.measure(1_000_000, after: 0.01))
+        XCTAssertEqual(download.speed, 350, accuracy: 0.001, "a few milliseconds say nothing about the speed")
+        download.phase = .verifying
+        XCTAssertNil(download.secondsLeft)
+    }
+
+    func testTheRecommendedModelFitsTheMac() {
+        XCTAssertEqual(ModelHardwareAdvisor.recommendedFamily(for: "asr", machineMemoryGB: 8), "qwen3-asr-06b")
+        XCTAssertEqual(ModelHardwareAdvisor.recommendedFamily(for: "asr", machineMemoryGB: 32), "qwen3-asr-17b")
+    }
 }

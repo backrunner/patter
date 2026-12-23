@@ -1,10 +1,11 @@
 import PatterLanguageKit
 import SwiftUI
 
-/// Where translations go for live captions and for screen or selected text.
+/// Languages for text, for live captions, and the ones that need no translation.
 struct LanguageSettingsView: View {
     @ObservedObject var state: AppState
     @AppStorage("screenTargetLanguage") private var screenTarget = PatterLanguages.localTarget
+    @AppStorage(TranslationDirection.secondKey) private var second = ""
     @AppStorage("cohereLanguage") private var cohereLanguage = "auto"
     @AppStorage("cohereClean") private var cohereClean = false
     @AppStorage("cohereWordTimestamps") private var cohereWords = false
@@ -14,56 +15,58 @@ struct LanguageSettingsView: View {
     var body: some View {
         Form {
             Section {
-                NativeLanguagePicker(nativeLanguage: $state.nativeLanguage)
-                Toggle(isOn: $state.allowNativeLanguageCaptions) {
-                    SettingsLabel(
-                        title: l("Allow captions for native language", "允许对母语内容产生字幕"),
-                        detail: state.allowNativeLanguageCaptions
-                            ? l("Native-language speech shows original captions and skips translation.", "母语内容直接显示原文字幕，不再执行翻译。")
-                            : l("Speech solely in your native language is hidden and never translated.", "纯母语内容不产生字幕，也不执行翻译。")
-                    )
+                TranslationLanguagePicker(target: $screenTarget, allowOriginal: false)
+                Picker(selection: $second) {
+                    Text(l("Automatic", "自动") + " · " + PatterLanguages.title(for: TranslationDirection.defaultSecond(for: screenTarget))).tag("")
+                    Divider()
+                    ForEach(PatterLanguages.targets.filter { LanguageDetection.languageName($0.key) != LanguageDetection.languageName(screenTarget) }, id: \.key) {
+                        Text($0.title).tag($0.key)
+                    }
+                } label: {
+                    SettingsLabel(title: l("Second language", "第二语言"),
+                                  detail: l("Text already in the language above is translated to this one.", "已是上述语言的文字会译为此语言。"))
                 }
+            } header: { Text(l("Text", "文字")) }
+              footer: { SettingsFooter(l("For typed and selected text, web pages and screen translation.", "用于输入和选中的文字、网页以及屏幕翻译。")) }
+            Section {
+                if state.running { RunningNotice(inset: false) }
                 TranslationLanguagePicker(target: $state.target)
                 if !state.target.isEmpty {
                     ReverseTranslationLanguagePicker(primaryTarget: state.target, alternateTarget: $state.alternateTarget)
                     if let alt = state.effectiveAlternateTarget {
-                        let primaryTitle = PatterLanguages.title(for: state.target)
-                        let altTitle = PatterLanguages.title(for: alt)
-                        Text(l(
-                            "Bidirectional mode: speech in \(primaryTitle) translates to \(altTitle); other languages translate to \(primaryTitle).",
-                            "已开启双向互译：说「\(primaryTitle)」时译为「\(altTitle)」，说其他语言时译为「\(primaryTitle)」。"
-                        ))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                        let primaryTitle = PatterLanguages.title(for: state.target), altTitle = PatterLanguages.title(for: alt)
+                        Text(l("\(primaryTitle) is translated to \(altTitle), and everything else to \(primaryTitle).",
+                               "\(primaryTitle)译为\(altTitle)，其他语言译为\(primaryTitle)。"))
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
+                }
+            } header: { Text(l("Live captions", "实时字幕")) }
+              footer: { SettingsFooter(l("\(activeASRProfile.modelName) recognizes \(activeASRProfile.languageCountLabel) spoken languages. You can switch models under Models.",
+                                       "\(activeASRProfile.modelName) 可识别 \(activeASRProfile.languageCountLabel) 种语言的语音，可在「模型」页更换。")) }
+            .disabled(state.running)
+            Section {
+                NativeLanguagePicker(nativeLanguage: $state.nativeLanguage)
+                Toggle(isOn: $state.allowNativeLanguageCaptions) {
+                    SettingsLabel(title: l("Caption speech in my native language", "为母语内容显示字幕"),
+                                  detail: state.allowNativeLanguageCaptions
+                                    ? l("Shown in the original, without translation.", "直接显示原文，不翻译。")
+                                    : l("Hidden, and never translated.", "不显示，也不翻译。"))
                 }
                 LabeledContent {
                     Button(summary) { choosing = true }.lineLimit(1)
                         .accessibilityValue(ListFormatter.localizedString(byJoining: names))
                 } label: {
-                    SettingsLabel(title: l("Languages I understand", "我能听懂的语言"),
-                                  detail: l("Speech in these languages is left untranslated.", "这些语言的语音不再翻译。"))
+                    SettingsLabel(title: l("Other languages I understand", "我能听懂的其他语言"),
+                                  detail: l("Captioned in the original, without translation.", "只显示原文字幕，不翻译。"))
                 }
                 if !asrUnsupportedSelected.isEmpty {
                     let profile = activeASRProfile
-                    let mtSummary = PatterLanguages.activeMTSummary()
-                    let unsupportedList = ListFormatter.localizedString(byJoining: asrUnsupportedSelected)
-                    Text(l(
-                        "Local speech recognition (\(profile.modelName)) supports \(profile.languageCountLabel) languages and does not cover \(unsupportedList) yet; screen and text translation (\(mtSummary.en)) still covers additional languages.",
-                        "本地听写（\(profile.modelName)）支持 \(profile.languageCountLabel) 种语言，暂未覆盖 \(unsupportedList)；屏幕与文本翻译（\(mtSummary.zh)）仍支持更多语种。"
-                    ))
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                    let list = ListFormatter.localizedString(byJoining: asrUnsupportedSelected)
+                    Label(l("\(profile.modelName) can't transcribe \(list). Text in it can still be translated.",
+                            "\(profile.modelName) 无法听写\(list)，但仍可翻译其文字。"), systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 }
-            } header: { Text(l("Live captions", "实时字幕")) }
-              footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    if state.running { RunningNotice() }
-                    SettingsFooter(l(activeASRProfile.summaryEn, activeASRProfile.summaryZh))
-                }
-              }
+            } header: { Text(l("Speech you understand", "你能听懂的语音")) }
             .disabled(state.running)
             if CohereTranscription.isModel(ModelLibrary.selectedURL(for: "asr")) {
                 Section {
@@ -82,11 +85,6 @@ struct LanguageSettingsView: View {
                   }
                 .disabled(state.running)
             }
-            Section {
-                TranslationLanguagePicker(target: $screenTarget, allowOriginal: false)
-            } header: { Text(l("Screen and selected text", "屏幕与选中文字")) }
-              footer: { SettingsFooter(l("Used by region, full-display and selected-text translation, including the global shortcuts.",
-                               "用于框选翻译、全屏快译和选中文字翻译，包括全局快捷键。")) }
         }
         .formStyle(.grouped)
         .sheet(isPresented: $choosing) {
@@ -138,7 +136,7 @@ private struct UnderstoodLanguagesSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(l("Languages I understand", "我能听懂的语言")).font(.title3.weight(.semibold))
+                Text(l("Other languages I understand", "我能听懂的其他语言")).font(.title3.weight(.semibold))
                 Text(l("Patter skips translation when every detected language is one of these.", "当识别出的语言都在此列表中时，Patter 会跳过翻译。"))
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
@@ -166,7 +164,7 @@ private struct UnderstoodLanguagesSheet: View {
             HStack {
                 Text(selection.isEmpty ? l("None selected", "未选择") : l("\(selection.count) selected", "已选 \(selection.count) 种"))
                     .font(.callout).foregroundStyle(.secondary)
-                if !selection.isEmpty { Button(l("Clear", "清除")) { selection.removeAll() }.buttonStyle(.link) }
+                if !selection.isEmpty { Button(l("Clear", "清除")) { selection.removeAll() }.buttonStyle(PatterLinkStyle()) }
                 Spacer()
                 Button(l("Done", "完成")) { dismiss() }.keyboardShortcut(.defaultAction)
             }

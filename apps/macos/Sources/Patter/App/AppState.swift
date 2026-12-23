@@ -7,10 +7,12 @@ import SwiftUI
 final class AppState: ObservableObject {
     enum Page: String, CaseIterable, Identifiable {
         case translate, sources, screen, transcript
-        case captions, languages, models, connections, usage, privacy, updates
+        case general, shortcuts, languages, captions, models, connections, usage, privacy
         var id: Self { self }
         static let workspace: [Page] = [.translate, .screen, .sources, .transcript]
-        static let settings: [Page] = [.captions, .languages, .models, .connections, .usage, .privacy, .updates]
+        static let preferences: [Page] = [.general, .shortcuts, .languages, .captions]
+        static let engine: [Page] = [.models, .connections, .usage, .privacy]
+        static let settings = preferences + engine
         var isSettings: Bool { Self.settings.contains(self) }
         var title: String {
             switch self {
@@ -18,13 +20,14 @@ final class AppState: ObservableObject {
             case .sources: return l("Live captions", "实时字幕")
             case .transcript: return l("Transcript", "转写记录")
             case .screen: return l("Screen translation", "屏幕翻译")
-            case .captions: return l("Appearance", "字幕外观")
+            case .general: return l("General", "通用")
+            case .shortcuts: return l("Shortcuts", "快捷键")
+            case .captions: return l("Caption style", "字幕外观")
             case .languages: return l("Languages", "语言")
             case .models: return l("Models", "模型")
             case .connections: return l("Connections", "连接")
             case .usage: return l("Usage", "用量")
             case .privacy: return l("Privacy", "隐私")
-            case .updates: return l("Updates", "软件更新")
             }
         }
         var icon: String {
@@ -33,18 +36,19 @@ final class AppState: ObservableObject {
             case .sources: return "waveform"
             case .transcript: return "text.alignleft"
             case .screen: return "viewfinder"
+            case .general: return "gearshape"
+            case .shortcuts: return "command"
             case .captions: return "captions.bubble"
             case .languages: return "globe"
             case .models: return "square.stack.3d.up"
             case .connections: return "link"
             case .usage: return "chart.bar.xaxis"
             case .privacy: return "hand.raised"
-            case .updates: return "arrow.triangle.2.circlepath"
             }
         }
         /// The settings pane shown by ⌘, and the quick panel's Settings entry: the last one the user visited.
         static var lastSettings: Page {
-            guard let page = Page(rawValue: UserDefaults.standard.string(forKey: "settingsPane") ?? ""), page.isSettings else { return .captions }
+            guard let page = Page(rawValue: UserDefaults.standard.string(forKey: "settingsPane") ?? ""), page.isSettings else { return .general }
             return page
         }
     }
@@ -67,9 +71,9 @@ final class AppState: ObservableObject {
     @Published var selected: [UInt32: AudioProcessSource] = [:]
     @Published var inputDevices: [AudioInputDevice] = []
     @Published var selectedInputs: [UInt32: AudioInputDevice] = [:]
-    @Published var active: [UInt64: String] = [:]
+    @Published var active: [UInt64: String] = [:] { didSet { shareActivity() } }
     private var activeEpochs: [UInt64: UInt64] = [:]
-    @Published var starting = Set<UInt64>()
+    @Published var starting = Set<UInt64>() { didSet { shareActivity() } }
     @Published var blocked = Set(UserDefaults.standard.stringArray(forKey: "excludedSources") ?? [])
     @Published var captions: [Caption] = []
     private var committed = Set<Caption.ID>()
@@ -82,7 +86,7 @@ final class AppState: ObservableObject {
     @Published var includeSystem = UserDefaults.standard.bool(forKey: "preferSystemAudio") {
         didSet { UserDefaults.standard.set(includeSystem, forKey: "preferSystemAudio") }
     }
-    @Published private(set) var monitoringSystem = false
+    @Published private(set) var monitoringSystem = false { didSet { shareActivity() } }
     private var systemTimer: Timer?
     private var readingCatalog = false
     private let enumerateSources: @Sendable () throws -> [AudioProcessSource]
@@ -183,9 +187,25 @@ final class AppState: ObservableObject {
         self.transcriptLimit = max(1, transcriptLimit)
         self.saveTranscripts = saveTranscripts
         pipeline.onEvent = { [weak self] event in self?.receive(event) }
+        self.library.onUse = { [weak self] kind in
+            guard let self, self.remoteConfiguration.device(for: kind) != nil else { return }
+            var next = self.remoteConfiguration
+            next.use(nil, for: kind)
+            do { try self.applyRemoteConfiguration(next) } catch { self.issue = error.localizedDescription }
+        }
+    }
+
+    /// Deletes a service's key and settings.
+    func forgetDevice(_ id: UUID) throws {
+        try RemoteCredentials.set("", id: id)
+        RemoteEndpoint.forget(id)
+        var next = remoteConfiguration
+        next.remove(id)
+        try applyRemoteConfiguration(next)
     }
 
     var running: Bool { monitoringSystem || !active.isEmpty || !starting.isEmpty }
+    private func shareActivity() { if library.sessionActive != running { library.sessionActive = running } }
     var hasSelectedSources: Bool { includeSystem || !selected.isEmpty || !selectedInputs.isEmpty }
     var canStart: Bool { hasSelectedSources || automaticCaptions }
     /// Captions that start by themselves take up the screen once there is something to read.
@@ -588,6 +608,9 @@ final class AppState: ObservableObject {
             throw PatterError(issue ?? l("Download the required local model.", "请先下载所需的本地模型。"))
         }
         try updated.save()
+        for kind in ["mt", "asr"] {
+            if let device = updated.device(for: kind), device.id != remoteConfiguration.device(for: kind)?.id { library.keepCurrent(kind) }
+        }
         remoteConfiguration = updated
         if !changed.isEmpty { pipeline.changeRoutes(changed) }
     }

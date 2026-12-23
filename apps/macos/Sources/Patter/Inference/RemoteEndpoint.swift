@@ -71,6 +71,24 @@ struct RemoteConfiguration: Codable, Equatable {
         guard let data = UserDefaults.standard.data(forKey: key) else { return Self() }
         return try JSONDecoder().decode(Self.self, from: data)
     }
+    /// The service or Mac that does a task (`mt` or `asr`), or nil for this Mac.
+    func device(for kind: String) -> RemoteProfile? {
+        let id = kind == "mt" ? stages.mt : kind == "asr" ? stages.asr : nil
+        return devices.first { $0.id == id }
+    }
+    mutating func use(_ id: UUID?, for kind: String) {
+        if kind == "mt" { stages.mt = id } else if kind == "asr" { stages.asr = id }
+    }
+    /// Its work moves back to this Mac.
+    mutating func remove(_ id: UUID) {
+        devices.removeAll { $0.id == id }
+        func clear(_ places: inout StageLocations) {
+            if places.asr == id { places.asr = nil }
+            if places.mt == id { places.mt = nil }
+        }
+        clear(&stages)
+        for key in Array(overrides.keys) { clear(&overrides[key]!) }
+    }
     func save() throws { UserDefaults.standard.set(try JSONEncoder().encode(self), forKey: Self.key) }
     func route(source: String? = nil) throws -> InferenceRoute {
         let places = source.flatMap { overrides[$0] } ?? stages

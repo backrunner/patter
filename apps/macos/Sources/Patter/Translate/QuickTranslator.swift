@@ -17,6 +17,8 @@ final class QuickTranslator: ObservableObject {
     @Published private(set) var origin = Origin.typed
     @Published private(set) var engine: TranslationEngineSummary?
     @Published private(set) var replacement: ReplaceableSelection?
+    /// Counts how often the window asked for the cursor to be in the text field.
+    @Published private(set) var focusRequests = 0
     /// Empty means detect.
     @Published var source = UserDefaults.standard.string(forKey: "quickSource") ?? "" {
         didSet { UserDefaults.standard.set(source, forKey: "quickSource"); refresh() }
@@ -75,6 +77,7 @@ final class QuickTranslator: ObservableObject {
         needsAccessibility = false
         schedule(after: engine?.exposure == .thirdParty ? .milliseconds(800) : .milliseconds(300))
     }
+    func requestFocus() { focusRequests += 1 }
     func refresh() { schedule(after: .zero) }
     func refreshEngine() { engine = TranslationEngineSummary.current(source: sourceApp) }
 

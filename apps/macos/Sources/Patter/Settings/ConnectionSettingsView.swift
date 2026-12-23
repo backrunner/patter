@@ -1,14 +1,14 @@
 import AppKit
 import SwiftUI
 
-/// Other devices that run inference for this Mac, this Mac serving others, and Chrome.
+/// Services and Macs that do the work, Chrome, and this Mac serving others.
 struct ConnectionSettingsView: View {
     @ObservedObject var state: AppState
     var body: some View {
         Form {
             InferenceDevicesSection(state: state)
-            InferenceHostSection(host: state.inferenceHost, library: state.library)
             ChromeExtensionSection()
+            InferenceHostSection(host: state.inferenceHost, library: state.library)
         }
         .formStyle(.grouped)
     }
@@ -19,6 +19,7 @@ struct ConnectionSettingsView: View {
 private struct InferenceDevicesSection: View {
     @ObservedObject var state: AppState
     @State private var adding = false
+    @State private var forgetting: RemoteProfile?
     @State private var scope = ""
     @State private var error: String?
     private var config: RemoteConfiguration { state.remoteConfiguration }
@@ -28,15 +29,15 @@ private struct InferenceDevicesSection: View {
         Section {
             if config.devices.isEmpty {
                 SettingsLabel(title: l("Everything runs on this Mac", "全部在此 Mac 上运行"),
-                              detail: l("Connect another Mac running Patter, or a compatible API endpoint, to transcribe or translate there instead.",
-                                        "可以连接另一台运行 Patter 的 Mac 或兼容的 API 端点，在那里听写或翻译。"),
+                              detail: l("Add an API service such as OpenAI or Gemini, or another Mac running Patter, to use it instead.",
+                                        "也可以添加 OpenAI、Gemini 等 API 服务，或另一台运行 Patter 的 Mac。"),
                               icon: "laptopcomputer")
             }
             ForEach(config.devices) { device in
                 LabeledContent {
                     HStack(spacing: 8) {
                         if device.exposure == .thirdParty { StatusBadge(text: l("Leaves this Mac", "数据离开本机"), tint: .orange) }
-                        Button(l("Forget", "移除")) { forget(device) }.disabled(state.running)
+                        Button(l("Remove…", "移除…")) { forgetting = device }.disabled(state.running)
                     }
                 } label: {
                     SettingsLabel(title: device.name, detail: capabilities(device),
@@ -44,51 +45,67 @@ private struct InferenceDevicesSection: View {
                 }
             }
             HStack {
-                Button(l("Connect a Device…", "连接设备…")) { adding = true }
                 Spacer()
+                Button(l("Add Service or Mac…", "添加服务或 Mac…")) { adding = true }
             }
             if let error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red).textSelection(.enabled) }
-        } header: { Text(l("Inference devices", "推理设备")) }
+        } header: { Text(l("Services and other Macs", "服务与其他 Mac")) }
         .sheet(isPresented: $adding) {
-            RemoteConnectionSheet { profile, translates in
-                change { $0.devices.append(profile); if translates { $0.stages.mt = profile.id } }
+            OnlineModelSheet(start: .choose, kind: nil, running: state.running) { profile, kind in
+                var next = config
+                next.devices.append(profile)
+                if !state.running, !profile.model(for: kind).isEmpty { next.use(profile.id, for: kind) }
+                try state.applyRemoteConfiguration(next)
             }
+        }
+        .confirmationDialog(l("Remove “\(forgetting?.name ?? "")”?", "移除“\(forgetting?.name ?? "")”？"),
+                            isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }), presenting: forgetting) { device in
+            Button(l("Remove", "移除"), role: .destructive) { forget(device) }
+        } message: { _ in
+            Text(l("Its saved key is deleted, and work it did moves back to this Mac.", "已保存的密钥会被删除，相关任务改回在此 Mac 上运行。"))
         }
 
         if !config.devices.isEmpty {
             Section {
-                Picker(l("Apply to", "应用于"), selection: $scope) {
-                    Text(l("All sources", "所有来源")).tag("")
+                LabeledContent {
+                    Button(l("Models…", "模型…")) { state.page = .models }
+                } label: {
+                    SettingsLabel(title: l("Used for everything", "默认使用"), detail: summary, icon: "square.stack.3d.up")
+                }
+                Picker(l("Choose differently for", "单独设置"), selection: $scope) {
+                    Text(l("No app", "无")).tag("")
                     let known = Set(state.sources.map(state.identity)).union(config.overrides.keys)
                     if !known.isEmpty { Divider() }
                     ForEach(known.sorted(), id: \.self) { key in
                         Text(state.sources.first(where: { state.identity($0) == key })?.name ?? key).tag(key)
                     }
                 }
-                placement(l("Transcribe audio", "听写音频"), key: \.asr)
-                placement(l("Translate text", "翻译文本"), key: \.mt)
-                if !scope.isEmpty, config.overrides[scope] != nil {
-                    HStack {
-                        StatusBadge(text: l("Custom", "已自定义"), tint: .accentColor)
-                        Spacer()
-                        Button(l("Use Defaults for This Source", "此来源使用默认设置")) {
-                            change { $0.overrides.removeValue(forKey: scope) }
+                if !scope.isEmpty {
+                    placement(l("Transcribe speech with", "听写使用"), key: \.asr)
+                    placement(l("Translate with", "翻译使用"), key: \.mt)
+                    if config.overrides[scope] != nil {
+                        HStack {
+                            StatusBadge(text: l("Custom", "已自定义"), tint: .patterText)
+                            Spacer()
+                            Button(l("Use Defaults for This Source", "此来源使用默认设置")) {
+                                change { $0.overrides.removeValue(forKey: scope) }
+                            }
                         }
                     }
+                    if let text = outside(\.mt) {
+                        Label(l("Selections, typed text, web pages, screen text and caption text are sent to \(text). Its privacy policy applies, and it may charge for tokens.",
+                                "选中、输入、网页、屏幕及字幕中的文字会发送至 \(text)，适用其隐私政策，并可能按用量收费。"), systemImage: "arrow.up.forward.circle")
+                            .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let audio = outside(\.asr) {
+                        Label(l("Recorded audio is sent to \(audio).", "采集的音频会发送至 \(audio)。"), systemImage: "arrow.up.forward.circle")
+                            .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                if let text = outside(\.mt) {
-                    Label(l("Selections, typed text, web pages, screen text and caption text are sent to \(text). Its privacy policy applies, and it may charge for tokens.",
-                            "选中、输入、网页、屏幕及字幕中的文字会发送至 \(text)，适用其隐私政策，并可能按用量收费。"), systemImage: "arrow.up.forward.circle")
-                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                }
-                if let audio = outside(\.asr) {
-                    Label(l("Recorded audio is sent to \(audio).", "采集的音频会发送至 \(audio)。"), systemImage: "arrow.up.forward.circle")
-                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
-                }
-            } header: { Text(l("Where to run", "运行位置")) }
+            } header: { Text(l("What each one does", "分工")) }
               footer: {
                 if state.running { RunningNotice() }
-                else { SettingsFooter(l("Choose a source to run it somewhere other than the default.", "选择某个来源，可让它在默认位置之外运行。")) }
+                else { SettingsFooter(l("For example, caption one app with an online service and everything else on this Mac.", "例如，某个应用使用在线服务生成字幕，其余仍在此 Mac 上处理。")) }
             }
             .disabled(state.running)
         }
@@ -117,19 +134,15 @@ private struct InferenceDevicesSection: View {
         }
     }
 
+    /// “Translation: OpenAI · Transcription: this Mac”
+    private var summary: String {
+        [("mt", ModelText.title("mt")), ("asr", ModelText.title("asr"))].map { kind, title in
+            title + l(": ", "：") + (config.device(for: kind)?.name ?? l("this Mac", "此 Mac"))
+        }.joined(separator: " · ")
+    }
+
     private func forget(_ device: RemoteProfile) {
-        do {
-            try RemoteCredentials.set("", id: device.id)
-            RemoteEndpoint.forget(device.id)
-            change { c in
-                c.devices.removeAll { $0.id == device.id }
-                func clear(_ loc: inout StageLocations) {
-                    if loc.asr == device.id { loc.asr = nil }; if loc.mt == device.id { loc.mt = nil }
-                }
-                clear(&c.stages)
-                for key in Array(c.overrides.keys) { clear(&c.overrides[key]!) }
-            }
-        } catch { self.error = error.localizedDescription }
+        do { try state.forgetDevice(device.id) } catch { self.error = error.localizedDescription }
     }
 
     private func change(_ modify: (inout RemoteConfiguration) -> Void) {
@@ -156,9 +169,9 @@ private struct InferenceHostSection: View {
                 if value { host.start(asr: ModelLibrary.selectedURL(for: "asr"), mt: ModelLibrary.selectedURL(for: "mt")) }
                 else { host.stop() }
             })) {
-                SettingsLabel(title: l("Inference host", "推理主机"),
+                SettingsLabel(title: l("Share models with my other Macs", "与我的其他 Mac 共享模型"),
                               detail: hasModels || host.running
-                                ? l("Let Macs you pair use this Mac's models over the local network.", "允许已配对的 Mac 通过局域网使用此 Mac 的模型。")
+                                ? l("Macs you pair can use them over the local network.", "已配对的 Mac 可通过局域网使用。")
                                 : l("Download a transcription or translation model first.", "请先下载听写或翻译模型。"),
                               icon: "antenna.radiowaves.left.and.right")
             }.disabled(!host.running && !hasModels)
@@ -193,7 +206,7 @@ private struct InferenceHostSection: View {
                 } label: {
                     SettingsLabel(title: l("Pairing link", "配对链接"),
                                   detail: host.invitation == nil
-                                    ? l("Paste it into Connect a Device on the other Mac.", "在另一台 Mac 的「连接设备」中粘贴。")
+                                    ? l("On the other Mac, choose Add Service or Mac and paste it.", "在另一台 Mac 上选择「添加服务或 Mac」并粘贴。")
                                     : l("Single use · expires in 5 minutes", "单次使用 · 5 分钟内有效"))
                 }
                 ForEach(host.devices) { device in
@@ -208,7 +221,7 @@ private struct InferenceHostSection: View {
                 }
             }
             if let error = host.error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
-        } header: { Text(l("Share this Mac", "共享此 Mac 的模型")) }
+        } header: { Text(l("Sharing", "共享")) }
     }
 }
 
@@ -228,8 +241,8 @@ private struct ChromeExtensionSection: View {
                 } catch { issue = error.localizedDescription }
                 enabled = BrowserIntegration.enabled
             })) {
-                SettingsLabel(title: l("Connect Chrome extension", "连接 Chrome 扩展"),
-                              detail: l("Translate pages and selections, and caption tab audio, with the model Patter already uses.", "用 Patter 已加载的模型翻译网页和选中文字，并为标签页音频生成字幕。"),
+                SettingsLabel(title: l("Chrome extension", "Chrome 扩展"),
+                              detail: l("Translates pages and selections and captions tabs, using the same model.", "翻译网页和选中文字，并为标签页生成字幕，共用同一个模型。"),
                               icon: "puzzlepiece.extension")
             }
             if enabled {
@@ -248,7 +261,7 @@ private struct ChromeExtensionSection: View {
                         NSWorkspace.shared.activateFileViewerSelecting([BrowserIntegration.extensionFolder])
                     }
                 } label: {
-                    SettingsLabel(title: l("Unpacked extension", "已解压的扩展程序"),
+                    SettingsLabel(title: l("Install in Chrome", "安装到 Chrome"),
                                   detail: l("In chrome://extensions, turn on Developer mode, choose Load unpacked, then select this folder.",
                                             "在 chrome://extensions 开启开发者模式，点击「加载已解压的扩展程序」，选择此文件夹。"))
                 }

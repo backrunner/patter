@@ -4,92 +4,147 @@ import SwiftUI
 
 /// Type or receive text on top, read its translation below.
 struct QuickTranslateView: View {
+    /// What only the floating window has.
+    struct Window {
+        var replace: () -> Void = {}
+        var close: () -> Void = {}
+        static let pinnedKey = "quickWindowPinned"
+    }
+
     @ObservedObject var model: QuickTranslator
-    /// The floating window supplies these; the Translate page leaves them out.
-    var onReplace: (() -> Void)? = nil
+    var window: Window? = nil
     var onConnections: () -> Void = {}
     @AppStorage("screenTargetLanguage") private var primary = PatterLanguages.localTarget
     @AppStorage(TranslationDirection.secondKey) private var second = ""
+    @AppStorage(Window.pinnedKey) private var pinned = false
     @FocusState private var focused: Bool
+
+    /// The empty floating window is just a place to type. It grows once there is something to show.
+    private var expanded: Bool {
+        window == nil || model.issue != nil || !model.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            languages
-            TextField(l("Type or paste text", "输入或粘贴文字"), text: $model.input, axis: .vertical)
-                .textFieldStyle(.plain).font(.title3).lineLimit(1...8).focused($focused)
+            header
+            TextField("", text: $model.input, prompt: Text(l("Type or paste text", "输入或粘贴文字")), axis: .vertical)
+                .labelsHidden().multilineTextAlignment(.leading).textFieldStyle(.plain).font(.title3)
+                .lineLimit(1...(model.origin == .typed ? 8 : 4)).focused($focused)
                 .onChange(of: model.input) { _, _ in model.edited() }
                 .onSubmit { model.refresh() }
                 .accessibilityLabel(l("Text to translate", "要翻译的文字"))
-            Divider()
-            result
-            footer
+            if expanded {
+                Divider()
+                result
+                footer
+            }
         }
-        .onAppear { focused = true; model.refreshEngine() }
+        .onAppear { focused = model.origin == .typed; model.refreshEngine() }
+        .onChange(of: model.focusRequests) { _, _ in focused = true }
         .onChange(of: primary) { _, _ in model.refresh() }
         .onChange(of: second) { _, _ in model.refresh() }
     }
 
-    private var languages: some View {
-        HStack(spacing: 8) {
-            Picker(l("From", "源语言"), selection: $model.source) {
-                Text(detectedTitle).tag("")
-                Divider()
-                ForEach(PatterLanguages.choices, id: \.key) { Text($0.title).tag($0.key) }
-                if !model.source.isEmpty, !PatterLanguages.choices.contains(where: { $0.key == model.source }) {
-                    Text(PatterLanguages.title(for: model.source)).tag(model.source)
-                }
-            }
+    // MARK: Languages
+
+    private var header: some View {
+        HStack(spacing: 4) {
+            Menu {
+                Picker(l("From", "源语言"), selection: $model.source) {
+                    Text(l("Detect language", "自动检测")).tag("")
+                    Divider()
+                    ForEach(PatterLanguages.choices, id: \.key) { Text($0.title).tag($0.key) }
+                    if !model.source.isEmpty, !PatterLanguages.choices.contains(where: { $0.key == model.source }) {
+                        Text(PatterLanguages.title(for: model.source)).tag(model.source)
+                    }
+                }.pickerStyle(.inline).labelsHidden()
+            } label: { languageLabel(sourceTitle, note: model.source.isEmpty && model.direction?.source != nil ? l("detected", "自动检测") : nil) }
+            .accessibilityLabel(l("From", "源语言")).accessibilityValue(sourceTitle)
             Button { model.swap() } label: { Image(systemName: "arrow.left.arrow.right") }
-                .buttonStyle(.borderless).disabled(model.direction == nil)
+                .buttonStyle(QuietButtonStyle()).disabled(model.direction == nil)
                 .help(l("Swap languages", "交换语言")).accessibilityLabel(l("Swap languages", "交换语言"))
-            Picker(l("To", "目标语言"), selection: $model.target) {
-                Text(automaticTitle).tag("")
-                Divider()
-                ForEach(PatterLanguages.targets, id: \.key) { Text($0.title).tag($0.key) }
-                if !model.target.isEmpty, !PatterLanguages.targets.contains(where: { $0.key == model.target }) {
-                    Text(PatterLanguages.title(for: model.target)).tag(model.target)
-                }
+            Menu {
+                Picker(l("To", "目标语言"), selection: $model.target) {
+                    Text(l("Automatic", "自动") + " · " + pairTitle).tag("")
+                    Divider()
+                    ForEach(PatterLanguages.targets, id: \.key) { Text($0.title).tag($0.key) }
+                    if !model.target.isEmpty, !PatterLanguages.targets.contains(where: { $0.key == model.target }) {
+                        Text(PatterLanguages.title(for: model.target)).tag(model.target)
+                    }
+                }.pickerStyle(.inline).labelsHidden()
+            } label: { languageLabel(targetTitle) }
+            .accessibilityLabel(l("To", "目标语言")).accessibilityValue(targetTitle)
+            Spacer(minLength: 8)
+            if let window {
+                Button { pinned.toggle() } label: { Image(systemName: pinned ? "pin.fill" : "pin").foregroundStyle(pinned ? AnyShapeStyle(Color.patter) : AnyShapeStyle(.secondary)) }
+                    .buttonStyle(QuietButtonStyle())
+                    .help(pinned ? l("Close when you click elsewhere", "点击其他位置时关闭") : l("Keep open when you click elsewhere", "点击其他位置时保持打开"))
+                    .accessibilityLabel(l("Keep open", "保持打开")).accessibilityAddTraits(pinned ? .isSelected : [])
+                Button(action: window.close) { Image(systemName: "xmark").foregroundStyle(.secondary) }
+                    .buttonStyle(QuietButtonStyle()).help(l("Close (Esc)", "关闭（Esc）")).accessibilityLabel(l("Close", "关闭"))
             }
-            Spacer(minLength: 0)
         }
-        .labelsHidden().fixedSize(horizontal: false, vertical: true)
+        .menuStyle(.button).buttonStyle(QuietButtonStyle()).menuIndicator(.hidden)
+        // Text inside the quiet buttons lines up with the text below.
+        .padding(.leading, -8).padding(.trailing, window == nil ? 0 : -6)
+        .fixedSize(horizontal: false, vertical: true)
     }
-    private var detectedTitle: String {
-        guard model.source.isEmpty, let source = model.direction?.source else { return l("Detect language", "自动检测") }
-        return l("Detected: ", "检测到：") + PatterLanguages.title(for: PatterLanguages.targets.first {
+    private func languageLabel(_ title: String, note: String? = nil) -> some View {
+        HStack(spacing: 5) {
+            Text(title).fontWeight(.medium)
+            if let note { Text(note).font(.caption).foregroundStyle(.secondary) }
+            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+        }.lineLimit(1)
+    }
+    private var sourceTitle: String {
+        guard model.source.isEmpty else { return PatterLanguages.title(for: model.source) }
+        guard let source = model.direction?.source else { return l("Detect language", "自动检测") }
+        return PatterLanguages.title(for: PatterLanguages.targets.first {
             LanguageDetection.languageName($0.key) == LanguageDetection.languageName(source) }?.key ?? source)
     }
-    private var automaticTitle: String {
-        if model.target.isEmpty, let direction = model.direction { return PatterLanguages.title(for: direction.target) }
-        return PatterLanguages.title(for: primary) + " ⇄ " + PatterLanguages.title(for: TranslationDirection.second(for: primary))
+    private var targetTitle: String {
+        if !model.target.isEmpty { return PatterLanguages.title(for: model.target) }
+        return model.direction.map { PatterLanguages.title(for: $0.target) } ?? pairTitle
     }
+    private var pairTitle: String {
+        PatterLanguages.title(for: primary) + " ⇄ " + PatterLanguages.title(for: TranslationDirection.second(for: primary))
+    }
+
+    // MARK: Result
 
     @ViewBuilder private var result: some View {
         if let issue = model.issue {
-            VStack(alignment: .leading, spacing: 8) {
-                Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary).textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
+                    Text(issue).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                }
                 if model.needsAccessibility { accessibilityButton }
+                else if !model.input.isEmpty { Button(l("Try Again", "重试")) { model.refresh() } }
             }
         } else if model.output.isEmpty {
             HStack(spacing: 8) {
                 if model.busy { ProgressView().controlSize(.small) }
-                Text(model.busy ? l("Translating…", "正在翻译…") : l("The translation appears here.", "译文会显示在这里。")).foregroundStyle(.tertiary)
+                Text(model.busy ? l("Translating…", "正在翻译…") : l("The translation appears here.", "译文会显示在这里。")).foregroundStyle(.secondary)
             }
             .frame(minHeight: 24)
         } else {
             ScrollView {
-                Text(model.output).font(.title3).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                Text(model.output).font(.title3.weight(window == nil ? .regular : .medium)).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .environment(\.layoutDirection, ScreenReader.readsRightToLeft(model.output) ? .rightToLeft : .leftToRight)
                     .opacity(model.busy ? 0.7 : 1)
             }
-            .frame(maxHeight: 260).fixedSize(horizontal: false, vertical: true)
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: 320).fixedSize(horizontal: false, vertical: true)
             .accessibilityLabel(l("Translation", "译文"))
         }
     }
 
+    // MARK: Footer
+
     private var footer: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             if model.needsAccessibility, model.issue == nil {
                 HStack {
                     Text(l("Translated the clipboard. Allow Accessibility to read selected text directly.", "已翻译剪贴板。允许「辅助功能」后可直接读取选中文字。"))
@@ -100,25 +155,30 @@ struct QuickTranslateView: View {
             HStack(spacing: 8) {
                 if let engine = model.engine {
                     Button(action: onConnections) {
-                        Label([engine.title, engine.model].filter { !$0.isEmpty }.joined(separator: " · "), systemImage: engine.icon)
-                            .font(.caption).lineLimit(1).truncationMode(.middle)
+                        Label(engine.title, systemImage: engine.icon).font(.caption).lineLimit(1).truncationMode(.middle)
                     }
-                    .buttonStyle(.plain).foregroundStyle(engine.exposure == .thirdParty ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-                    .help(l("Choose where translation runs", "选择翻译在哪里运行"))
+                    .buttonStyle(QuietButtonStyle()).foregroundStyle(engine.exposure == .thirdParty ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                    .padding(.leading, -8)
+                    .help([engine.model, l("Choose where translation runs", "选择翻译在哪里运行")].filter { !$0.isEmpty }.joined(separator: "\n"))
                 }
+                if let origin { Text(origin).font(.caption).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1) }
                 Spacer(minLength: 8)
-                switch model.origin {
-                case .clipboard: Text(l("From clipboard", "来自剪贴板")).font(.caption).foregroundStyle(.secondary)
-                case .selection(let app): Text(app).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                case .typed: EmptyView()
+                let unready = model.output.isEmpty || model.busy
+                CopyButton(value: model.output).keyboardShortcut("c", modifiers: [.command, .shift]).disabled(unready)
+                    .help(l("Copy the translation (⇧⌘C)", "复制译文（⇧⌘C）"))
+                if let window, model.replacement != nil {
+                    Button(l("Replace", "替换原文"), action: window.replace).buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.return, modifiers: .command).disabled(unready)
+                        .help(l("Put the translation in place of the selected text (⌘↩)", "用译文替换选中的文字（⌘↩）"))
                 }
-                if let onReplace, model.replacement != nil {
-                    Button(l("Replace Selection", "替换原文"), action: onReplace).keyboardShortcut(.return, modifiers: .command)
-                        .disabled(model.output.isEmpty || model.busy)
-                }
-                CopyButton(value: model.output).keyboardShortcut("c", modifiers: [.command, .shift])
-                    .disabled(model.output.isEmpty || model.busy)
             }
+        }
+    }
+    private var origin: String? {
+        switch model.origin {
+        case .clipboard: l("From the clipboard", "来自剪贴板")
+        case .selection(let app): l("From \(app)", "来自 \(app)")
+        case .typed: nil
         }
     }
     private var accessibilityButton: some View {
@@ -126,91 +186,157 @@ struct QuickTranslateView: View {
     }
 }
 
-/// The app's Translate page: the same translator, the user's two languages, and the shortcuts.
+/// A plain button that only shows its shape under the pointer, so glass isn't stacked on glass.
+struct QuietButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { Surface(configuration: configuration) }
+
+    private struct Surface: View {
+        let configuration: ButtonStyleConfiguration
+        @State private var hovering = false
+        @Environment(\.isEnabled) private var enabled
+        var body: some View {
+            configuration.label
+                .padding(.horizontal, 8).frame(minHeight: 26)
+                .contentShape(Capsule())
+                .background(Capsule().fill(Color.primary.opacity(configuration.isPressed ? 0.14 : hovering && enabled ? 0.08 : 0)))
+                .opacity(enabled ? 1 : 0.4)
+                .onHover { hovering = $0 }
+        }
+    }
+}
+
+/// The app's Translate page: the same translator, then how to reach it from other apps.
 struct TranslateView: View {
     @ObservedObject var state: AppState
+    @ObservedObject private var conflicts = ShortcutConflicts.shared
     @AppStorage("screenTargetLanguage") private var primary = PatterLanguages.localTarget
     @AppStorage(TranslationDirection.secondKey) private var second = ""
+    @AppStorage(ScreenShortcuts.enabledKey) private var enabled = true
+    @State private var keys: [ScreenShortcuts.Action: KeyCombination] = [:]
 
     var body: some View {
         Form {
             Section { QuickTranslateView(model: state.quickTranslator, onConnections: { state.page = .connections }).padding(.vertical, 4) }
             Section {
-                TranslationLanguagePicker(target: $primary, allowOriginal: false)
-                Picker(selection: $second) {
-                    Text(l("Automatic", "自动") + " · " + PatterLanguages.title(for: TranslationDirection.defaultSecond(for: primary))).tag("")
-                    Divider()
-                    ForEach(PatterLanguages.targets.filter { LanguageDetection.languageName($0.key) != LanguageDetection.languageName(primary) }, id: \.key) {
-                        Text($0.title).tag($0.key)
+                ForEach([ScreenShortcuts.Action.quick, .selection, .rewrite]) { action in
+                    LabeledContent(action.title) {
+                        HStack(spacing: 6) {
+                            if enabled, conflicts.found[action] != nil {
+                                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                                    .accessibilityLabel(l("Already in use", "已被占用"))
+                            }
+                            Text(enabled ? keys[action]?.title ?? l("None", "无") : l("Off", "关闭")).foregroundStyle(.secondary)
+                        }
                     }
+                }
+                HStack { Spacer(); Button(l("Change Shortcuts…", "更改快捷键…")) { state.page = .shortcuts } }
+            } header: { Text(l("From any app", "在任何应用中")) }
+            Section {
+                LabeledContent {
+                    Button(l("Change…", "更改…")) { state.page = .languages }
                 } label: {
-                    SettingsLabel(title: l("Second language", "第二语言"),
-                                  detail: l("Text already in your language is translated to this one.", "已是目标语言的文字会译为此语言。"))
+                    SettingsLabel(title: PatterLanguages.title(for: primary) + " ⇄ " + PatterLanguages.title(for: TranslationDirection.second(for: primary)),
+                                  detail: l("Patter picks the direction from the text.", "Patter 会根据文字自动选择翻译方向。"))
                 }
             } header: { Text(l("Your languages", "常用语言")) }
-            ShortcutsSection()
         }
         .formStyle(.grouped)
+        .onAppear(perform: reload)
+        .onReceive(NotificationCenter.default.publisher(for: ScreenShortcuts.didChange).receive(on: DispatchQueue.main)) { _ in reload() }
     }
+    private func reload() { keys = conflicts.detector.assigned }
 }
 
 /// A floating window that takes keystrokes while the user's app stays active, so its
-/// selection survives and can be replaced.
+/// selection survives and can be replaced. The window itself is invisible: only the glass
+/// card and its shadow are drawn.
 @MainActor
 final class QuickTranslateWindow: NSObject, NSWindowDelegate {
     private final class Panel: NSPanel {
         override var canBecomeKey: Bool { true }
         override func cancelOperation(_ sender: Any?) { close() }
     }
+    /// Clear space around the card for its shadow.
+    static let margin: CGFloat = 32
+    static let cardWidth: CGFloat = 460
+
     private let model: QuickTranslator
     private let onConnections: () -> Void
     private var panel: Panel?
+    /// The card's top left corner, which stays put while the card grows. Above a selection
+    /// the bottom stays put instead, so a long translation doesn't cover the original.
     private var top: NSPoint?
+    private var bottom: CGFloat?
+    private var pinned: Bool { UserDefaults.standard.bool(forKey: QuickTranslateView.Window.pinnedKey) }
 
     init(model: QuickTranslator, onConnections: @escaping () -> Void) { self.model = model; self.onConnections = onConnections }
 
     var isVisible: Bool { panel?.isVisible == true }
 
-    static func makeContent(model: QuickTranslator, onReplace: @escaping () -> Void, onConnections: @escaping () -> Void) -> some View {
-        QuickTranslateView(model: model, onReplace: onReplace, onConnections: onConnections)
-            .padding(.horizontal, 18).padding(.bottom, 14).padding(.top, 14).frame(width: 480)
-            .glassSurface(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    static func makeContent(model: QuickTranslator, window: QuickTranslateView.Window, onConnections: @escaping () -> Void) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        return QuickTranslateView(model: model, window: window, onConnections: onConnections)
+            .padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 14).frame(width: cardWidth)
+            .glassSurface(in: shape)
+            .background(CardShadow(shape: shape))
+            .tint(.patter)
+            .padding(margin)
     }
 
     func toggle() { if panel?.isKeyWindow == true { close() } else { show(near: nil) } }
     func close() { panel?.close() }
 
-    /// Beside the selection, or in the upper third of the screen for typing.
+    /// Beside the selection, or in the upper third of the screen for typing. A pinned card stays where it is.
     func show(near bounds: CGRect?) {
-        let panel = self.panel ?? make()
-        panel.layoutIfNeeded()
-        let size = panel.frame.size
-        let pointer = bounds.map { NSPoint(x: $0.midX, y: $0.midY) } ?? NSEvent.mouseLocation
-        let area = (NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main)?.visibleFrame ?? .zero
-        var corner = NSPoint(x: area.midX - size.width / 2, y: area.maxY - area.height * 0.2)
+        let panel = self.panel ?? makePanel()
+        if !(pinned && panel.isVisible) {
+            panel.layoutIfNeeded()
+            let pointer = bounds.map { NSPoint(x: $0.midX, y: $0.midY) } ?? NSEvent.mouseLocation
+            let area = (NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main)?.visibleFrame ?? .zero
+            let card = card(of: panel), corner = Self.corner(for: card.size, near: bounds, in: area)
+            bottom = bounds.flatMap { corner.y > $0.maxY ? corner.y - card.height : nil }
+            place(panel, at: corner)
+        }
+        panel.makeKeyAndOrderFront(nil)
+        // Text that arrived by itself is for reading, so don't select it.
+        if model.origin == .typed { model.requestFocus() } else { panel.makeFirstResponder(nil) }
+    }
+
+    static func corner(for card: CGSize, near bounds: CGRect?, in area: CGRect) -> NSPoint {
+        var corner = NSPoint(x: area.midX - card.width / 2, y: area.maxY - area.height * 0.2)
         if let bounds {
             corner = NSPoint(x: bounds.minX, y: bounds.minY - 8)
             // Leave room for a longer translation, or open above the selection.
-            if corner.y - 260 < area.minY { corner.y = min(area.maxY, bounds.maxY + 8 + size.height) }
+            if corner.y - 260 < area.minY { corner.y = min(area.maxY, bounds.maxY + 8 + card.height) }
         }
-        corner.x = min(max(area.minX + 8, corner.x), area.maxX - size.width - 8)
-        corner.y = min(max(area.minY + size.height + 8, corner.y), area.maxY - 8)
+        corner.x = min(max(area.minX + 8, corner.x), area.maxX - card.width - 8)
+        corner.y = min(max(area.minY + card.height + 8, corner.y), area.maxY - 8)
+        return corner
+    }
+    /// Where a card that changed height goes: grown from its fixed edge, and never off the screen.
+    static func regrown(_ corner: NSPoint, bottom: CGFloat?, height: CGFloat, in area: CGRect) -> NSPoint {
+        let y = bottom.map { $0 + height } ?? corner.y
+        return NSPoint(x: corner.x, y: min(max(area.minY + height + 8, y), area.maxY - 8))
+    }
+    private func card(of panel: NSPanel) -> NSRect { panel.frame.insetBy(dx: Self.margin, dy: Self.margin) }
+    private func place(_ panel: NSPanel, at corner: NSPoint) {
         top = corner
-        panel.setFrameTopLeftPoint(corner)
-        panel.makeKeyAndOrderFront(nil)
+        panel.setFrameTopLeftPoint(NSPoint(x: corner.x - Self.margin, y: corner.y + Self.margin))
     }
 
-    private func make() -> Panel {
-        let panel = Panel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 180), styleMask: [.borderless, .nonactivatingPanel],
-                          backing: .buffered, defer: false)
+    private func makePanel() -> Panel {
+        let panel = Panel(contentRect: NSRect(x: 0, y: 0, width: Self.cardWidth + Self.margin * 2, height: 160),
+                          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.title = l("Quick Translate", "快速翻译")
         panel.level = .floating
-        panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
+        panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
         panel.hidesOnDeactivate = false; panel.isReleasedWhenClosed = false
         panel.isMovableByWindowBackground = true
+        panel.animationBehavior = .utilityWindow
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        let host = NSHostingController(rootView: Self.makeContent(model: model, onReplace: { [weak self] in self?.replace() },
-                                                                  onConnections: { [weak self] in self?.close(); self?.onConnections() }))
+        let host = NSHostingController(rootView: Self.makeContent(
+            model: model, window: .init(replace: { [weak self] in self?.replace() }, close: { [weak self] in self?.close() }),
+            onConnections: { [weak self] in self?.close(); self?.onConnections() }))
         host.sizingOptions = .preferredContentSize
         panel.contentViewController = host
         panel.delegate = self
@@ -221,10 +347,33 @@ final class QuickTranslateWindow: NSObject, NSWindowDelegate {
         // The source app must have keyboard focus again before it can take a paste.
         panel?.orderOut(nil)
         Task {
-            if await model.replaceSelection() { model.clear() } else { panel?.makeKeyAndOrderFront(nil) }
+            guard await model.replaceSelection() else { panel?.makeKeyAndOrderFront(nil); return }
+            if pinned { panel?.orderFrontRegardless() } else { model.clear() }
         }
     }
-    func windowDidResize(_ notification: Notification) { if let top, let panel, panel.isVisible { panel.setFrameTopLeftPoint(top) } }
-    func windowDidMove(_ notification: Notification) { if let panel, NSEvent.pressedMouseButtons != 0 { top = NSPoint(x: panel.frame.minX, y: panel.frame.maxY) } }
-    func windowDidResignKey(_ notification: Notification) { panel?.close() }
+    func windowDidResize(_ notification: Notification) {
+        guard let top, let panel, panel.isVisible else { return }
+        let area = (panel.screen ?? NSScreen.main)?.visibleFrame ?? .infinite
+        place(panel, at: Self.regrown(top, bottom: bottom, height: card(of: panel).height, in: area))
+    }
+    func windowDidMove(_ notification: Notification) {
+        guard let panel, NSEvent.pressedMouseButtons != 0 else { return }
+        let card = card(of: panel)
+        top = NSPoint(x: card.minX, y: card.maxY); bottom = nil
+    }
+    func windowDidResignKey(_ notification: Notification) { if !pinned { panel?.close() } }
+}
+
+/// A shadow around `shape` and nothing under it, where it would darken the glass. The window's
+/// own shadow can't be used: macOS may draw it around the window's square frame.
+private struct CardShadow<S: Shape>: View {
+    let shape: S
+    var body: some View {
+        ZStack {
+            shape.fill(.black).shadow(color: .black.opacity(0.22), radius: 14, y: 7).shadow(color: .black.opacity(0.10), radius: 2, y: 1)
+            shape.fill(.black).blendMode(.destinationOut)
+        }
+        .compositingGroup()
+        .allowsHitTesting(false).accessibilityHidden(true)
+    }
 }

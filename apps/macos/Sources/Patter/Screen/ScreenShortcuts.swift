@@ -1,22 +1,16 @@
 import AppKit
 import Carbon
-import SwiftUI
 
 /// A key with modifiers, in the units Carbon registers.
-struct KeyCombination: Equatable {
+struct KeyCombination: Hashable, Sendable {
     var key: UInt32
     var modifiers: UInt32
 
     init(key: Int, modifiers: Int) { self.key = UInt32(key); self.modifiers = UInt32(modifiers) }
     /// Nil without Control, Option or Command, which would swallow ordinary typing.
     init?(event: NSEvent) {
-        let flags = event.modifierFlags
-        var modifiers = 0
-        if flags.contains(.control) { modifiers |= controlKey }
-        if flags.contains(.option) { modifiers |= optionKey }
-        if flags.contains(.command) { modifiers |= cmdKey }
-        guard modifiers != 0 else { return nil }
-        if flags.contains(.shift) { modifiers |= shiftKey }
+        let modifiers = event.modifierFlags.carbon
+        guard modifiers & ~shiftKey != 0 else { return nil }
         self.init(key: Int(event.keyCode), modifiers: modifiers)
     }
     init?(stored: String) {
@@ -42,7 +36,8 @@ enum KeyboardLayout {
     ]
     static func title(for key: UInt16) -> String { named[Int(key)] ?? character(for: key).uppercased() }
 
-    static func character(for key: UInt16) -> String {
+    /// `modifiers` are Carbon's; without them this is the key's own label.
+    static func character(for key: UInt16, modifiers: Int = 0) -> String {
         guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
               let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return "" }
         let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
@@ -50,7 +45,7 @@ enum KeyboardLayout {
             guard let layout = bytes.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return "" }
             var dead: UInt32 = 0, length = 0
             var characters = [UniChar](repeating: 0, count: 4)
-            let status = UCKeyTranslate(layout, key, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
+            let status = UCKeyTranslate(layout, key, UInt16(kUCKeyActionDisplay), UInt32(modifiers >> 8) & 0xFF, UInt32(LMGetKbdType()),
                                         OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4, &length, &characters)
             return status == noErr ? String(utf16CodeUnits: characters, count: length) : ""
         }
@@ -90,7 +85,8 @@ final class ScreenShortcuts {
             }
             return KeyCombination(key: key, modifiers: controlKey | optionKey)
         }
-        private var key: String { "shortcut." + rawValue }
+        fileprivate var key: String { "shortcut." + rawValue }
+        var isCustom: Bool { UserDefaults.standard.object(forKey: key) != nil }
         /// Nil when the user removed the shortcut.
         var combination: KeyCombination? {
             guard let saved = UserDefaults.standard.string(forKey: key) else { return standard }
@@ -105,10 +101,38 @@ final class ScreenShortcuts {
 
     private var handler: EventHandlerRef?
     private var hotKeys: [EventHotKeyRef] = []
-    /// Actions whose keys another app already holds.
-    private(set) static var unavailable = Set<Action>()
-    /// True while ShortcutsSection is capturing a new keystroke so Carbon does not swallow active hotkeys.
-    fileprivate static var isRecording = false
+    /// Keys Patter holds now, and the ones among them that another process reserved first.
+    private static var registered = Set<KeyCombination>()
+    private static var reserved = Set<KeyCombination>()
+    private static var suspension: UnsafeMutableRawPointer?
+
+    /// While the user records new keys, neither Patter nor (with Accessibility) macOS acts on them.
+    /// macOS ends the suspension by itself if Patter quits or loses focus.
+    static var isRecording = false {
+        didSet {
+            guard isRecording != oldValue else { return }
+            if isRecording { suspension = PushSymbolicHotKeyMode(OptionBits(kHIHotKeyModeAllDisabled)) }
+            else if let token = suspension { PopSymbolicHotKeyMode(token); suspension = nil }
+            NotificationCenter.default.post(name: didChange, object: nil)
+        }
+    }
+
+    /// Whether another process reserved these keys. An app that registers them without reserving
+    /// them stays invisible to this check; `AppShortcuts` covers the ones it can.
+    static func isClaimed(_ keys: KeyCombination) -> Bool {
+        if registered.contains(keys) { return reserved.contains(keys) }
+        var reference: EventHotKeyRef?
+        let code = RegisterEventHotKey(keys.key, keys.modifiers, EventHotKeyID(signature: 0x50745472, id: 0), GetApplicationEventTarget(),
+                                       OptionBits(kEventHotKeyExclusive), &reference)
+        if let reference { UnregisterEventHotKey(reference) }
+        return code == OSStatus(eventHotKeyExistsErr)
+    }
+
+    static func restoreDefaults() {
+        for action in Action.allCases { UserDefaults.standard.removeObject(forKey: action.key) }
+        NotificationCenter.default.post(name: didChange, object: nil)
+    }
+
     private let perform: (Action) -> Void
     init(perform: @escaping (Action) -> Void) { self.perform = perform }
     deinit {
@@ -133,86 +157,23 @@ final class ScreenShortcuts {
             Task { @MainActor in owner.perform(action) }
             return noErr
         }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler)
-        guard installed == noErr else { Self.unavailable = Set(Action.allCases); return }
+        guard installed == noErr else { return }
         for (index, action) in Action.allCases.enumerated() {
             guard let combination = action.combination else { continue }
+            let claimed = Self.isClaimed(combination)
             var reference: EventHotKeyRef?
             let id = EventHotKeyID(signature: 0x50745472, id: UInt32(index + 1))
             let code = RegisterEventHotKey(combination.key, combination.modifiers, id, GetApplicationEventTarget(), 0, &reference)
-            if code == noErr, let reference { hotKeys.append(reference) } else { Self.unavailable.insert(action) }
+            guard code == noErr, let reference else { continue }
+            hotKeys.append(reference)
+            Self.registered.insert(combination)
+            if claimed { Self.reserved.insert(combination) }
         }
     }
     func invalidate() {
         for reference in hotKeys { UnregisterEventHotKey(reference) }
         hotKeys.removeAll()
-        Self.unavailable = []
+        Self.registered = []; Self.reserved = []
         if let handler { RemoveEventHandler(handler); self.handler = nil }
-    }
-}
-
-/// One row per action: click the keys, press new ones. Delete removes the shortcut, Escape keeps it.
-struct ShortcutsSection: View {
-    @AppStorage(ScreenShortcuts.enabledKey) private var enabled = true
-    @State private var recording: ScreenShortcuts.Action?
-    @State private var combinations: [ScreenShortcuts.Action: KeyCombination] = [:]
-    @State private var unavailable = Set<ScreenShortcuts.Action>()
-    @State private var monitor: Any?
-
-    var body: some View {
-        Section {
-            Toggle(l("Global shortcuts", "全局快捷键"), isOn: $enabled)
-                .onChange(of: enabled) { _, _ in stop(); NotificationCenter.default.post(name: ScreenShortcuts.didChange, object: nil) }
-            ForEach(ScreenShortcuts.Action.allCases) { action in
-                LabeledContent {
-                    Button { recording == action ? stop() : record(action) } label: {
-                        Text(recording == action ? l("Press keys…", "请按下按键…") : combinations[action]?.title ?? l("None", "无"))
-                            .monospaced(recording != action).frame(minWidth: 84)
-                    }
-                    .accessibilityLabel(l("Change shortcut", "更改快捷键") + " · " + action.title)
-                } label: {
-                    SettingsLabel(title: action.title,
-                                  detail: unavailable.contains(action) ? l("Another app uses these keys.", "其他应用正在使用这组按键。") : nil)
-                }
-            }
-            .disabled(!enabled)
-        } header: { Text(l("Shortcuts", "快捷键")) }
-          footer: { SettingsFooter(l("Click a shortcut to change it. Press Delete to remove it.", "点击快捷键即可更改，按 Delete 键清除。")) }
-        .onAppear(perform: reload)
-        .onDisappear(perform: stop)
-        .onReceive(NotificationCenter.default.publisher(for: ScreenShortcuts.didChange).receive(on: DispatchQueue.main)) { _ in reload() }
-    }
-
-    private func reload() {
-        combinations = Dictionary(uniqueKeysWithValues: ScreenShortcuts.Action.allCases.compactMap { action in action.combination.map { (action, $0) } })
-        unavailable = ScreenShortcuts.unavailable
-    }
-    private func record(_ action: ScreenShortcuts.Action) {
-        stop(notify: false)
-        recording = action
-        ScreenShortcuts.isRecording = true
-        NotificationCenter.default.post(name: ScreenShortcuts.didChange, object: nil)
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if event.keyCode == UInt16(kVK_Escape) { stop(); return nil }
-            if [UInt16(kVK_Delete), UInt16(kVK_ForwardDelete)].contains(event.keyCode), event.modifierFlags.isDisjoint(with: [.control, .option, .command]) {
-                stop(notify: false); action.save(nil); return nil
-            }
-            guard let combination = KeyCombination(event: event) else { NSSound.beep(); return nil }
-            stop(notify: false)
-            // Two actions can't share keys; the newer choice wins.
-            for other in ScreenShortcuts.Action.allCases where other != action && other.combination == combination { other.save(nil) }
-            action.save(combination)
-            return nil
-        }
-    }
-    private func stop() { stop(notify: true) }
-    private func stop(notify: Bool) {
-        let wasRecording = ScreenShortcuts.isRecording
-        ScreenShortcuts.isRecording = false
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        monitor = nil
-        recording = nil
-        if notify && wasRecording {
-            NotificationCenter.default.post(name: ScreenShortcuts.didChange, object: nil)
-        }
     }
 }

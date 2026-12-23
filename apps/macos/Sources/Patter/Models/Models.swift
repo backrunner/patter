@@ -85,6 +85,28 @@ struct ModelGroup: Identifiable {
     var hasMultipleQuantizations: Bool { variants.count > 1 }
 }
 
+/// How far an installation is, across all of the model's files.
+struct ModelDownload: Equatable {
+    enum Phase: Equatable { case preparing, downloading, verifying, testing, converting }
+    var phase = Phase.preparing
+    var received: Int64 = 0
+    var total: Int64 = 0
+    /// Bytes per second, smoothed. Zero until it is known.
+    var speed: Double = 0
+
+    var fraction: Double { total > 0 ? min(1, Double(received) / Double(total)) : 0 }
+    var secondsLeft: Double? { phase == .downloading && speed > 1 ? Double(max(0, total - received)) / speed : nil }
+
+    /// `seconds` is the time since the last measurement. False when that is too short to say anything.
+    @discardableResult
+    mutating func measure(_ bytes: Int64, after seconds: Double) -> Bool {
+        guard seconds >= 0.3, bytes >= 0 else { return false }
+        let latest = Double(bytes) / seconds
+        speed = speed == 0 ? latest : speed * 0.7 + latest * 0.3
+        return true
+    }
+}
+
 struct ReclaimableModel: Identifiable, Equatable {
     enum Kind: Equatable {
         case unusedInstalled(presetID: String, modelKind: String)
@@ -108,8 +130,14 @@ final class ModelLibrary: ObservableObject {
     @Published private(set) var installed = Set<String>()
     @Published private(set) var selection = [String: String]()
     @Published private(set) var ready = Set<String>()
-    @Published private(set) var downloads: [String: String] = [:]
+    @Published private(set) var downloads: [String: ModelDownload] = [:]
     @Published private(set) var paused = Set<String>()
+    /// Bytes already on disk for each paused download.
+    @Published private(set) var partials: [String: Int64] = [:]
+    /// Why the last attempt for a model stopped, until it is retried or dismissed.
+    @Published private(set) var failures: [String: String] = [:]
+    /// Models to use as soon as they can be, by kind. The current one stays in use until then.
+    @Published private(set) var switching: [String: String] = [:]
     @Published private(set) var freeSpace: Int64?
     @Published private(set) var totalDiskUsage: Int64 = 0
     @Published private(set) var reclaimable: [ReclaimableModel] = []
@@ -117,6 +145,11 @@ final class ModelLibrary: ObservableObject {
     private var tasks: [String: Task<Void, Never>] = [:]
     private var discard = Set<String>()
     private var transferring = Set<String>()
+    private var meters: [String: (date: Date, bytes: Int64)] = [:]
+    /// Set while captions run. They keep the models they started with, so a new choice waits.
+    /// Called with the kind once a chosen model is in place, so a task done online can come back to this Mac.
+    var onUse: ((String) -> Void)?
+    var sessionActive = false { didSet { if oldValue, !sessionActive { applySwitches() } } }
 
     var reclaimableBytes: Int64 { reclaimable.reduce(0) { $0 + $1.size } }
 
@@ -146,9 +179,12 @@ final class ModelLibrary: ObservableObject {
     private nonisolated static func savedSelection(in root: URL) -> [String: String] {
         guard let data = try? Data(contentsOf: root.appending(path: "selection.json")),
               let values = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
-        return values.filter { ["asr", "mt", "diarization", "separation", "separation3", "voiceprint", "vad"].contains($0.key) &&
+        return values.filter { ["asr", "mt", "diarization", "separation", "separation3", "voiceprint", "vad", draftKey].contains($0.key) &&
             $0.value.range(of: "^[A-Za-z0-9_-]{1,100}$", options: .regularExpression) != nil }
     }
+
+    /// In the saved choices, says whether a small model may draft captions. Absent means it may.
+    private nonisolated static let draftKey = "draft"
 
     nonisolated static let preferredASRStorage = [
         "qwen3-asr-17b",
@@ -259,18 +295,22 @@ final class ModelLibrary: ObservableObject {
         selectedOptional("voiceprint", in: root)
     }
 
+    nonisolated static let draftModelID = "hy-mt3-18b-4bit"
+    nonisolated static let draftsFitThisMac = ProcessInfo.processInfo.physicalMemory >= 24 * 1024 * 1024 * 1024
+    /// Fast enough to translate captions live without a second model.
+    nonisolated static let lightweightTranslators: Set<String> = [
+        "hy-mt3-18b-4bit", "hy-mt3-18b-8bit", "qwen3-17b-4bit", "qwen3-17b-8bit",
+    ]
+
     /// Selects a lightweight draft translator (`hy-mt3-18b-4bit`) alongside a heavy flagship MT
     /// (e.g. `hy-mt3-7b-*`, `translategemma-*`, `qwen3-4b-*`) on >= 24 GB Macs so live drafts stream
     /// ~10 ms TTFT translations while finals refine seamlessly with the heavier primary model.
     nonisolated static func selectedDraftMT(in root: URL = ModelLibrary.root, primaryMT: URL? = nil) -> URL? {
-        guard ProcessInfo.processInfo.physicalMemory >= 24 * 1024 * 1024 * 1024 else { return nil }
+        guard draftsFitThisMac, savedSelection(in: root)[draftKey] != "off" else { return nil }
         let primary = (primaryMT ?? selectedURL(for: "mt", in: root)).standardizedFileURL
         let primaryID = primary.lastPathComponent.lowercased()
-        let lightweightPrimaries: Set<String> = [
-            "hy-mt3-18b-4bit", "hy-mt3-18b-8bit", "qwen3-17b-4bit", "qwen3-17b-8bit",
-        ]
-        guard !lightweightPrimaries.contains(primaryID) else { return nil }
-        let candidate = root.appending(path: "hy-mt3-18b-4bit", directoryHint: .isDirectory).standardizedFileURL
+        guard !lightweightTranslators.contains(primaryID) else { return nil }
+        let candidate = root.appending(path: draftModelID, directoryHint: .isDirectory).standardizedFileURL
         guard candidate != primary, hasWeights(in: candidate) else {
             return nil
         }
@@ -300,7 +340,7 @@ final class ModelLibrary: ObservableObject {
     /// True when `model` (`hy-mt3-18b-4bit`) is actively paired as the fast live draft translator
     /// alongside a heavier primary translation model on Macs with >= 24 GB unified memory.
     func isActiveDraftMT(_ model: ModelPreset) -> Bool {
-        guard model.id == "hy-mt3-18b-4bit",
+        guard model.id == Self.draftModelID,
               installed.contains(model.id),
               !isSelected(model) else { return false }
         guard let activePrimary = presets.first(where: { $0.kind == "mt" && installed.contains($0.id) && isSelected($0) }) else {
@@ -315,6 +355,7 @@ final class ModelLibrary: ObservableObject {
         let existingDirectory = FileManager.default.fileExists(atPath: directory.path) ? directory : FileManager.default.homeDirectoryForCurrentUser
         freeSpace = (try? existingDirectory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
         paused = Set(presets.filter { tasks[$0.id] == nil && FileManager.default.fileExists(atPath: partialFolder($0).path) }.map(\.id))
+        partials = Dictionary(uniqueKeysWithValues: presets.filter { paused.contains($0.id) }.map { ($0.id, bytesOnDisk($0)) })
         installed = Set(presets.filter { model in
             !model.files.isEmpty && model.files.allSatisfy { asset in
                 let url = directory.appending(path: model.id).appending(path: asset.path)
@@ -443,6 +484,36 @@ final class ModelLibrary: ObservableObject {
         guard installed.contains(model.id) else { return }
         var choices = selection
         choices[model.kind] = model.id
+        // The latest choice wins over a download that was going to take this place.
+        switching.removeValue(forKey: model.kind)
+        saveSelection(choices)
+    }
+
+    /// Makes `model` the one in use: now, after its download, or when captions stop.
+    func use(_ model: ModelPreset, token: String = "") {
+        if installed.contains(model.id), !sessionActive { select(model); onUse?(model.kind); return }
+        switching[model.kind] = model.id
+        if !installed.contains(model.id) { download(model, token: token) }
+    }
+
+    /// Something else was chosen for the task, so a model still on its way won't take over when it arrives.
+    func keepCurrent(_ kind: String) { if switching[kind] != nil { switching.removeValue(forKey: kind) } }
+
+    private func applySwitches() {
+        guard !sessionActive else { return }
+        for (_, id) in switching where tasks[id] == nil && installed.contains(id) {
+            if let model = presets.first(where: { $0.id == id }) { select(model); onUse?(model.kind) }
+        }
+    }
+
+    func model(inUseFor kind: String) -> ModelPreset? {
+        presets.first { $0.kind == kind && installed.contains($0.id) && isSelected($0) }
+    }
+
+    var draftsEnabled: Bool { selection[Self.draftKey] != "off" }
+    func setDraftsEnabled(_ enabled: Bool) {
+        var choices = selection
+        choices[Self.draftKey] = enabled ? nil : "off"
         saveSelection(choices)
     }
 
@@ -450,6 +521,7 @@ final class ModelLibrary: ObservableObject {
         guard ["vad", "diarization", "separation", "separation3", "voiceprint"].contains(kind) else { return }
         var choices = selection
         choices.removeValue(forKey: kind)
+        switching.removeValue(forKey: kind)
         saveSelection(choices)
     }
 
@@ -492,7 +564,7 @@ final class ModelLibrary: ObservableObject {
         if installed.contains(sanitizedTarget) { return nil }
 
         error = nil
-        downloads[model.id] = l("Quantizing to \(bits)-bit MLX…", "正在本地转为 MLX \(bits)-bit 量化版…")
+        downloads[model.id] = ModelDownload(phase: .converting)
         let sourceDir = directory.appending(path: model.id, directoryHint: .isDirectory)
         let staging = directory.appending(path: ".staging-quantize-\(sanitizedTarget)", directoryHint: .isDirectory)
         let target = directory.appending(path: sanitizedTarget, directoryHint: .isDirectory)
@@ -504,6 +576,8 @@ final class ModelLibrary: ObservableObject {
             var lock: Int32 = -1
             defer {
                 if lock >= 0 { try? fs.removeItem(at: staging); close(lock) }
+                // Cancelling a conversion must not discard a later download of the same model.
+                discard.remove(model.id)
                 downloads.removeValue(forKey: model.id)
                 tasks.removeValue(forKey: model.id)
                 refresh()
@@ -525,10 +599,10 @@ final class ModelLibrary: ObservableObject {
                     groupSize: groupSize
                 )
                 try Task.checkCancellation()
-                downloads[model.id] = l("Checking local inference…", "正在验证本地推理…")
+                downloads[model.id]?.phase = .testing
                 try await Self.verifyRuntime(staging, kind: model.kind, worker: worker)
                 try Task.checkCancellation()
-                downloads[model.id] = l("Indexing quantized files…", "正在校验并登记量化模型…")
+                downloads[model.id]?.phase = .verifying
                 let assets = try await Task.detached {
                     try Self.buildLocalAssets(in: staging, repository: repoLabel)
                 }.value
@@ -635,7 +709,8 @@ final class ModelLibrary: ObservableObject {
     func download(_ model: ModelPreset, token: String = "") -> Task<Void, Never> {
         if let existing = tasks[model.id] { return existing }
         error = nil
-        downloads[model.id] = model.name
+        failures.removeValue(forKey: model.id)
+        downloads[model.id] = ModelDownload(received: partials[model.id] ?? 0, total: model.size)
         let task = Task {
             let fs = FileManager.default
             let staging = partialFolder(model)
@@ -644,8 +719,10 @@ final class ModelLibrary: ObservableObject {
                 if discard.remove(model.id) != nil, lock >= 0 { try? fs.removeItem(at: staging) }
                 if lock >= 0 { close(lock) }
                 downloads.removeValue(forKey: model.id)
+                meters.removeValue(forKey: model.id)
                 tasks.removeValue(forKey: model.id)
                 refresh()
+                applySwitches()
             }
             do {
                 try fs.createDirectory(at: staging, withIntermediateDirectories: true)
@@ -661,10 +738,13 @@ final class ModelLibrary: ObservableObject {
                 if let space, missing > space {
                     throw PatterError(l("There isn’t enough space for this model.", "剩余磁盘空间不足以安装此模型。"))
                 }
+                var finished: Int64 = 0
                 for asset in model.files {
                     try Task.checkCancellation()
-                    downloads[model.id] = asset.path
-                    try await installAsset(asset, model: model, staging: staging, token: token)
+                    try await installAsset(asset, model: model, staging: staging, token: token, finished: finished)
+                    finished += asset.size
+                    // A resumed download already counts the part of a later file that is on disk.
+                    downloads[model.id]?.received = max(finished, downloads[model.id]?.received ?? 0)
                 }
                 try Task.checkCancellation()
                 let target = directory.appending(path: model.id)
@@ -676,7 +756,7 @@ final class ModelLibrary: ObservableObject {
                     try Data(adapterMarker.utf8).write(to: staging.appending(path: "patter-translation-adapter"), options: .atomic)
                 }
                 if model.repository != nil {
-                    downloads[model.id] = l("Checking local inference…", "正在验证本地推理…")
+                    downloads[model.id]?.phase = .testing
                     try await Self.verifyRuntime(staging, kind: model.kind, worker: validationWorker)
                 }
                 try Task.checkCancellation()
@@ -689,11 +769,34 @@ final class ModelLibrary: ObservableObject {
                     _ = try fs.replaceItemAt(target, withItemAt: staging)
                 } else { try fs.moveItem(at: staging, to: target) }
             } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
+                if !Task.isCancelled {
+                    self.error = error.localizedDescription
+                    failures[model.id] = error.localizedDescription
+                }
             }
         }
         tasks[model.id] = task
         return task
+    }
+
+    /// Progress within one file, added to the files before it.
+    private func report(_ bytes: Int64, of model: ModelPreset, finished: Int64) {
+        guard var state = downloads[model.id], state.phase != .testing else { return }
+        let now = Date(), received = finished + bytes
+        if let last = meters[model.id], received >= last.bytes {
+            if state.measure(received - last.bytes, after: now.timeIntervalSince(last.date)) { meters[model.id] = (now, received) }
+        } else { meters[model.id] = (now, received) }
+        state.phase = .downloading
+        state.received = received
+        downloads[model.id] = state
+    }
+
+    private func bytesOnDisk(_ model: ModelPreset) -> Int64 {
+        let folder = partialFolder(model)
+        return model.files.reduce(0) { total, asset in
+            if FileManager.default.fileExists(atPath: folder.appending(path: asset.path).path) { return total + asset.size }
+            return total + Self.fileSize(folder.appending(path: "." + asset.digest + ".partial"))
+        }
     }
 
     private func partialFolder(_ model: ModelPreset) -> URL {
@@ -731,7 +834,7 @@ final class ModelLibrary: ObservableObject {
         try await withTaskCancellationHandler { try await verification.value } onCancel: { verification.cancel() }
     }
 
-    private func installAsset(_ asset: ModelPreset.Asset, model: ModelPreset, staging: URL, token: String) async throws {
+    private func installAsset(_ asset: ModelPreset.Asset, model: ModelPreset, staging: URL, token: String, finished: Int64) async throws {
         let fs = FileManager.default
         let target = staging.appending(path: asset.path)
         try fs.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -759,10 +862,14 @@ final class ModelLibrary: ObservableObject {
         } else {
             try await ModelTransfer.retrieve(asset, at: partial, token: token) { [weak self] bytes in
                 Task { @MainActor in
-                    guard let self, self.tasks[model.id] != nil else { return }
-                    self.downloads[model.id] = asset.path + " · " + String(Int(100 * Double(bytes) / Double(max(1, asset.size)))) + "%"
+                    // A report can arrive after its file is done.
+                    guard let self, self.tasks[model.id] != nil, self.downloads[model.id]?.received ?? 0 < finished + asset.size else { return }
+                    self.report(bytes, of: model, finished: finished)
                 }
             }
+            // The next file isn't measured against the time this check takes.
+            meters.removeValue(forKey: model.id)
+            if asset.size > 100_000_000 { downloads[model.id]?.phase = .verifying }
             do { try await Self.check(partial, asset) }
             catch { try Task.checkCancellation(); try? fs.removeItem(at: partial); throw error }
             try fs.moveItem(at: partial, to: target)
@@ -814,8 +921,15 @@ final class ModelLibrary: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
+    func dismissFailure(_ id: String) {
+        if error == failures[id] { error = nil }
+        failures.removeValue(forKey: id)
+    }
+
     func pause(_ id: String) { tasks[id]?.cancel() }
     func cancel(_ id: String) {
+        switching = switching.filter { $0.value != id }
+        dismissFailure(id)
         if let task = tasks[id] { discard.insert(id); task.cancel(); return }
         guard let model = presets.first(where: { $0.id == id }) else { return }
         let folder = partialFolder(model)
@@ -882,5 +996,15 @@ final class ModelLibrary: ObservableObject {
 
     func removeUnusedModels() {
         removeReclaimable(reclaimable)
+    }
+}
+
+extension ModelLibrary {
+    /// Fixed states for InterfacePreview, which draws the page without downloading anything.
+    func showForPreview(installed: Set<String>, selection: [String: String], downloads: [String: ModelDownload] = [:],
+                        partials: [String: Int64] = [:], failures: [String: String] = [:], switching: [String: String] = [:]) {
+        (self.installed, self.selection, self.downloads, self.partials) = (installed, selection, downloads, partials)
+        (self.failures, self.switching, paused) = (failures, switching, Set(partials.keys))
+        ready = Set(presets.filter { installed.contains($0.id) && isSelected($0) }.map(\.kind))
     }
 }

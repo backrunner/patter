@@ -232,7 +232,7 @@ struct UsageView: View {
             .chartXSelection(value: $pointer)
             .chartYAxis {
                 AxisMarks(values: .automatic(desiredCount: 4)) { value in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 1)).foregroundStyle(.quaternary)
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 1)).foregroundStyle(Color(nsColor: .separatorColor))
                     AxisValueLabel { if let count = value.as(Double.self) { Text(tokens(Int(count))).monospacedDigit() } }
                 }
             }
@@ -312,6 +312,7 @@ struct UsageView: View {
                         key(line.slot, line.series.title)
                         if grouping == .model { Text(line.series.providerTitle).font(.caption).foregroundStyle(.secondary).padding(.leading, 15) }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     number(line.row.input); number(line.row.cached); number(line.row.output)
                     Text(line.row.tokens == 0 ? "–" : (line.row.estimated > 0 ? "≈ " : "") + line.row.tokens.formatted())
                     number(line.row.requests)

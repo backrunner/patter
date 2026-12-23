@@ -5,6 +5,10 @@ import SwiftUI
 /// Render Patter's own settings view for layout review without reading the desktop.
 @MainActor
 enum InterfacePreview {
+    /// Keep every window beyond the edge of the screen and never take focus, so a review doesn't
+    /// interrupt whoever is using the Mac. Controls are drawn in their inactive colors.
+    private static let offscreen = ProcessInfo.processInfo.environment["PATTER_RENDER_OFFSCREEN"] == "1"
+
     @available(macOS 14.4, *)
     private static func ownWindowScope(_ window: NSWindow) async throws -> (SCContentFilter, SCStreamConfiguration) {
         let id = CGWindowID(window.windowNumber)
@@ -45,15 +49,16 @@ enum InterfacePreview {
     static func render(in directory: URL) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let app = NSApplication.shared
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(offscreen ? .accessory : .regular)
         app.finishLaunching()
+        ShortcutConflicts.shared.update()
         let wide = NSSize(width: 880, height: 640)
         var shots: [(String, AppState.Page, NSAppearance.Name, NSSize)] = [
             ("settings-light", .captions, .aqua, wide),
             ("settings-dark", .captions, .darkAqua, wide),
             ("settings-compact", .captions, .aqua, NSSize(width: 665, height: 440))
         ]
-        for page in AppState.Page.settings.dropFirst() { shots.append(("settings-" + page.rawValue, page, .aqua, wide)) }
+        for page in AppState.Page.settings where page != .captions { shots.append(("settings-" + page.rawValue, page, .aqua, wide)) }
         for page in AppState.Page.workspace { shots.append(("window-" + page.rawValue, page, .aqua, wide)) }
         for (name, page, appearance, size) in shots {
             let state = AppState(initialPage: page)
@@ -63,15 +68,29 @@ enum InterfacePreview {
             window.appearance = NSAppearance(named: appearance)
             app.appearance = window.appearance
             window.setContentSize(size)
-            window.center()
-            window.makeKeyAndOrderFront(nil)
-            app.activate(ignoringOtherApps: true)
+            present(window)
+            if !offscreen { app.activate(ignoringOtherApps: true) }
             defer { window.close() }
             settle(app)
             try snapshot(window, to: directory.appending(path: name + ".png"))
         }
+        for (name, appearance) in [("shortcut-conflicts-light", NSAppearance.Name.aqua), ("shortcut-conflicts-dark", .darkAqua)] {
+            let taken = [ScreenShortcuts.Action.quick, .selection].map { NamedShortcut(combination: $0.standard, name: "Rectangle") }
+            try show(ShortcutSettingsView(conflicts: ShortcutConflicts(apps: taken)), appearance, app, to: directory.appending(path: name + ".png"))
+        }
+        for tab in ModelManagementView.Tab.allCases {
+            try show(ModelManagementView(library: ModelLibrary(), running: false, tab: tab), .aqua, app, to: directory.appending(path: "models-\(tab.rawValue).png"))
+        }
+        try renderModelStates(in: directory, app)
         try renderQuickWindow(in: directory, app)
         try renderUsage(in: directory, app)
+        // A popover opens on screen next to its anchor, so off screen a plain window shows the panel.
+        if offscreen {
+            let state = AppState()
+            try show(QuickPanelView(state: state, reader: state.screenTranslation, model: QuickPanelModel()), .aqua, app,
+                     to: directory.appending(path: "quick-panel-light.png"))
+            return
+        }
         // The quick panel opens from the menu bar icon. Here a plain window stands in for
         // the menu bar and sits behind the panel, so its glass samples a neutral backdrop.
         for (name, appearance) in [("quick-panel-light", NSAppearance.Name.aqua), ("quick-panel-dark", .darkAqua)] {
@@ -100,6 +119,70 @@ enum InterfacePreview {
         }
     }
 
+    private static func present(_ window: NSWindow) {
+        guard offscreen else { window.center(); window.makeKeyAndOrderFront(nil); return }
+        window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+        window.orderBack(nil)
+    }
+
+    private static func show(_ page: some View, _ appearance: NSAppearance.Name, _ app: NSApplication, to url: URL) throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 690, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: appearance)
+        app.appearance = window.appearance
+        window.contentView = NSHostingView(rootView: page.background(Color(nsColor: .windowBackgroundColor)))
+        present(window)
+        defer { window.close() }
+        settle(app)
+        try snapshot(window, to: url)
+    }
+
+    /// Model choices and downloads in fixed states. Nothing is downloaded, and the user's models aren't touched.
+    private static func renderModelStates(in directory: URL, _ app: NSApplication) throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "patter-models-\(getpid())")
+        let gigabyte: Int64 = 1_000_000_000
+        func library(_ change: (ModelLibrary) -> Void) -> ModelLibrary { let library = ModelLibrary(directory: folder); change(library); return library }
+        let both: Set<String> = ["hy-mt3-18b-4bit", "qwen3-asr-17b"], choices = ["mt": "hy-mt3-18b-4bit", "asr": "qwen3-asr-17b"]
+        let busy = ModelDownload(phase: .downloading, received: 1_720_000_000, total: 4_360_000_000, speed: 38_000_000)
+        let states: [(String, ModelManagementView.Tab, [String: String], ModelLibrary)] = [
+            ("new", .translation, [:], library { _ in }),
+            ("choosing", .translation, ["mt": "hy-mt3-7b-8bit"], library { $0.showForPreview(installed: both, selection: choices) }),
+            ("downloading", .translation, [:], library { $0.showForPreview(installed: both, selection: choices, downloads: ["hy-mt3-7b-4bit": busy], switching: ["mt": "hy-mt3-7b-4bit"]) }),
+            ("problems", .transcription, [:], library { $0.showForPreview(installed: both, selection: choices, partials: ["voxtral-mini-4b-realtime-4bit": gigabyte],
+                failures: ["vibevoice-asr-4bit": l("The network connection was lost.", "网络连接已中断。")]) }),
+        ]
+        let shown = states[1].3
+        if let group = shown.groups(for: "asr").first(where: { $0.id == "vibevoice-asr" }), let model = group.variants.last {
+            try show(ModelDetailsSheet(model: model, group: group, library: shown, running: false), .aqua, app, to: directory.appending(path: "models-details.png"))
+        }
+        try show(AddModelSheet(library: shown, token: .constant("example"), onAdded: { _ in }), .aqua, app, to: directory.appending(path: "models-add.png"))
+        let cloud = RemoteProfile(name: "OpenAI", baseURL: URL(string: "https://api.openai.com/v1")!, asrModel: "", mtModel: "example-small")
+        let studio = RemoteProfile(name: "Studio Mac", baseURL: URL(string: "https://192.168.1.20:8443/v1")!, pin: String(repeating: "0", count: 64))
+        let config = RemoteConfiguration(devices: [cloud, studio], stages: StageLocations(asr: nil, mt: cloud.id))
+        let hosted = ["example-large", "example-small", "example-small-embedding", "example-transcribe", "example-turbo", "whisper-example"]
+        for (suffix, appearance) in [("", NSAppearance.Name.aqua), ("-dark", .darkAqua)] {
+            for (name, tab, place, online) in [("empty", ModelManagementView.Tab.translation, ModelManagementView.Place.online, RemoteConfiguration()),
+                                               ("in-use", .translation, .online, config), ("local-side", .translation, .local, config), ("speech", .transcription, .online, config)] {
+                try show(ModelManagementView(library: shown, running: false, online: OnlineModels(config: online), tab: tab, place: place, refreshes: false), appearance, app,
+                         to: directory.appending(path: "online-\(name)\(suffix).png"))
+            }
+            let preset = OnlineModelSheet.Service.preset(EndpointPreset.all[0])
+            for (name, sheet) in [("choose", OnlineModelSheet(start: .choose, kind: nil, running: false) { _, _ in }),
+                                  ("key", OnlineModelSheet(start: .new(preset), kind: "mt", running: false) { _, _ in }),
+                                  ("model", OnlineModelSheet(start: .new(preset), kind: "mt", running: false, models: hosted, model: "example-small") { _, _ in }),
+                                  ("other", OnlineModelSheet(start: .new(.other), kind: nil, running: false) { _, _ in }),
+                                  ("mac", OnlineModelSheet(start: .new(.mac), kind: "asr", running: false) { _, _ in })] {
+                try show(sheet, appearance, app, to: directory.appending(path: "online-sheet-\(name)\(suffix).png"))
+            }
+        }
+        for (name, tab, viewed, library) in states {
+            for (suffix, appearance) in [("", NSAppearance.Name.aqua), ("-dark", .darkAqua)] {
+                try show(ModelManagementView(library: library, running: false, tab: tab, viewed: viewed, refreshes: false), appearance, app,
+                         to: directory.appending(path: "models-state-\(name)\(suffix).png"))
+            }
+        }
+    }
+
     /// The usage page with invented counts in a temporary ledger.
     static func renderUsage(in directory: URL, _ app: NSApplication) throws {
         let url = FileManager.default.temporaryDirectory.appending(path: "patter-usage-\(getpid()).sqlite")
@@ -122,7 +205,7 @@ enum InterfacePreview {
             window.appearance = NSAppearance(named: appearance)
             app.appearance = window.appearance
             window.contentView = NSHostingView(rootView: UsageView(ledger: ledger))
-            window.center(); window.makeKeyAndOrderFront(nil)
+            present(window)
             defer { window.close() }
             settle(app); settle(app)
             try snapshot(window, to: directory.appending(path: name + ".png"))
@@ -138,11 +221,11 @@ enum InterfacePreview {
             window.isReleasedWhenClosed = false
             window.appearance = NSAppearance(named: appearance)
             app.appearance = window.appearance
-            let host = NSHostingController(rootView: QuickTranslateWindow.makeContent(model: translator, onReplace: {}, onConnections: {}).padding(20))
+            let host = NSHostingController(rootView: QuickTranslateWindow.makeContent(model: translator, window: .init(), onConnections: {}))
             host.sizingOptions = .preferredContentSize
             window.contentViewController = host
             translator.show("The library opens on Friday.", origin: .clipboard)
-            window.center(); window.makeKeyAndOrderFront(nil)
+            present(window)
             defer { window.close() }
             settle(app)
             try snapshot(window, to: directory.appending(path: name + ".png"))

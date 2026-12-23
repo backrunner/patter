@@ -187,3 +187,28 @@ struct ChatStreamParser {
         return false
     }
 }
+
+extension RemoteProfile {
+    func model(for kind: String) -> String { kind == "asr" ? asrModel : mtModel }
+    mutating func setModel(_ model: String, for kind: String) { if kind == "asr" { asrModel = model } else { mtModel = model } }
+}
+
+/// Services list everything they host. This puts what fits the task first and drops what can't do it.
+enum OnlineModelList {
+    private static let speech = ["whisper", "transcri", "asr", "voxtral", "speech-to-text", "stt", "sensevoice", "paraformer"]
+    private static let unrelated = ["embed", "tts", "image", "dall-e", "moderation", "rerank", "sora", "veo", "imagen", "video", "realtime", "audio", "aqa", "lyria"]
+
+    static func suited(_ models: [String], to kind: String) -> [String] {
+        func matches(_ id: String, _ words: [String]) -> Bool { let id = id.lowercased(); return words.contains { id.contains($0) } }
+        let sorted = models.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        if kind == "asr" { return sorted.filter { matches($0, speech) } }
+        return sorted.filter { !matches($0, speech) && !matches($0, unrelated) }
+    }
+
+    /// Every word must appear, in any order. A search covers the whole list.
+    static func search(_ query: String, in models: [String], for kind: String) -> [String] {
+        let words = query.lowercased().split(separator: " ")
+        guard !words.isEmpty else { let fits = suited(models, to: kind); return fits.isEmpty ? models.sorted() : fits }
+        return models.filter { id in words.allSatisfy { id.lowercased().contains($0) } }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+}

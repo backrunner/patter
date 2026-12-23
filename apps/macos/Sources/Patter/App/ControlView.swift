@@ -26,7 +26,7 @@ struct ControlView: View {
 
     var body: some View {
         NavigationSplitView {
-            Sidebar(state: state, reader: state.screenTranslation, updater: state.updater)
+            Sidebar(state: state, library: state.library, reader: state.screenTranslation, updater: state.updater)
                 .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
         } detail: {
             Group {
@@ -35,13 +35,14 @@ struct ControlView: View {
                 case .sources: SourcesView(state: state)
                 case .transcript: TranscriptView(state: state)
                 case .screen: ScreenTranslationView(state: state, reader: state.screenTranslation)
+                case .general: GeneralSettingsView(updater: state.updater)
+                case .shortcuts: ShortcutSettingsView()
                 case .captions: AppearanceSettingsView()
                 case .languages: LanguageSettingsView(state: state)
-                case .models: ModelManagementView(library: state.library, running: state.running)
+                case .models: ModelManagementView(library: state.library, running: state.running, online: OnlineModels(state))
                 case .connections: ConnectionSettingsView(state: state)
                 case .usage: UsageView()
                 case .privacy: PrivacySettingsView(state: state)
-                case .updates: UpdateSettingsView(updater: state.updater)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -56,13 +57,16 @@ struct ControlView: View {
             .navigationTitle(state.page?.title ?? "Patter")
         }
         .frame(minWidth: 665, minHeight: 385)
+        .tint(.patter)
     }
 }
 
 private struct Sidebar: View {
     @ObservedObject var state: AppState
+    @ObservedObject var library: ModelLibrary
     @ObservedObject var reader: ScreenTranslation
     @ObservedObject var updater: AppUpdater
+    @ObservedObject private var shortcuts = ShortcutConflicts.shared
 
     var body: some View {
         List(selection: $state.page) {
@@ -70,7 +74,10 @@ private struct Sidebar: View {
                 ForEach(AppState.Page.workspace) { row($0) }
             }
             Section(l("Settings", "设置")) {
-                ForEach(AppState.Page.settings) { row($0) }
+                ForEach(AppState.Page.preferences) { row($0) }
+            }
+            Section(l("Models & data", "模型与数据")) {
+                ForEach(AppState.Page.engine) { row($0) }
             }
         }
     }
@@ -82,9 +89,16 @@ private struct Sidebar: View {
             if activity(page) {
                 Circle().fill(.green).frame(width: 7, height: 7)
                     .accessibilityLabel(l("Active", "进行中"))
-            } else if page == .updates && updater.state.hasPendingUpdate {
-                Circle().fill(Color.accentColor).frame(width: 7, height: 7)
+            } else if page == .models, !library.downloads.isEmpty {
+                ModelProgressRing(download: library.downloads.values.first { $0.phase == .downloading } ?? library.downloads.values.first)
+                    .help(l("Downloading a model", "正在下载模型")).accessibilityLabel(l("Downloading a model", "正在下载模型"))
+            } else if page == .general && updater.state.hasPendingUpdate {
+                Circle().fill(Color.patter).frame(width: 7, height: 7)
                     .accessibilityLabel(l("Update available", "有可用更新"))
+            } else if page == .shortcuts && !shortcuts.found.isEmpty {
+                Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+                    .help(l("Some shortcuts are already in use", "部分快捷键已被占用"))
+                    .accessibilityLabel(l("Some shortcuts are already in use", "部分快捷键已被占用"))
             }
         }.tag(page)
     }

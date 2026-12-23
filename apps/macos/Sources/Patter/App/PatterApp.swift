@@ -459,6 +459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
     private func applyScreenShortcuts() {
         screenShortcuts.configure(enabled: ScreenShortcuts.enabled)
+        ShortcutConflicts.shared.update()
     }
     @objc func showSettings() {
         state.page = AppState.Page.lastSettings
@@ -466,7 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     @objc private func checkForUpdates() {
-        state.page = .updates
+        state.page = .general
         showControls()
         state.updater.check(manual: true)
     }
