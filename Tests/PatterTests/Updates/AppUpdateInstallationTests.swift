@@ -40,6 +40,29 @@ final class AppUpdateInstallationTests: XCTestCase {
         XCTAssertTrue(leftovers.isEmpty)
     }
 
+    func testSwapCanRollBackWhenRelaunchFailsAndExclusiveInstallPreservesExistingApp() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let destination = root.appendingPathComponent("Patter.app")
+        let source = root.appendingPathComponent("New.app")
+        let id = AppUpdateConstants.bundleIdentifier
+        try createFakeBundle(at: destination, bundleIdentifier: id, marker: "old")
+        try createFakeBundle(at: source, bundleIdentifier: id, marker: "new")
+        let marker = destination.appendingPathComponent("Contents/marker.txt")
+        XCTAssertThrowsError(try AppBundleInstallation.install(source: source, destination: destination,
+                                                               bundleIdentifier: id, replaceExisting: false))
+        XCTAssertEqual(try String(contentsOf: marker), "old")
+        let backup = try XCTUnwrap(AppBundleInstallation.commit(source: source, destination: destination,
+                                                               bundleIdentifier: id, replaceExisting: true) {
+            try fm.copyItem(at: $0, to: $1)
+        })
+        XCTAssertEqual(try String(contentsOf: marker), "new")
+        try backup.restore()
+        XCTAssertEqual(try String(contentsOf: marker), "old")
+        XCTAssertFalse(fm.fileExists(atPath: backup.previous.path))
+    }
+
     func testTransactionalInstallRefusesUnrelatedDestinationAndInvalidSource() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("patter-install-guard-\(UUID().uuidString)")
@@ -75,31 +98,38 @@ final class AppUpdateInstallationTests: XCTestCase {
               let manifestPath = env["PATTER_UPDATE_INSTALL_MANIFEST"] else {
             throw XCTSkip("Notarized update installation smoke test only runs on disposable release runners.")
         }
-        XCTAssertEqual(env["GITHUB_ACTIONS"], "true")
+        guard env["GITHUB_ACTIONS"] == "true", env["RUNNER_ENVIRONMENT"] == "github-hosted" else {
+            throw AppUpdateError.notInstalled
+        }
 
         let fm = FileManager.default
         let fixture = URL(fileURLWithPath: fixturePath)
         let image = URL(fileURLWithPath: dmgPath)
         let manifest = try JSONDecoder().decode(AppUpdateManifest.self, from: Data(contentsOf: URL(fileURLWithPath: manifestPath)))
         let version = try XCTUnwrap(AppReleaseVersion(manifest.version))
-        try manifest.validate(version: version, team: manifest.teamIdentifier, size: manifest.size)
+        let expectedTeam = try XCTUnwrap(env["APPLE_TEAM_ID"])
+        let actualSize = try XCTUnwrap(image.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+        try manifest.validate(version: version, team: expectedTeam, size: Int64(actualSize))
 
         let destinations = [
             URL(fileURLWithPath: "/Applications/Patter.app"),
             fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Patter.app")
         ]
-        for destination in destinations { XCTAssertFalse(fm.fileExists(atPath: destination.path)) }
-        XCTAssertTrue(NSRunningApplication.runningApplications(withBundleIdentifier: AppUpdateConstants.bundleIdentifier).isEmpty)
+        guard destinations.allSatisfy({ !fm.fileExists(atPath: $0.path) }),
+              NSRunningApplication.runningApplications(withBundleIdentifier: AppUpdateConstants.bundleIdentifier).isEmpty else {
+            throw AppUpdateError.installationFailed
+        }
+        var created: [URL] = []
 
         let work = fm.temporaryDirectory.appendingPathComponent("patter-install-test-\(UUID().uuidString)")
         try fm.createDirectory(at: work, withIntermediateDirectories: false)
         defer {
             for app in NSRunningApplication.runningApplications(withBundleIdentifier: AppUpdateConstants.bundleIdentifier) {
-                if let url = app.bundleURL, destinations.contains(where: { $0.path == url.path }) || url.path.hasPrefix(work.path + "/") {
+                if let url = app.bundleURL, created.contains(where: { $0.path == url.path }) || url.path.hasPrefix(work.path + "/") {
                     app.forceTerminate()
                 }
             }
-            for destination in destinations { try? fm.removeItem(at: destination) }
+            for destination in created { try? fm.removeItem(at: destination) }
             if !fm.fileExists(atPath: work.appendingPathComponent("mount").path) { try? fm.removeItem(at: work) }
         }
 
@@ -116,10 +146,12 @@ final class AppUpdateInstallationTests: XCTestCase {
         for destination in destinations {
             try await Task.detached {
                 try AppUpdatePackage.verifyApp(fixture, version: "0.0.0-beta.1", team: manifest.teamIdentifier)
-                try AppBundleInstallation.install(source: fixture, destination: destination, bundleIdentifier: AppUpdateConstants.bundleIdentifier) {
+                try AppBundleInstallation.install(source: fixture, destination: destination,
+                                                  bundleIdentifier: AppUpdateConstants.bundleIdentifier, replaceExisting: false) {
                     try AppUpdatePackage.run("/usr/bin/ditto", [$0.path, $1.path])
                 }
             }.value
+            created.append(destination)
             let old = try await NSWorkspace.shared.openApplication(at: destination, configuration: NSWorkspace.OpenConfiguration())
             try await waitForCondition { old.isFinishedLaunching && !old.isTerminated }
 
@@ -142,7 +174,9 @@ final class AppUpdateInstallationTests: XCTestCase {
             installed.terminate()
             try await waitForCondition { installed.isTerminated }
             try fm.removeItem(at: destination)
+            created.removeAll { $0 == destination }
         }
+        try Data(manifest.version.utf8).write(to: fixture.deletingLastPathComponent().appendingPathComponent("installed-version"))
     }
 
     @MainActor
@@ -151,6 +185,9 @@ final class AppUpdateInstallationTests: XCTestCase {
         while !condition(), Date() < deadline {
             try await Task.sleep(for: .milliseconds(200))
         }
-        XCTAssertTrue(condition(), "Timed out waiting for the updater installation handoff")
+        guard condition() else {
+            XCTFail("Timed out waiting for the updater installation handoff")
+            throw AppUpdateError.installationFailed
+        }
     }
 }

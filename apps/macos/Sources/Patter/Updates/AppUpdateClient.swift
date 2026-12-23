@@ -40,6 +40,11 @@ private final class ChunkedUpdateDelegate: NSObject, URLSessionDataDelegate, @un
         }
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(request.url.map(AppUpdateClient.allowedURL) == true ? request : nil)
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         do {
@@ -94,8 +99,7 @@ private final class ChunkedUpdateDelegate: NSObject, URLSessionDataDelegate, @un
 actor AppUpdateClient {
     private let session: URLSession
 
-    init() {
-        let configuration = URLSessionConfiguration.ephemeral
+    init(configuration: URLSessionConfiguration = .ephemeral) {
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 300
         configuration.httpCookieStorage = nil
@@ -103,9 +107,8 @@ actor AppUpdateClient {
         session = URLSession(configuration: configuration)
     }
 
-    func check(current: AppReleaseVersion, channel: AppUpdateChannel, team: String) async throws -> AppUpdateOffer? {
+    func releases() async throws -> [GitHubAppRelease] {
         var releases: [GitHubAppRelease] = []
-        var complete = false
         // Bound public API usage. Refuse a truncated catalog rather than silently
         // choosing by GitHub's creation dates, which do not reflect version order.
         for page in 1...5 {
@@ -114,34 +117,49 @@ actor AppUpdateClient {
             let data = try await fetch(url, limit: 8 * 1024 * 1024)
             let batch = try JSONDecoder().decode([GitHubAppRelease].self, from: data)
             releases += batch
-            if batch.count < 100 { complete = true; break }
+            if batch.count < 100 { return releases }
         }
-        guard complete else { throw AppUpdateError.unavailable }
+        throw AppUpdateError.unavailable
+    }
+
+    func check(current: AppReleaseVersion, channel: AppUpdateChannel, team: String) async throws -> AppUpdateOffer? {
+        let releases = try await releases()
         let candidates = GitHubAppRelease.candidates(releases, newerThan: current, channel: channel)
         for release in candidates {
             try Task.checkCancellation()
-            let version = release.releaseVersion!
-            let descriptor = release.asset(named: AppUpdateConstants.manifestAssetName)!
-            let image = release.asset(named: AppUpdateConstants.dmgFileName(for: version.description))!
-            guard descriptor.size > 0, descriptor.size <= AppUpdateConstants.maxManifestBytes else {
-                throw AppUpdateError.invalidRelease
-            }
-            let manifestData = try await fetch(descriptor.browserDownloadURL, limit: AppUpdateConstants.maxManifestBytes)
-            let manifest = try JSONDecoder().decode(AppUpdateManifest.self, from: manifestData)
-            try manifest.validate(version: version, team: team, size: image.size)
-            guard let minimum = AppUpdateManifest.systemVersion(manifest.minimumSystemVersion) else {
-                throw AppUpdateError.invalidRelease
-            }
-            if ProcessInfo.processInfo.isOperatingSystemAtLeast(minimum) {
-                return AppUpdateOffer(manifest: manifest, downloadURL: image.browserDownloadURL)
+            do {
+                return try await offer(for: release, team: team)
+            } catch AppUpdateError.incompatibleSystem {
+                continue
             }
         }
         if !candidates.isEmpty { throw AppUpdateError.incompatibleSystem }
         return nil
     }
 
+    func offer(for release: GitHubAppRelease, team: String) async throws -> AppUpdateOffer {
+        guard let version = release.releaseVersion,
+              let descriptor = release.asset(named: AppUpdateConstants.manifestAssetName),
+              let image = release.asset(named: AppUpdateConstants.dmgFileName(for: version.description)),
+              descriptor.size > 0, descriptor.size <= AppUpdateConstants.maxManifestBytes else {
+            throw AppUpdateError.invalidRelease
+        }
+        let data = try await fetch(descriptor.browserDownloadURL, limit: Int(descriptor.size))
+        guard data.count == descriptor.size else { throw AppUpdateError.invalidRelease }
+        let manifest = try JSONDecoder().decode(AppUpdateManifest.self, from: data)
+        try manifest.validate(version: version, team: team, size: image.size)
+        guard let minimum = AppUpdateManifest.systemVersion(manifest.minimumSystemVersion),
+              ProcessInfo.processInfo.isOperatingSystemAtLeast(minimum) else {
+            throw AppUpdateError.incompatibleSystem
+        }
+        return AppUpdateOffer(manifest: manifest, downloadURL: image.browserDownloadURL)
+    }
+
     func download(_ offer: AppUpdateOffer, to destination: URL,
                   onProgress: (@Sendable (Int64, Int64) -> Void)? = nil) async throws {
+        guard offer.downloadURL.absoluteString == AppUpdateConstants.assetDownloadURL(
+            tag: "v\(offer.manifest.version)", fileName: offer.manifest.fileName
+        ) else { throw AppUpdateError.invalidRelease }
         guard FileManager.default.createFile(atPath: destination.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
             throw AppUpdateError.unavailable
         }
@@ -163,7 +181,8 @@ actor AppUpdateClient {
         onProgress?(count, total)
     }
 
-    private func fetch(_ url: URL, limit: Int) async throws -> Data {
+    func fetch(_ url: URL, limit: Int) async throws -> Data {
+        guard Self.allowedURL(url) else { throw AppUpdateError.invalidRelease }
         var data = Data()
         let delegate = ChunkedUpdateDelegate(maxBytes: Int64(limit), validateResponse: { try Self.validateResponse($0) }) { chunk in
             data.append(chunk)
@@ -177,16 +196,19 @@ actor AppUpdateClient {
         request.setValue("Patter-Updater", forHTTPHeaderField: "User-Agent")
         if url.host == "api.github.com" {
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+            request.setValue("2026-03-10", forHTTPHeaderField: "X-GitHub-Api-Version")
         }
         return request
     }
 
+    nonisolated static func allowedURL(_ url: URL) -> Bool {
+        url.scheme == "https" && (url.port == nil || url.port == 443) && url.user == nil && url.password == nil
+            && ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]
+                .contains(url.host ?? "")
+    }
+
     private nonisolated static func validateResponse(_ response: URLResponse) throws {
-        guard let http = response as? HTTPURLResponse, let url = http.url,
-              url.scheme == "https",
-              ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]
-                .contains(url.host ?? "") else {
+        guard let http = response as? HTTPURLResponse, let url = http.url, allowedURL(url) else {
             throw AppUpdateError.unavailable
         }
         if http.statusCode == 403 || http.statusCode == 429 { throw AppUpdateError.rateLimited }

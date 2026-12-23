@@ -61,7 +61,8 @@ final class AppUpdater: ObservableObject {
             ?? (AppReleaseVersion(currentVersion)?.beta == nil ? .stable : .beta)
         automaticallyChecks = defaults.object(forKey: "automaticallyCheckUpdates") as? Bool ?? true
         automaticallyDownloads = defaults.object(forKey: "automaticallyDownloadUpdates") as? Bool ?? true
-        installed = enabled && AppInstaller.isInstalled(bundle.bundleURL)
+        installed = enabled && bundle.bundleURL.lastPathComponent == AppUpdateConstants.appName
+            && AppInstaller.isInstalled(bundle.bundleURL)
         team = enabled ? AppUpdatePackage.teamIdentifier(at: bundle.bundleURL) : nil
         if installed && team != nil {
             // Persist the first install's channel so a beta-to-stable promotion
@@ -119,7 +120,7 @@ final class AppUpdater: ObservableObject {
         // Keep a prepared update until installation or a channel change.
         if case .ready = state { return }
         if let lastAttempt, Date().timeIntervalSince(lastAttempt) < 60 {
-            if manual {
+            if manual && !state.hasPendingUpdate {
                 state = .failed(l("Updates were checked just now. Please try again in a moment.",
                                   "刚刚检查过更新，请稍后重试。"))
             }
@@ -206,14 +207,16 @@ final class AppUpdater: ObservableObject {
         do {
             // Cached code must be revalidated immediately before it is launched.
             try await Task.detached {
-                try AppUpdatePackage.verifyApp(stagedApp, version: offer.manifest.version, build: offer.manifest.buildNumber, team: team)
+                try AppUpdatePackage.verifyApp(stagedApp, manifest: offer.manifest, team: team)
             }.value
             let installer = try await NSWorkspace.shared.openApplication(at: stagedApp, configuration: configuration)
             while !installer.isTerminated { try await Task.sleep(for: .seconds(1)) }
             // Success terminates this old process. If it is still running, the
             // installer was cancelled or failed and checking can be retried.
-            state = .failed(AppUpdateError.installationFailed.localizedDescription)
+            throw AppUpdateError.installationFailed
         } catch {
+            discardPreparedUpdate()
+            self.offer = nil
             state = .failed(error.localizedDescription)
         }
     }

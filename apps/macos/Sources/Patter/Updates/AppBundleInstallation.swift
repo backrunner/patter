@@ -1,31 +1,59 @@
+import Darwin
 import Foundation
 
 /// Stages a complete bundle beside its destination before replacing an existing install.
 /// A failed copy or commit leaves the previous version available.
 enum AppBundleInstallation {
-    static func install(source: URL, destination: URL, bundleIdentifier: String,
-                        copy: (URL, URL) throws -> Void = { try FileManager.default.copyItem(at: $0, to: $1) }) throws {
+    typealias Copy = (URL, URL) throws -> Void
+
+    struct Backup: Sendable {
+        let previous: URL
+        let destination: URL
+
+        func discard() { try? FileManager.default.removeItem(at: previous) }
+
+        func restore() throws {
+            // If rollback fails, leave the previous app available for recovery.
+            try rename(previous, destination, flags: RENAME_SWAP)
+            discard()
+        }
+    }
+
+    static func install(source: URL, destination: URL, bundleIdentifier: String, replaceExisting: Bool = true,
+                        copy: Copy = { try FileManager.default.copyItem(at: $0, to: $1) }) throws {
+        try commit(source: source, destination: destination, bundleIdentifier: bundleIdentifier,
+                   replaceExisting: replaceExisting, copy: copy)?.discard()
+    }
+
+    /// Keep the old bundle until Launch Services has accepted the new one.
+    static func commit(source: URL, destination: URL, bundleIdentifier: String, replaceExisting: Bool,
+                       copy: Copy) throws -> Backup? {
         let fm = FileManager.default
         let parent = destination.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         guard identifier(at: source) == bundleIdentifier else { throw InstallationError.invalidSource }
-        if fm.fileExists(atPath: destination.path), identifier(at: destination) != bundleIdentifier {
-            throw InstallationError.unrelatedDestination
-        }
         let stage = parent.appendingPathComponent(".Patter-stage-\(UUID().uuidString).app")
-        let backup = parent.appendingPathComponent(".Patter-backup-\(UUID().uuidString).app")
-        defer { try? fm.removeItem(at: stage) }
-        try copy(source, stage)
-        guard identifier(at: stage) == bundleIdentifier else { throw InstallationError.invalidSource }
-        let replacing = fm.fileExists(atPath: destination.path)
-        if replacing { try fm.moveItem(at: destination, to: backup) }
         do {
-            try fm.moveItem(at: stage, to: destination)
+            try copy(source, stage)
+            guard identifier(at: stage) == bundleIdentifier else { throw InstallationError.invalidSource }
+            if fm.fileExists(atPath: destination.path) {
+                guard replaceExisting, (try destination.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink == false,
+                      identifier(at: destination) == bundleIdentifier else { throw InstallationError.unrelatedDestination }
+                try rename(stage, destination, flags: RENAME_SWAP)
+                return Backup(previous: stage, destination: destination)
+            }
+            try rename(stage, destination, flags: RENAME_EXCL)
+            return nil
         } catch {
-            if replacing { try fm.moveItem(at: backup, to: destination) }
+            try? fm.removeItem(at: stage)
             throw error
         }
-        if replacing { try? fm.removeItem(at: backup) }
+    }
+
+    private static func rename(_ from: URL, _ to: URL, flags: Int32) throws {
+        guard renamex_np(from.path, to.path, UInt32(flags)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     private static func identifier(at url: URL) -> String? {

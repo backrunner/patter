@@ -136,7 +136,7 @@ final class AppUpdatesTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
 
         let image = directory.appendingPathComponent("Patter.dmg")
-        try Data("corrupt image".utf8).write(to: image)
+        try Data(repeating: 0, count: 100).write(to: image)
         let offer = AppUpdateOffer(
             manifest: try makeManifest(),
             downloadURL: URL(string: "https://github.com/backrunner/patter")!
@@ -150,6 +150,34 @@ final class AppUpdatesTests: XCTestCase {
         try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: app) }
         XCTAssertThrowsError(try AppUpdatePackage.verifyApp(app, version: "0.1.0-beta.2", team: "ABCDEFGHIJ"))
+    }
+
+    func testPackagedImageMountAndCancellationCleanup() async throws {
+        guard let path = ProcessInfo.processInfo.environment["PATTER_TEST_PACKAGED_DMG"] else {
+            throw XCTSkip("Requires the locally built CI disk image.")
+        }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer {
+            if !fm.fileExists(atPath: root.appendingPathComponent("mount").path) {
+                try? fm.removeItem(at: root)
+            }
+        }
+        let task = Task.detached {
+            try AppUpdatePackage.withMountedImage(URL(fileURLWithPath: path), in: root) { mount in
+                let app = mount.appendingPathComponent(AppUpdateConstants.appName)
+                XCTAssertTrue(fm.isExecutableFile(atPath: app.appendingPathComponent("Contents/MacOS/Patter").path))
+                try AppUpdatePackage.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+                withUnsafeCurrentTask { $0?.cancel() }
+                try Task.checkCancellation()
+            }
+        }
+        do {
+            try await task.value
+            XCTFail("Expected cancellation during inspection")
+        } catch is CancellationError {}
+        XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent("mount").path))
     }
 
     func testPublishedDMGStaging() throws {

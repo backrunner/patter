@@ -16,14 +16,14 @@ enum AppUpdatePackage {
 
     private static func detachMount(_ mount: URL) throws {
         for attempt in 0..<3 {
-            if (try? run("/usr/bin/hdiutil", ["detach", mount.path], failureError: .unavailable)) != nil {
+            if (try? run("/usr/bin/hdiutil", ["detach", mount.path], failureError: .unavailable, cancellable: false)) != nil {
                 return
             }
             if attempt < 2 {
                 Thread.sleep(forTimeInterval: 0.15 * Double(attempt + 1))
             }
         }
-        try run("/usr/bin/hdiutil", ["detach", "-force", mount.path], failureError: .unavailable)
+        try run("/usr/bin/hdiutil", ["detach", "-force", mount.path], failureError: .unavailable, cancellable: false)
     }
 
     /// Called off the main actor. Verify the image before mounting, then copy
@@ -31,6 +31,8 @@ enum AppUpdatePackage {
     static func prepare(image: URL, offer: AppUpdateOffer, directory: URL, team: String) throws -> URL {
         let file = try FileHandle(forReadingFrom: image)
         defer { try? file.close() }
+        guard try file.seekToEnd() == offer.manifest.size else { throw AppUpdateError.checksumMismatch }
+        try file.seek(toOffset: 0)
         var hash = SHA256()
         while let bytes = try file.read(upToCount: 1024 * 1024), !bytes.isEmpty {
             try Task.checkCancellation()
@@ -43,6 +45,20 @@ enum AppUpdatePackage {
         try verifyNotarization(image, app: false)
         try Task.checkCancellation()
 
+        defer { try? FileManager.default.removeItem(at: image) }
+        let staged = directory.appendingPathComponent(AppUpdateConstants.appName)
+        try withMountedImage(image, in: directory) { mount in
+            let source = mount.appendingPathComponent(AppUpdateConstants.appName)
+            try verifyApp(source, manifest: offer.manifest, team: team)
+            try Task.checkCancellation()
+            try run("/usr/bin/ditto", [source.path, staged.path], failureError: .unavailable)
+            try verifyApp(staged, manifest: offer.manifest, team: team)
+        }
+        return staged
+    }
+
+    // Detach must still run if a channel switch cancels a verification in progress.
+    static func withMountedImage(_ image: URL, in directory: URL, inspect: (URL) throws -> Void) throws {
         let mount = directory.appendingPathComponent("mount", isDirectory: true)
         try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: false)
         // Cleanup removes only an empty mountpoint; it never traverses a volume.
@@ -51,23 +67,21 @@ enum AppUpdatePackage {
         defer {
             if needsDetach { try? detachMount(mount) }
             _ = mount.path.withCString { Darwin.rmdir($0) }
-            try? FileManager.default.removeItem(at: image)
         }
-        try run("/usr/bin/hdiutil", ["attach", image.path, "-readonly", "-nobrowse", "-noautoopen", "-noindex", "-mountpoint", mount.path],
+        try run("/usr/bin/hdiutil", ["attach", image.path, "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount.path],
                 failureError: .unavailable)
-        let source = mount.appendingPathComponent(AppUpdateConstants.appName)
-        try verifyApp(source, version: offer.manifest.version, build: offer.manifest.buildNumber, team: team)
-        try Task.checkCancellation()
-        let staged = directory.appendingPathComponent(AppUpdateConstants.appName)
-        try run("/usr/bin/ditto", [source.path, staged.path], failureError: .unavailable)
-        try verifyApp(staged, version: offer.manifest.version, build: offer.manifest.buildNumber, team: team)
+        try inspect(mount)
         try detachMount(mount)
         needsDetach = false
-        try FileManager.default.removeItem(at: mount)
-        return staged
     }
 
-    static func verifyApp(_ app: URL, version: String, build: String? = nil, team: String) throws {
+    static func verifyApp(_ app: URL, manifest: AppUpdateManifest, team: String) throws {
+        try verifyApp(app, version: manifest.version, build: manifest.buildNumber,
+                      minimumSystemVersion: manifest.minimumSystemVersion, team: team)
+    }
+
+    static func verifyApp(_ app: URL, version: String, build: String? = nil,
+                          minimumSystemVersion: String? = nil, team: String) throws {
         try verifySignature(app, team: team, identifier: AppUpdateConstants.bundleIdentifier)
         let helpers = app.appendingPathComponent("Contents/Helpers", isDirectory: true)
         for (name, identifier) in [("patter-host", "\(AppUpdateConstants.bundleIdentifier).host"),
@@ -84,6 +98,7 @@ enum AppUpdatePackage {
               info[AppUpdateConstants.releaseVersionKey] as? String == version,
               build == nil || info["CFBundleVersion"] as? String == build,
               let minimum = info["LSMinimumSystemVersion"] as? String,
+              minimumSystemVersion == nil || minimum == minimumSystemVersion,
               let required = AppUpdateManifest.systemVersion(minimum),
               ProcessInfo.processInfo.isOperatingSystemAtLeast(required) else {
             throw AppUpdateError.invalidRelease
@@ -116,8 +131,9 @@ enum AppUpdatePackage {
 
     /// System tools only: installed apps do not require Xcode or notarytool.
     @discardableResult
-    static func run(_ executable: String, _ arguments: [String], failureError: AppUpdateError = .invalidSignature) throws -> Data {
-        try Task.checkCancellation()
+    static func run(_ executable: String, _ arguments: [String], failureError: AppUpdateError = .invalidSignature,
+                    cancellable: Bool = true) throws -> Data {
+        if cancellable { try Task.checkCancellation() }
         let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent("patter-update-command-\(UUID().uuidString)")
         guard FileManager.default.createFile(atPath: outputURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
             throw AppUpdateError.unavailable
@@ -131,7 +147,7 @@ enum AppUpdatePackage {
         process.standardError = FileHandle.nullDevice
         try process.run()
         let deadline = Date().addingTimeInterval(120)
-        while process.isRunning && Date() < deadline && !Task.isCancelled {
+        while process.isRunning && Date() < deadline && !(cancellable && Task.isCancelled) {
             Thread.sleep(forTimeInterval: 0.05)
         }
         if process.isRunning {
@@ -140,11 +156,11 @@ enum AppUpdatePackage {
             while process.isRunning && Date() < grace { Thread.sleep(forTimeInterval: 0.05) }
             if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
             process.waitUntilExit()
-            try Task.checkCancellation()
+            if cancellable { try Task.checkCancellation() }
             throw AppUpdateError.unavailable
         }
         process.waitUntilExit()
-        try Task.checkCancellation()
+        if cancellable { try Task.checkCancellation() }
         guard process.terminationStatus == 0 else { throw failureError }
         try output.seek(toOffset: 0)
         let data = try output.read(upToCount: 1024 * 1024 + 1) ?? Data()

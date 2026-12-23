@@ -16,7 +16,7 @@ enum AppInstaller {
             let source = Bundle.main.bundleURL
             guard isInstalled(target),
                   target.lastPathComponent == AppUpdateConstants.appName,
-                  target == target.resolvingSymlinksInPath(),
+                  target.path == target.resolvingSymlinksInPath().path,
                   source != target,
                   let old = Bundle(url: target),
                   old.bundleIdentifier == AppUpdateConstants.bundleIdentifier,
@@ -42,7 +42,7 @@ enum AppInstaller {
             let running = NSRunningApplication.runningApplications(withBundleIdentifier: AppUpdateConstants.bundleIdentifier)
                 .filter {
                     $0.processIdentifier != ProcessInfo.processInfo.processIdentifier &&
-                    $0.bundleURL?.resolvingSymlinksInPath() == target
+                    $0.bundleURL?.resolvingSymlinksInPath().path == target.path
                 }
             for app in running { app.terminate() }
             for _ in 0..<100 {
@@ -52,9 +52,10 @@ enum AppInstaller {
             guard running.allSatisfy(\.isTerminated) else { throw AppUpdateError.installationFailed }
             stoppedOldApp = true
 
-            try await Task.detached {
-                try AppBundleInstallation.install(source: source, destination: target,
-                                                  bundleIdentifier: AppUpdateConstants.bundleIdentifier) { source, stage in
+            let backup = try await Task.detached {
+                try AppBundleInstallation.commit(source: source, destination: target,
+                                                 bundleIdentifier: AppUpdateConstants.bundleIdentifier,
+                                                 replaceExisting: true) { source, stage in
                     try AppUpdatePackage.run("/usr/bin/ditto", [source.path, stage.path])
                     try AppUpdatePackage.verifyApp(stage, version: newText, team: team)
                 }
@@ -64,7 +65,13 @@ enum AppInstaller {
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.createsNewApplicationInstance = true
             configuration.arguments = ["--show-controls"]
-            _ = try await NSWorkspace.shared.openApplication(at: target, configuration: configuration)
+            do {
+                _ = try await NSWorkspace.shared.openApplication(at: target, configuration: configuration)
+                backup?.discard()
+            } catch {
+                try backup?.restore()
+                throw error
+            }
         } catch {
             if stoppedOldApp, let destination {
                 let configuration = NSWorkspace.OpenConfiguration()
@@ -83,7 +90,7 @@ enum AppInstaller {
     static func isInstalled(_ url: URL) -> Bool {
         let parent = url.resolvingSymlinksInPath().deletingLastPathComponent()
         return parent.path == "/Applications"
-            || parent == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
+            || parent.path == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").resolvingSymlinksInPath().path
     }
 
     /// Resolve the actual disk image mount, including App Translocation's original volume.
