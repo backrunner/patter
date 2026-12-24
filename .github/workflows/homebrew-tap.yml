@@ -79,7 +79,7 @@ jobs:
 
             url "https://github.com/backrunner/patter/releases/download/v#{version}/Patter-#{version}-arm64.dmg"
             name "Patter"
-            desc "Local-first live bilingual captions, screen translation, and webpage translation for Apple Silicon Macs"
+            desc "Live bilingual captions and local translation for text, screens and webpages"
             homepage "https://github.com/backrunner/patter"
 
             livecheck do
@@ -89,7 +89,7 @@ jobs:
 
             auto_updates true
             depends_on arch: :arm64
-            depends_on macos: ">= :sonoma"
+            depends_on macos: :sonoma
 
             app "Patter.app"
           end
