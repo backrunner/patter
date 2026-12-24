@@ -72,7 +72,7 @@ struct PatterMain {
         if command == "--render-settings" || command == "--translate-image" {
             do {
                 let args = Array(CommandLine.arguments.dropFirst(2))
-                guard let path = args.first else { throw PatterError("Expected an output directory or image path") }
+                guard let path = args.first else { throw PatterError("Expected an output directory, image or PDF path") }
                 if command == "--render-settings" { try InterfacePreview.render(in: URL(fileURLWithPath: path)) }
                 else {
                     guard [3, 4, 5].contains(args.count), args[1] == "--to",
@@ -202,6 +202,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         quickPanel.browserActive = browserActive
         state.screenTranslation.$busy.sink { [weak self] busy in
             self?.updateStatusGlyph(screenActive: busy)
+        }.store(in: &activityObservers)
+        state.documentTranslation.$working.map { $0 != nil }.removeDuplicates().sink { [weak self] busy in
+            self?.updateStatusGlyph(documentActive: busy)
         }.store(in: &activityObservers)
         DistributedNotificationCenter.default().publisher(for: BrowserIntegration.activityNotification)
             .receive(on: DispatchQueue.main).sink { [weak self] _ in
@@ -504,9 +507,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         state.addFiles(urls.filter(\.isFileURL))
     }
 
-    private func updateStatusGlyph(screenActive: Bool? = nil) {
+    private func updateStatusGlyph(screenActive: Bool? = nil, documentActive: Bool? = nil) {
         let screen = screenActive ?? state.screenTranslation.busy
-        let active = state.running || screen || browserActive
+        let document = documentActive ?? state.documentTranslation.busy
+        let active = state.running || screen || document || browserActive
         if let button = statusItem?.button {
             button.image = StatusGlyph.image(active: active)
             var activities: [String] = []
@@ -515,6 +519,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             } else if state.running { activities.append(l("Captions", "实时字幕")) }
             else if state.automaticCaptions { activities.append(l("Automatic captions on", "自动字幕已开启")) }
             if screen { activities.append(l("Screen translation", "屏幕翻译")) }
+            if document { activities.append(l("Documents", "文档翻译")) }
             if browserActive { activities.append(l("Chrome", "Chrome")) }
             button.toolTip = (["Patter"] + activities).joined(separator: " · ")
         }
@@ -574,6 +579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         catalogTimer?.invalidate()
         screenShortcuts.invalidate()
         state.screenTranslation.stop()
+        state.documentTranslation.close()
         rewriter.stop()
         UsageLedger.shared.drain()
         state.pipeline.shutdown()

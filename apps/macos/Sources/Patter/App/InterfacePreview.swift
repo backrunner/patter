@@ -60,8 +60,12 @@ enum InterfacePreview {
         ]
         for page in AppState.Page.settings where page != .captions { shots.append(("settings-" + page.rawValue, page, .aqua, wide)) }
         for page in AppState.Page.workspace { shots.append(("window-" + page.rawValue, page, .aqua, wide)) }
+        for (name, appearance) in [("window-documents-open", NSAppearance.Name.aqua), ("window-documents-open-dark", .darkAqua)] {
+            shots.append((name, .documents, appearance, wide))
+        }
         for (name, page, appearance, size) in shots {
             let state = AppState(initialPage: page)
+            if name.contains("documents-open") { openSample(in: state.documentTranslation) }
             if page == .translate { state.quickTranslator.show("The library opens on Friday.", origin: .typed) }
             // The same window the app opens, so toolbar and sidebar glass match.
             let window = ControlWindow.make(size: size, state: state)
@@ -117,6 +121,18 @@ enum InterfacePreview {
             guard let panel = host.view.window else { throw PatterError("The quick panel did not open") }
             try snapshot(panel, to: directory.appending(path: name + ".png"))
         }
+    }
+
+    /// An invented 12-page notice whose first two pages are done.
+    private static func openSample(in document: DocumentTranslation) {
+        let text = [("Maintenance notice", "检修通知"),
+                    ("The north elevator will be out of service from Monday until Friday while the contractor replaces the drive motor.",
+                     "北侧电梯将从周一起停运至周五，期间承包商将更换驱动电机。"),
+                    ("Please use the south staircase.", "请使用南侧楼梯。"), ("12.50   24.00   36.50", "")]
+        document.start("Maintenance notice.pdf", .init(count: 12, read: { page in
+            if page > 1 { try await Task.sleep(for: .seconds(60)) }
+            return text.enumerated().map { ScreenText(id: $0.offset, text: $0.element.0, bounds: .zero) }
+        }, translate: { texts, _ in texts.map { source in text.first { $0.0 == source }?.1 ?? source } }), target: "Chinese")
     }
 
     private static func present(_ window: NSWindow) {
@@ -257,6 +273,32 @@ enum InterfacePreview {
         try png.write(to: url, options: .atomic)
     }
 
+    /// Prints each page as it finishes, then how long the pages took.
+    private static func translateDocument(_ url: URL, target: String, state: AppState) throws {
+        let document = state.documentTranslation, started = Date()
+        document.open(url, target: target, state: state)
+        defer { document.close() }
+        func write(_ value: some Encodable) throws { FileHandle.standardOutput.write(try JSONEncoder().encode(value) + Data([10])) }
+        var printed = 0
+        let count = document.pages.count
+        while document.busy || printed < count {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            while printed < count, document.pages[printed].isFinished {
+                for block in document.pages[printed].blocks {
+                    var row = ["text": block.text, "translation": block.translation ?? ""]
+                    if count > 1 { row["page"] = String(printed + 1) }
+                    try write(row)
+                }
+                printed += 1
+            }
+            guard document.busy || printed == count, Date().timeIntervalSince(started) < 180 + 30 * Double(count) else { break }
+        }
+        guard count > 0, printed == count, document.pages.contains(where: { !$0.blocks.isEmpty }) else {
+            throw PatterError(document.status.isEmpty ? "No translated text" : document.status)
+        }
+        if count > 1 { try write(["pages": count, "milliseconds": Int(Date().timeIntervalSince(started) * 1000)]) }
+    }
+
     static func translateImage(_ path: String, target: String, windowFixture: Bool = false, watchSeconds: Double = 0) throws {
         let defaults = UserDefaults.standard
         let prior = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
@@ -306,7 +348,10 @@ enum InterfacePreview {
                 captures += 1
                 return captured
             }
-        } else { reader.readImage(url: URL(fileURLWithPath: path), target: target, state: state) }
+        } else {
+            try translateDocument(URL(fileURLWithPath: path), target: target, state: state)
+            return
+        }
         defer { window?.close() }
         defer { feed?.stop() }
         defer { reader.stop() }

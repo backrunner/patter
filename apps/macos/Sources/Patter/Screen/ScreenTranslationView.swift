@@ -44,13 +44,6 @@ struct ScreenTranslationView: View {
                     }
                 }
                 Section {
-                    LabeledContent(l("Image file", "图片文件")) {
-                        Button(l("Open Image…", "打开图片…")) {
-                            reader.openImage(target: target, state: state)
-                        }
-                        .disabled(reader.busy)
-                        .help(l("Translate text in an image file", "翻译图片文件中的文字"))
-                    }
                     LabeledContent(l("Selected text", "选中文字")) {
                         Button(selection.name.map { l("Translate selection in ", "翻译选区 · ") + $0 } ?? l("Translate selection", "翻译选区")) {
                             let window = NSApp.keyWindow

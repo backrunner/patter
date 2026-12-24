@@ -42,6 +42,8 @@ struct InferenceResult: Codable {
     var speakerTurns: [SpeakerTurn]?
     var languages: [String]?
     var words: [TimedWord]?
+    /// What each image of a request says, in the same order.
+    var texts: [String]?
 }
 
 struct LocalInferenceInput: Codable {
@@ -63,6 +65,8 @@ struct LocalInferenceInput: Codable {
     var emitOriginal: Bool?
     var streamPartials: Bool?
     var cohere: CohereTranscription?
+    /// Encoded crops of a page for the OCR model, one paragraph each.
+    var images: [Data]?
 }
 
 /// Both the bundled worker and standard WAV endpoints consume this exact encoding.
@@ -126,7 +130,7 @@ final class InferenceWorker {
     private let usesCohere: Bool
 
     init(asr: URL, mt: URL?, draftMT: URL? = nil, diarizer: URL? = nil, vad: URL? = nil, separator: URL? = nil,
-         separator3: URL? = nil, voiceprint: URL? = nil,
+         separator3: URL? = nil, voiceprint: URL? = nil, ocr: URL? = nil,
          executable: URL = Bundle.main.bundleURL.appending(path: "Contents/Helpers/patter-mlx-worker")) throws {
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
             throw PatterError(l("The local inference worker is missing.", "应用内缺少本地推理组件。"))
@@ -145,6 +149,7 @@ final class InferenceWorker {
         if let separator { arguments += ["--separator", separator.path] }
         if let separator3 { arguments += ["--separator-3spk", separator3.path] }
         if let voiceprint { arguments += ["--voiceprint", voiceprint.path] }
+        if let ocr { arguments += ["--ocr", ocr.path] }
         process.arguments = arguments
         let incoming = Pipe(), outgoing = Pipe()
         process.standardInput = incoming

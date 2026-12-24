@@ -156,24 +156,30 @@ final class HubModelTests: XCTestCase {
         let first = ModelPreset(kind: "mt", name: "first", revision: "1", files: [asset])
         let second = ModelPreset(kind: "mt", name: "other", revision: "2", files: [asset], storage: "other")
         let diar = ModelPreset(kind: "diarization", name: "speakers", revision: "3", files: [asset], storage: "speakers")
-        let library = ModelLibrary(directory: root, catalog: [first, second, diar]) { url in
+        let ocr = ModelPreset(kind: "ocr", name: "reader", revision: "4", files: [asset], storage: "reader")
+        let library = ModelLibrary(directory: root, catalog: [first, second, diar, ocr]) { url in
             let temp = root.appending(path: UUID().uuidString)
             try bytes.write(to: temp)
             return (temp, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
-        for model in [first, second, diar] { await library.download(model).value }
+        for model in [first, second, diar, ocr] { await library.download(model).value }
         XCTAssertNil(library.error)
-        XCTAssertEqual(library.installed, ["mt", "other", "speakers"])
+        XCTAssertEqual(library.installed, ["mt", "other", "speakers", "reader"])
         XCTAssertNil(ModelLibrary.selectedDiarizer(in: root))
+        XCTAssertNil(ModelLibrary.selectedOCR(in: root))
         library.select(second)
         library.select(diar)
-        let restored = ModelLibrary(directory: root, catalog: [first, second, diar])
+        library.select(ocr)
+        let restored = ModelLibrary(directory: root, catalog: [first, second, diar, ocr])
         XCTAssertEqual(ModelLibrary.selectedURL(for: "mt", in: root).lastPathComponent, "other")
         XCTAssertEqual(ModelLibrary.selectedDiarizer(in: root)?.lastPathComponent, "speakers")
-        XCTAssertEqual(restored.ready, ["mt", "diarization"])
+        XCTAssertEqual(ModelLibrary.selectedOCR(in: root)?.lastPathComponent, "reader")
+        XCTAssertEqual(restored.ready, ["mt", "diarization", "ocr"])
         library.disableOptionalModel("diarization")
+        library.disableOptionalModel("ocr")
+        XCTAssertNil(ModelLibrary.selectedOCR(in: root))
         library.remove(second.id)
-        XCTAssertEqual(library.installed, ["mt", "speakers"])
+        XCTAssertEqual(library.installed, ["mt", "speakers", "reader"])
         XCTAssertTrue(library.isSelected(first))
         XCTAssertEqual(try Data(contentsOf: ModelLibrary.selectedURL(for: "mt", in: root).appending(path: asset.path)), bytes)
     }

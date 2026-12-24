@@ -11,6 +11,7 @@ enum ModelText {
         case "separation": l("Two people talking at once", "两人同时说话")
         case "separation3": l("Three or four people at once", "三到四人同时说话")
         case "voiceprint": l("Remember voices", "记住声音")
+        case "ocr": l("Read images more accurately", "更准确地识别图片")
         default: l("Tell speakers apart", "区分说话人")
         }
     }
@@ -23,6 +24,7 @@ enum ModelText {
         case "separation": l("Captions both voices when they overlap.", "声音重叠时，为两个人分别生成字幕。")
         case "separation3": l("Used only while three or more voices overlap.", "仅在三人以上同时说话时使用。")
         case "voiceprint": l("Recognizes the same person through long sessions, and beyond four speakers.", "在长时间会话中认出同一个人，并支持四人以上。")
+        case "ocr": l("Helps most with photographed and scanned pages.", "对拍照和扫描的页面帮助最大。")
         default: l("Labels up to four speakers in captions.", "在字幕中最多标记四位说话人。")
         }
     }

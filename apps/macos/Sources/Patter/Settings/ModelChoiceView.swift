@@ -248,7 +248,7 @@ private struct FormatTile: View {
 struct ModelSwitchRow: View {
     let title: String
     let detail: String
-    let icon: String
+    var icon: String? = nil
     let model: ModelPreset
     @ObservedObject var library: ModelLibrary
     let isOn: Bool

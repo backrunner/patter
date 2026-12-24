@@ -209,6 +209,15 @@ final class ModelLibraryTests: XCTestCase {
         XCTAssertTrue(voiceprintIDs.contains("campplus-zh-en"))
         XCTAssertTrue(voiceprintIDs.contains("wespeaker-resnet34-lm"))
 
+        // The OCR model for image files is optional, pinned, and not suggested for any other task.
+        let ocr = presets.filter { $0.kind == "ocr" }
+        XCTAssertEqual(ocr.map(\.id), ["paddleocr-vl-18-8bit"])
+        XCTAssertEqual(ocr.first?.hubRepository, "mlx-community/PaddleOCR-VL-1.8-8bit")
+        XCTAssertTrue(ocr.allSatisfy { model in model.files.allSatisfy { $0.url.absoluteString.contains("/resolve/\(model.revision)/") } })
+        XCTAssertTrue(["config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"].allSatisfy { path in
+            ocr[0].files.contains { $0.path == path }
+        })
+
         // Verify Google TranslateGemma-4B-IT presets (4-bit & 8-bit) and adapter metadata.
         let mtGroups = Dictionary(uniqueKeysWithValues: library.groups(for: "mt").map { ($0.id, $0) })
         let tgGroup = try XCTUnwrap(mtGroups["translategemma-4b-it"])

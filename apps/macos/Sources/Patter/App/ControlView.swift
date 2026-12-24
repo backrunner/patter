@@ -26,7 +26,7 @@ struct ControlView: View {
 
     var body: some View {
         NavigationSplitView {
-            Sidebar(state: state, library: state.library, reader: state.screenTranslation, updater: state.updater)
+            Sidebar(state: state, library: state.library, reader: state.screenTranslation, document: state.documentTranslation, updater: state.updater)
                 .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 230)
         } detail: {
             Group {
@@ -35,6 +35,7 @@ struct ControlView: View {
                 case .sources: SourcesView(state: state)
                 case .transcript: TranscriptView(state: state)
                 case .screen: ScreenTranslationView(state: state, reader: state.screenTranslation)
+                case .documents: DocumentTranslationView(state: state, document: state.documentTranslation)
                 case .general: GeneralSettingsView(updater: state.updater)
                 case .shortcuts: ShortcutSettingsView()
                 case .captions: AppearanceSettingsView()
@@ -65,6 +66,7 @@ private struct Sidebar: View {
     @ObservedObject var state: AppState
     @ObservedObject var library: ModelLibrary
     @ObservedObject var reader: ScreenTranslation
+    @ObservedObject var document: DocumentTranslation
     @ObservedObject var updater: AppUpdater
     @ObservedObject private var shortcuts = ShortcutConflicts.shared
 
@@ -107,6 +109,7 @@ private struct Sidebar: View {
         switch page {
         case .sources: state.running
         case .screen: reader.busy
+        case .documents: document.busy
         default: false
         }
     }

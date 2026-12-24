@@ -236,13 +236,15 @@ struct ManualRuleSheet: View {
 
 /// Copies a value and briefly confirms it in place.
 struct CopyButton: View {
-    var title = l("Copy", "复制")
-    let value: String
+    let title: String
+    /// Put together only when it is copied, since it can be a whole document.
+    let value: () -> String
     @State private var copied = false
+    init(title: String = l("Copy", "复制"), value: @autoclosure @escaping () -> String) { self.title = title; self.value = value }
     var body: some View {
         Button {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(value, forType: .string)
+            NSPasteboard.general.setString(value(), forType: .string)
             copied = true
             Task { try? await Task.sleep(for: .seconds(1.6)); copied = false }
         } label: {

@@ -179,7 +179,7 @@ final class ModelLibrary: ObservableObject {
     private nonisolated static func savedSelection(in root: URL) -> [String: String] {
         guard let data = try? Data(contentsOf: root.appending(path: "selection.json")),
               let values = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
-        return values.filter { ["asr", "mt", "diarization", "separation", "separation3", "voiceprint", "vad", draftKey].contains($0.key) &&
+        return values.filter { ["asr", "mt", "diarization", "separation", "separation3", "voiceprint", "vad", "ocr", draftKey].contains($0.key) &&
             $0.value.range(of: "^[A-Za-z0-9_-]{1,100}$", options: .regularExpression) != nil }
     }
 
@@ -293,6 +293,10 @@ final class ModelLibrary: ObservableObject {
 
     nonisolated static func selectedVoiceprint(in root: URL = ModelLibrary.root) -> URL? {
         selectedOptional("voiceprint", in: root)
+    }
+
+    nonisolated static func selectedOCR(in root: URL = ModelLibrary.root) -> URL? {
+        selectedOptional("ocr", in: root)
     }
 
     nonisolated static let draftModelID = "hy-mt3-18b-4bit"
@@ -518,7 +522,7 @@ final class ModelLibrary: ObservableObject {
     }
 
     func disableOptionalModel(_ kind: String) {
-        guard ["vad", "diarization", "separation", "separation3", "voiceprint"].contains(kind) else { return }
+        guard ["vad", "diarization", "separation", "separation3", "voiceprint", "ocr"].contains(kind) else { return }
         var choices = selection
         choices.removeValue(forKey: kind)
         switching.removeValue(forKey: kind)

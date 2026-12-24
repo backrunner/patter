@@ -1572,5 +1572,77 @@
         "sha256": "185e0bc3ee2c48ce425a37209fe917a1aca22ab6b85799430dd1b4894087a8b8"
       }
     ]
+  },
+  {
+    "kind": "ocr",
+    "name": "PaddleOCR-VL-1.8-8bit",
+    "storage": "paddleocr-vl-18-8bit",
+    "family": "paddleocr-vl-18",
+    "familyName": "PaddleOCR-VL 1.8",
+    "quantization": "8-bit",
+    "revision": "4c7db27f2445ca044fd9fca33096ad1e1733e166",
+    "license": "apache-2.0",
+    "files": [
+      {
+        "path": "added_tokens.json",
+        "url": "https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit/resolve/4c7db27f2445ca044fd9fca33096ad1e1733e166/added_tokens.json",
+        "size": 25435,
+        "sha256": "d6c4f5455c5a5f4fe27fc12fcb48e1823829ace3cf43c64fd9f08199e0c91a73"
+      },
+      {
+        "path": "chat_template.jinja",
+        "url": "https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit/resolve/4c7db27f2445ca044fd9fca33096ad1e1733e166/chat_template.jinja",
+        "size": 1474,
+        "sha256": "2f27812dab7f333e471884e0c803d807f11953d5453140dfb1aaba234f872bc8"
+      },
+      {
+        "path": "config.json",
+        "url": "https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit/resolve/4c7db27f2445ca044fd9fca33096ad1e1733e166/config.json",
+        "size": 2701,
+        "sha256": "63d6979def77caac26a6cbf9798764d06a534878723c8e84681dbeb29a520cc5"
+      },
+      {
+        "path": "generation_config.json",
+        "url": "https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit/resolve/4c7db27f2445ca044fd9fca33096ad1e1733e166/generation_config.json",
+        "size": 133,
+        "sha256": "f688e88f7f102d267e2d4b774b521f019f92ad279ad4b9cfbf7d1fd9f6abd28c"
+      },
+      {
+        "path": "model.safetensors",
+        "url": "https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit/resolve/4c7db27f2445ca044fd9fca33096ad1e1733e166/model.safetensors",
+        "size": 1088866630,
+        "sha256": "c20ee2be998256854822389cc1e0876b9e316b7df058197ee49de44cc03535e1"
+      },
+      {
+        "path": "model.safetensors.index.json",
+        "url": "https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit/resolve/4c7db27f2445ca044fd9fca33096ad1e1733e166/model.safetensors.index.json",
+        "size": 69880,
+        "sha256": "6b27d4a81b0461e6d65431072ad6d617d83c95213de7ba9684abf1e79c2fe095"
+      },
+      {
+        "path": "preprocessor_config.json",
+        "url": "https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit/resolve/4c7db27f2445ca044fd9fca33096ad1e1733e166/preprocessor_config.json",
+        "size": 641,
+        "sha256": "111872ab1e8bb7fd040ac5087bfced7ab8f011f02139b088cba294964c3b1d0e"
+      },
+      {
+        "path": "special_tokens_map.json",
+        "url": "https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit/resolve/4c7db27f2445ca044fd9fca33096ad1e1733e166/special_tokens_map.json",
+        "size": 1152,
+        "sha256": "215bf3a1b155fafe3497f8790bedf280af92d29c2f0286c2f87a5c78baff8f7c"
+      },
+      {
+        "path": "tokenizer.json",
+        "url": "https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit/resolve/4c7db27f2445ca044fd9fca33096ad1e1733e166/tokenizer.json",
+        "size": 11189060,
+        "sha256": "c8a215a59183d0d0781adc33bacd3ce6162716f7fd568fb30234a74d69803a7d"
+      },
+      {
+        "path": "tokenizer_config.json",
+        "url": "https://huggingface.co/mlx-community/PaddleOCR-VL-1.8-8bit/resolve/4c7db27f2445ca044fd9fca33096ad1e1733e166/tokenizer_config.json",
+        "size": 950,
+        "sha256": "166973d1c25b8362213b2c8959327308bb9f013e884ee50ebf268c34ab15120e"
+      }
+    ]
   }
 ]

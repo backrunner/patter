@@ -11,6 +11,7 @@ struct LocalModelSetup: Equatable {
     var separator: URL? = nil
     var separator3: URL? = nil
     var voiceprint: URL? = nil
+    var ocr: URL? = nil
 
     /// The model's folder name, as usage history shows it.
     var translationName: String { mt?.lastPathComponent ?? "" }
@@ -22,7 +23,8 @@ struct LocalModelSetup: Equatable {
              executable: Bundle.main.bundleURL.appending(path: "Contents/Helpers/patter-mlx-worker"),
              draftMT: ModelLibrary.selectedDraftMT(primaryMT: primaryMT),
              vad: ModelLibrary.selectedVAD(), separator: ModelLibrary.selectedSeparator(),
-             separator3: ModelLibrary.selectedSeparator3(), voiceprint: ModelLibrary.selectedVoiceprint())
+             separator3: ModelLibrary.selectedSeparator3(), voiceprint: ModelLibrary.selectedVoiceprint(),
+             ocr: ModelLibrary.selectedOCR())
     }
 }
 
@@ -173,6 +175,7 @@ final class LocalInferencePool: @unchecked Sendable {
                                              diarizer: job.setup.diarizer,
                                              vad: job.setup.vad, separator: job.setup.separator,
                                              separator3: job.setup.separator3, voiceprint: job.setup.voiceprint,
+                                             ocr: job.setup.ocr,
                                              executable: job.setup.executable)
                 configuration = job.setup
             }

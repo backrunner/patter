@@ -39,7 +39,8 @@ Patter is a native macOS menu bar application built with **Swift**, **Rust**, an
 - **Channel & Speaker Awareness** — Split stereo app audio into independent Left/Right speakers, open 2–8 channel interview recordings as per-channel speaker tracks, or enable optional **Sortformer** 4-speaker diarization with overlap markers.
 - **Smart Bilingual & Code-Switching Support** — Per-source language detection keeps mixed-language utterances intact, lets you choose Simplified or Traditional Chinese output, supports **Original Only** mode, and skips translating languages you mark as already understood.
 - **Customizable Floating Overlay & Transcripts** — Preview layout, font, size, line count, tint, and opacity live. Supports position locking, click-through mode, auto-hide on silence, right-click source focus, full searchable transcripts, and export to **TXT**, **SRT**, and **WebVTT**.
-- **Screen & Image Translation** — Native Vision OCR with region selection (`⌃⌥R`), full-display capture (`⌃⌥F`), image translation, and continuous change-aware screen translation that caches static frames.
+- **Screen Translation** — Native Vision OCR with region selection (`⌃⌥R`), full-display capture (`⌃⌥F`), and continuous change-aware screen translation that caches static frames.
+- **PDF & Image Translation** — Open or drop a file in **Documents** to translate it page by page, starting from the page you are viewing. PDFs use their own stored text; scans, photos, and pictures inside a page are read with Vision OCR, or with PaddleOCR-VL on MLX, which copes much better with photographed pages and can be turned on there.
 - **Chrome Extension (MV3)** — Share Patter's local models with Google Chrome via native messaging for per-tab live captions (even across same-origin tabs), webpage translation, and selected text.
 - **LAN Inference Host & Custom Models** — Offload ASR and/or translation to another Apple Silicon Mac over LAN via one-time pairing links, connect OpenAI-compatible `/v1/audio/transcriptions` and `/v1/chat/completions` endpoints, or import pinned MLX Hugging Face snapshots (`owner/model@revision`) with integrity checks and isolated trial loading.
 - **Privacy & Power Conscious** — Sessions remain memory-only unless you opt into local SQLite history. Adapts draft refresh under Low Power Mode and switches to sentence-by-sentence display under serious thermal pressure.
@@ -206,6 +207,7 @@ Built-in models are downloaded on demand to `~/Library/Application Support/Patte
 | **Separation** *(optional)* | `MossFormer2-SS-16K` / `MossFormer2-SS-3SPK-8K` | `FP32` (~223 / 224 MB) | Overlapping speech separation (2–4 speakers) | Apache-2.0 |
 | **Voiceprint** *(optional)* | `WeSpeaker-ResNet34-LM` / `CAM++-ZH-EN-16K` | `FP16` (~26.5 MB / ~14 MB) | Multilingual / bilingual speaker refinement &amp; persistent IDs | MIT / Apache-2.0 |
 | **Speech Gate** *(optional)* | `Silero VAD` | ~2.2 MB | Filters non-speech audio before ASR | MIT |
+| **Image OCR** *(optional)* | `PaddleOCR-VL-1.8` | `8-bit` (~1.1 GB) | Reads scanned PDFs, photos and image files | Apache-2.0 |
 
 After selecting either Cohere model, open **Settings → Languages** to choose automatic detection or a spoken language, enable clean transcription, or save word timestamps for WebVTT. Local MLX generates successive drafts from the available audio. Word alignment runs on final captions only. Speaker turns retain segment timing.
 
@@ -223,6 +225,7 @@ flowchart LR
         CA["Core Audio Taps<br/>(Per-App / System / Files)"]
         CR["Chrome MV3 Extension<br/>(Tab Audio & Page Text)"]
         SC["ScreenCaptureKit +<br/>Vision OCR / AX Selection"]
+        IMG["PDF & image files<br/>Vision layout, PDF text + PaddleOCR-VL"]
     end
 
     subgraph Core["Rust Core (patter-core)"]
@@ -230,7 +233,7 @@ flowchart LR
     end
 
     subgraph Infer["Inference (Local MLX or Paired LAN Host)"]
-        MLX["MLX Swift Worker<br/>(ASR · Diarization · VAD · MT)"]
+        MLX["MLX Swift Worker<br/>(ASR · Diarization · VAD · MT · OCR)"]
         HOST["patter-host (Rust TLS/HTTP)<br/>or OpenAI-Compatible API"]
     end
 
@@ -243,6 +246,7 @@ flowchart LR
     SCHED --> MLX
     SCHED -. Optional Remote .-> HOST
     SC --> MLX
+    IMG --> MLX
     SC -. Optional Remote .-> HOST
     MLX --> OUT
     HOST --> OUT
@@ -252,10 +256,10 @@ flowchart LR
 
 | Path | Language | Responsibility |
 | :--- | :--- | :--- |
-| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | Organized by domain (`App`, `Captions`, `Inference`, `Models`, `Screen`, `Translate`, `Usage`, `Browser`, `Transcript`, `Settings`, `Updates`, `Benchmarks`) |
+| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | Organized by domain (`App`, `Captions`, `Inference`, `Models`, `Screen`, `Documents`, `Translate`, `Usage`, `Browser`, `Transcript`, `Settings`, `Updates`, `Benchmarks`) |
 | [`packages/CaptureKit`](packages/CaptureKit) | Swift + Core Audio | Process audio enumeration, hardware/virtual audio inputs, private Core Audio taps, bounded ring buffers |
 | [`packages/LanguageKit`](packages/LanguageKit) | Swift | Target language normalization, Simplified/Traditional Chinese conversion, skip-translation logic |
-| [`packages/MLXRuntime`](packages/MLXRuntime) | Swift + MLX | Isolated `patter-mlx-worker` (`Core`, `ASR`, `Translation`, `Audio`), `models.json`, and worker scripts |
+| [`packages/MLXRuntime`](packages/MLXRuntime) | Swift + MLX | Isolated `patter-mlx-worker` (`Core`, `ASR`, `Translation`, `Audio`, `OCR`), `models.json`, and worker scripts |
 | [`crates/patter-core`](crates/patter-core) | Rust | C-ABI core engine: session state machine, source policy, segmentation, scheduling |
 | [`crates/patter-host`](crates/patter-host) | Rust | TLS/HTTP LAN inference host with one-time pairing and OpenAI-compatible routes |
 | [`extensions/chrome`](extensions/chrome) | JavaScript (MV3) | Page language detection and translation, selection bubble, tab audio capture, and native messaging bridge |
@@ -304,4 +308,4 @@ Additional probes:
 
 Patter's source code is licensed under the **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)**.
 
-> **Note on ML Models:** Patter does not bundle model weights in this repository or its app bundle. Pre-configured and custom models are downloaded separately from Hugging Face at runtime and remain subject to their respective upstream licenses (for example, Apache-2.0 for Qwen3-ASR, Voxtral Realtime, Cohere Transcribe 2, Hy-MT3, Qwen3, MossFormer2, and CAM++, MIT for VibeVoice-ASR, WeSpeaker, and Silero VAD, Google Gemma Terms of Use for TranslateGemma, and NVIDIA Open Model License for Sortformer).
+> **Note on ML Models:** Patter does not bundle model weights in this repository or its app bundle. Pre-configured and custom models are downloaded separately from Hugging Face at runtime and remain subject to their respective upstream licenses (for example, Apache-2.0 for Qwen3-ASR, Voxtral Realtime, Cohere Transcribe 2, Hy-MT3, Qwen3, MossFormer2, CAM++, and PaddleOCR-VL, MIT for VibeVoice-ASR, WeSpeaker, and Silero VAD, Google Gemma Terms of Use for TranslateGemma, and NVIDIA Open Model License for Sortformer).

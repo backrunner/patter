@@ -228,7 +228,7 @@ enum ScreenReader {
         return result
     }
 
-    private static func containsCJK(_ character: Character?) -> Bool {
+    static func containsCJK(_ character: Character?) -> Bool {
         guard let value = character?.unicodeScalars.first?.value else { return false }
         return (0x3040...0x30ff).contains(value) || (0x3400...0x9fff).contains(value) || (0x20000...0x323af).contains(value)
     }
@@ -403,29 +403,6 @@ final class ScreenTranslation: ObservableObject {
             guard token == generation else { return }
             busy = false; task = nil; onResult?()
         }
-    }
-
-    func openImage(target: String, state: AppState) {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        readImage(url: url, target: target, state: state)
-    }
-
-    func readImage(url: URL, target: String, state: AppState) {
-        clear()
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 5120
-              ] as CFDictionary) else {
-            status = l("The image could not be opened.", "无法打开这张图片。")
-            return
-        }
-        run(repeatCapture: false, frame: nil, cacheScope: target,
-            translate: { try await state.translateText($0, to: target) },
-            translateBatch: { try await state.translateTextBatch($0, to: target) }) { image }
     }
 
     func capture(area: Bool, continuous: Bool, displayID: UInt32?, target: String, state: AppState,

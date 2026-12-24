@@ -5,7 +5,7 @@ import Security
 
 private struct LocalServiceRequest: Codable {
     var input: LocalInferenceInput
-    let asr: URL, mt: URL?, draftMT: URL?, diarizer: URL?, vad: URL?, separator: URL?, separator3: URL?, voiceprint: URL?
+    let asr: URL, mt: URL?, draftMT: URL?, diarizer: URL?, vad: URL?, separator: URL?, separator3: URL?, voiceprint: URL?, ocr: URL?
     let original: Bool
 }
 private struct LocalServiceFrame: Codable {
@@ -219,7 +219,7 @@ final class SharedInferenceClient: @unchecked Sendable {
                         let request = LocalServiceRequest(input: input, asr: setup.asr, mt: setup.mt, draftMT: setup.draftMT,
                                                           diarizer: setup.diarizer,
                                                           vad: setup.vad, separator: setup.separator,
-                                                          separator3: setup.separator3, voiceprint: setup.voiceprint,
+                                                          separator3: setup.separator3, voiceprint: setup.voiceprint, ocr: setup.ocr,
                                                           original: original != nil)
                         let frame = LocalServiceFrame(owner: owner, request: request)
                         for attempt in 0..<2 {
@@ -344,13 +344,13 @@ final class LocalInferenceService: @unchecked Sendable {
                 return owner
             }
             let modelRoot = ModelLibrary.root.resolvingSymlinksInPath().standardizedFileURL.path + "/"
-            let urls = [request.asr, request.mt, request.draftMT, request.diarizer, request.vad, request.separator, request.separator3, request.voiceprint].compactMap { $0 }
+            let urls = [request.asr, request.mt, request.draftMT, request.diarizer, request.vad, request.separator, request.separator3, request.voiceprint, request.ocr].compactMap { $0 }
             guard urls.allSatisfy({ $0.isFileURL && $0.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(modelRoot) }) else {
                 throw PatterError(l("Choose models from the Patter library.", "请从 Patter 模型库选取模型。"))
             }
             let setup = LocalModelSetup(asr: request.asr, mt: request.mt, diarizer: request.diarizer,
                                         executable: SharedInferenceClient.worker, draftMT: request.draftMT, vad: request.vad,
-                                        separator: request.separator, separator3: request.separator3, voiceprint: request.voiceprint)
+                                        separator: request.separator, separator3: request.separator3, voiceprint: request.voiceprint, ocr: request.ocr)
             var input = request.input
             if let scope = input.sourceID { input.sourceID = peer + "-" + scope }
             if let scope = input.cacheScope { input.cacheScope = peer + "-" + scope }

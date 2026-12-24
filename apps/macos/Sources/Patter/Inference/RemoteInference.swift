@@ -49,7 +49,8 @@ final class RoutedInferenceWorker {
                                 vad: ModelLibrary.selectedVAD(in: root),
                                 separator: ModelLibrary.selectedSeparator(in: root),
                                 separator3: ModelLibrary.selectedSeparator3(in: root),
-                                voiceprint: ModelLibrary.selectedVoiceprint(in: root))
+                                voiceprint: ModelLibrary.selectedVoiceprint(in: root),
+                                ocr: ModelLibrary.selectedOCR(in: root))
     }
     func run(samples: [Float], pcm16Base64: String? = nil, streamPartials: Bool = true,
              target: String?, alternateTarget: String? = nil, nativeLanguage: String? = nil, allowNativeCaptions: Bool? = nil,

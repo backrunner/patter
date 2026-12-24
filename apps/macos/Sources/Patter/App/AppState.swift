@@ -6,10 +6,10 @@ import SwiftUI
 @MainActor
 final class AppState: ObservableObject {
     enum Page: String, CaseIterable, Identifiable {
-        case translate, sources, screen, transcript
+        case translate, sources, screen, documents, transcript
         case general, shortcuts, languages, captions, models, connections, usage, privacy
         var id: Self { self }
-        static let workspace: [Page] = [.translate, .screen, .sources, .transcript]
+        static let workspace: [Page] = [.translate, .screen, .documents, .sources, .transcript]
         static let preferences: [Page] = [.general, .shortcuts, .languages, .captions]
         static let engine: [Page] = [.models, .connections, .usage, .privacy]
         static let settings = preferences + engine
@@ -20,6 +20,7 @@ final class AppState: ObservableObject {
             case .sources: return l("Live captions", "实时字幕")
             case .transcript: return l("Transcript", "转写记录")
             case .screen: return l("Screen translation", "屏幕翻译")
+            case .documents: return l("Documents", "文档翻译")
             case .general: return l("General", "通用")
             case .shortcuts: return l("Shortcuts", "快捷键")
             case .captions: return l("Caption style", "字幕外观")
@@ -36,6 +37,7 @@ final class AppState: ObservableObject {
             case .sources: return "waveform"
             case .transcript: return "text.alignleft"
             case .screen: return "viewfinder"
+            case .documents: return "doc.text"
             case .general: return "gearshape"
             case .shortcuts: return "command"
             case .captions: return "captions.bubble"
@@ -58,6 +60,7 @@ final class AppState: ObservableObject {
     let updater: AppUpdater
     @Published var remoteConfiguration = (try? RemoteConfiguration.load()) ?? RemoteConfiguration()
     let screenTranslation = ScreenTranslation()
+    let documentTranslation = DocumentTranslation()
     let quickTranslator = QuickTranslator()
     let archive: TranscriptArchive
     private let saveTranscripts: () -> Bool

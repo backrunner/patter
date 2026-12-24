@@ -41,6 +41,11 @@ private struct Request: Decodable {
     let isDraft: Bool?
     let metrics: Bool?
     let cohere: CohereTranscription?
+    /// Encoded crops of a page, each holding one paragraph to read.
+    let images: [Data]?
+
+    /// Audio is what remains when a request carries neither text nor images.
+    var isAudio: Bool { text == nil && texts == nil && images == nil }
 
     func loadAudio() throws -> (array: MLXArray, samples: [Float]?) {
         let maxSeconds = 30
@@ -91,6 +96,7 @@ private struct Response: Encodable, Sendable {
     var error: String?
     var metrics: [String: Int]?
     var words: [TimedWord]?
+    var texts: [String]?
 
     mutating func displayUnderstood(in target: TranslationTarget) {
         guard target.script != nil, let text else { return }
@@ -120,25 +126,27 @@ private struct Options {
     let separator: URL?
     let separator3: URL?
     let voiceprint: URL?
+    let ocr: URL?
 
     init(arguments: [String]) throws {
         var paths = [String: URL]()
         var index = 0
         while index < arguments.count {
             let option = arguments[index]
-            guard ["--asr", "--mt", "--draft-mt", "--diarization", "--vad", "--separator", "--separator-3spk", "--voiceprint"].contains(option),
+            guard ["--asr", "--mt", "--draft-mt", "--diarization", "--vad", "--separator", "--separator-3spk", "--voiceprint", "--ocr"].contains(option),
                   paths[option] == nil, index + 1 < arguments.count else {
-                throw WorkerError.invalid("Usage: patter-mlx-worker [--asr DIRECTORY] [--mt DIRECTORY] [--draft-mt DIRECTORY] [--diarization DIRECTORY] [--vad DIRECTORY] [--separator DIRECTORY] [--separator-3spk DIRECTORY] [--voiceprint DIRECTORY]")
+                throw WorkerError.invalid("Usage: patter-mlx-worker [--asr DIRECTORY] [--mt DIRECTORY] [--draft-mt DIRECTORY] [--diarization DIRECTORY] [--vad DIRECTORY] [--separator DIRECTORY] [--separator-3spk DIRECTORY] [--voiceprint DIRECTORY] [--ocr DIRECTORY]")
             }
             paths[option] = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
             index += 2
         }
-        guard paths["--asr"] != nil || paths["--mt"] != nil else { throw WorkerError.invalid("Provide an ASR or translation model directory.") }
+        guard paths["--asr"] != nil || paths["--mt"] != nil || paths["--ocr"] != nil else { throw WorkerError.invalid("Provide an ASR, translation or OCR model directory.") }
         vad = paths["--vad"]
         diarization = paths["--diarization"]
         separator = paths["--separator"]
         separator3 = paths["--separator-3spk"]
         voiceprint = paths["--voiceprint"]
+        ocr = paths["--ocr"]
         asr = paths["--asr"]
         mt = paths["--mt"]
         draftMT = paths["--draft-mt"]
@@ -201,6 +209,7 @@ private final class Runtime {
     var separator: MossFormer2Separator?
     var separator3: MossFormer2Separator?
     var voiceprinter: (any VoiceprintEncoder)?
+    var documentReader: DocumentTextReader?
     let identityResolver = SpeakerIdentityResolver()
     var vadRejected = 0
     let speakers = SpeakerTracker()
@@ -215,6 +224,8 @@ private final class Runtime {
     var voiceprintLoads = 0
     var voiceprintCalls = 0
     var voiceprintSplits = 0
+    var ocrLoads = 0
+    var ocrImages = 0
     var nativeSuppressed = 0
     var nativeSkippedMT = 0
 
@@ -227,6 +238,7 @@ private final class Runtime {
     private var lastSepUse: UInt64 = 0
     private var lastSep3Use: UInt64 = 0
     private var lastVoiceprintUse: UInt64 = 0
+    private var lastOCRUse: UInt64 = 0
     private static let idleEvictNS: UInt64 = 60_000_000_000 // 60 seconds
     private static let cacheTrimWatermark = 24 * 1024 * 1024 // 24 MiB
 
@@ -266,6 +278,8 @@ private final class Runtime {
             "voiceprintLoads": voiceprintLoads,
             "voiceprintCalls": voiceprintCalls,
             "voiceprintSplits": voiceprintSplits,
+            "ocrLoads": ocrLoads,
+            "ocrImages": ocrImages,
             "nativeSuppressed": nativeSuppressed,
             "nativeSkippedMT": nativeSkippedMT,
             "mlxActiveBytes": Memory.activeMemory,
@@ -280,7 +294,7 @@ private final class Runtime {
 
     private func activeResidentWeightBytes(for request: Request) -> Int64 {
         var total: Int64 = 0
-        if recognizer != nil || (request.text == nil && request.texts == nil) {
+        if recognizer != nil || request.isAudio {
             total += memoryTuning.weightsBytes(in: options.asr)
         }
         if translator != nil || request.text != nil || request.texts != nil {
@@ -303,6 +317,9 @@ private final class Runtime {
         }
         if detector != nil {
             total += memoryTuning.weightsBytes(in: options.vad)
+        }
+        if documentReader != nil || request.images != nil {
+            total += memoryTuning.weightsBytes(in: options.ocr)
         }
         return total
     }
@@ -370,6 +387,12 @@ private final class Runtime {
         if let vp = options.voiceprint { leases.release(vp) }
     }
 
+    private func evictDocumentReader() {
+        guard documentReader != nil else { return }
+        documentReader = nil
+        if let ocr = options.ocr { leases.release(ocr) }
+    }
+
     private func handleMemoryMaintenance(
         now: UInt64,
         activeAudio: Bool,
@@ -378,7 +401,8 @@ private final class Runtime {
         activeDiar: Bool,
         activeSep: Bool,
         activeSep3: Bool,
-        activeVP: Bool
+        activeVP: Bool,
+        activeOCR: Bool
     ) {
         let events = pressure.takePending()
         if events.contains(.critical) {
@@ -391,6 +415,7 @@ private final class Runtime {
             if !activeSep { evictSeparator() }
             if !activeSep3 { evictSeparator3() }
             if !activeVP { evictVoiceprinter() }
+            if !activeOCR { evictDocumentReader() }
             if !activeAudio { evictVAD() }
             memoryTuning.applyIdleLimits()
             Memory.clearCache()
@@ -406,6 +431,7 @@ private final class Runtime {
             if !activeSep && lastSepUse > 0 && now &- lastSepUse > 15_000_000_000 { evictSeparator() }
             if !activeSep3 && lastSep3Use > 0 && now &- lastSep3Use > 15_000_000_000 { evictSeparator3() }
             if !activeVP && lastVoiceprintUse > 0 && now &- lastVoiceprintUse > 15_000_000_000 { evictVoiceprinter() }
+            if !activeOCR && lastOCRUse > 0 && now &- lastOCRUse > 15_000_000_000 { evictDocumentReader() }
             memoryTuning.applyIdleLimits()
             Memory.clearCache()
             return
@@ -430,6 +456,9 @@ private final class Runtime {
         }
         if !activeVP && voiceprinter != nil && lastVoiceprintUse > 0 && now &- lastVoiceprintUse > Self.idleEvictNS {
             evictVoiceprinter(); evicted = true
+        }
+        if !activeOCR && documentReader != nil && lastOCRUse > 0 && now &- lastOCRUse > Self.idleEvictNS {
+            evictDocumentReader(); evicted = true
         }
         if !activeAudio && detector != nil && lastVADUse > 0 && now &- lastVADUse > Self.idleEvictNS {
             evictVAD(); evicted = true
@@ -520,17 +549,40 @@ private final class Runtime {
 
     private func processActive(_ request: Request, emit: @escaping @Sendable (Response) throws -> Void) async throws -> Response {
         let now = DispatchTime.now().uptimeNanoseconds
-        let isAudioRequest = request.text == nil && request.texts == nil
+        let isAudioRequest = request.isAudio
         var usedMT = false
         var usedDraftMT = false
         var usedDiar = false
         var usedSep = false
         var usedSep3 = false
         var usedVP = false
+        var usedOCR = false
         defer {
             handleMemoryMaintenance(now: DispatchTime.now().uptimeNanoseconds,
                                     activeAudio: isAudioRequest, activeMT: usedMT, activeDraftMT: usedDraftMT,
-                                    activeDiar: usedDiar, activeSep: usedSep, activeSep3: usedSep3, activeVP: usedVP)
+                                    activeDiar: usedDiar, activeSep: usedSep, activeSep3: usedSep3, activeVP: usedVP, activeOCR: usedOCR)
+        }
+
+        if let images = request.images {
+            guard request.text == nil, request.texts == nil, request.audioPath == nil, request.pcm16Base64 == nil,
+                  (1...DocumentTextReader.maxImages).contains(images.count) else {
+                throw WorkerError.invalid("Provide 1-\(DocumentTextReader.maxImages) images and nothing else to read.")
+            }
+            guard let ocr = options.ocr else { throw WorkerError.invalid("OCR model is unavailable.") }
+            if documentReader == nil {
+                try leases.hold(ocr)
+                do { documentReader = try await DocumentTextReader(directory: ocr) }
+                catch { leases.release(ocr); throw error }
+                ocrLoads += 1
+                Memory.clearCache()
+            }
+            usedOCR = true
+            guard let documentReader else { throw WorkerError.invalid("Unable to load the OCR model.") }
+            var response = Response(id: request.id)
+            response.texts = try documentReader.read(images)
+            ocrImages += images.count
+            lastOCRUse = DispatchTime.now().uptimeNanoseconds
+            return response
         }
 
         if let batchInputs = request.texts {
@@ -1659,6 +1711,7 @@ enum Worker {
                 case "diarization": _ = try SortformerModel.fromModelDirectory(directory)
                 case "separation", "separation3": _ = try MossFormer2Separator(directory: directory)
                 case "voiceprint": _ = try VoiceprintFactory.load(from: directory)
+                case "ocr": _ = try await DocumentTextReader(directory: directory).read([DocumentTextReader.probe])
                 case "mt":
                     let model = try await LLMModelFactory.shared.loadContainer(from: directory, using: #huggingFaceTokenizerLoader())
                     // Also probe the tokenizer chat template expected by the translation path.

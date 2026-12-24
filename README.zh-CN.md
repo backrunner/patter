@@ -39,7 +39,8 @@ Patter 是一款基于 **Swift**、**Rust** 与 **MLX** 打造的 Apple Silicon 
 - **声道与说话人区分** — 支持为立体声进程开启「左右声道各一位说话人」，支持将 2–8 声道采访录音按独立说话人声道分别转写并共享时间轴，亦可选装 **Sortformer** 4 人说话人分段模型并标记多人重叠发言。
 - **双语与混语智能处理** — 对每路音源分别识别语种，保留同句混语原文；中文支持指定简体或繁体输出；支持「仅原文」模式；在「设置 → 语言」勾选已能听懂的语言后自动跳过多余翻译。
 - **可定制浮窗与完整长稿** — 在设置中实时预览原译文排列、字体、字号、行数、底色与透明度；支持位置锁定、鼠标穿透、静音自动隐藏与右键关注单路来源；转写长稿支持跟随滚动、全文搜索、按来源筛选并导出 **TXT**、**SRT**、**WebVTT**。
-- **屏幕与图片翻译** — 基于 macOS 原生 Vision OCR，支持框选翻译（`⌃⌥R`）、全屏快译（`⌃⌥F`）、图片翻译以及「持续翻译画面变化」（静止画面自动复用上次结果）。
+- **屏幕翻译** — 基于 macOS 原生 Vision OCR，支持框选翻译（`⌃⌥R`）、全屏快译（`⌃⌥F`）以及「持续翻译画面变化」（静止画面自动复用上次结果）。
+- **PDF 与图片翻译** — 在「文档翻译」中打开或拖入文件，从正在查看的页面开始逐页翻译。PDF 直接使用文件自带的文字；扫描件、照片和页面中的图片由 Vision OCR 识别，也可在该页面开启基于 MLX 的 PaddleOCR-VL，对拍照页面的识别准确得多。
 - **Chrome 扩展（MV3）** — 通过 Native Messaging 与本机共用同一套模型，支持同站多标签页分别开启字幕，以及网页翻译和选中文字翻译。
 - **局域网推理主机与自定义模型** — 可通过一次性配对链接将听写或翻译卸载到另一台性能更强的 Apple Silicon Mac，也可连接兼容的 `/v1/audio/transcriptions` 与 `/v1/chat/completions` 接口，或直接从 Hugging Face 导入固定版本的 MLX 快照（`owner/model@revision`），导入前自动核对摘要并在独立进程中试加载。
 - **隐私与能效优先** — 会话默认仅驻留内存，开启「在本机保存新定稿」后才写入本机 SQLite 历史并支持按来源导出或整场删除；低电量模式下自动降低草稿刷新频率，严重热压力时切换为逐句显示。
@@ -206,6 +207,7 @@ SIGN_IDENTITY=- make package-dmg
 | **重叠语音分离** *（可选）* | `MossFormer2-SS-16K` / `MossFormer2-SS-3SPK-8K` | `FP32` (~223 / 224 MB) | 2–4 人同时叠声语音分离 | Apache-2.0 |
 | **声纹精分** *（可选）* | `WeSpeaker-ResNet34-LM` / `CAM++-ZH-EN-16K` | `FP16` (~26.5 MB / ~14 MB) | 多语种 / 中英声纹拆分与长会话稳定说话人编号 | MIT / Apache-2.0 |
 | **语音检测** *（可选）* | `Silero VAD` | ~2.2 MB | 在听写前过滤非语音片段 | MIT |
+| **图片识别** *（可选）* | `PaddleOCR-VL-1.8` | `8-bit` (~1.1 GB) | 识别扫描版 PDF、照片和图片文件 | Apache-2.0 |
 
 选用任一 Cohere 模型后，可以在「设置 → 语言」中选择自动识别或指定语音语言，开启精简听写，或为 WebVTT 保存逐词时间戳。本地 MLX 根据已收到的音频持续更新草稿，定稿时才执行逐词对齐。分说话人的字幕保留分段时间。
 
@@ -223,6 +225,7 @@ flowchart LR
         CA["Core Audio Taps<br/>（按进程 / 系统声音 / 音频文件）"]
         CR["Chrome MV3 扩展<br/>（标签页音频与网页正文）"]
         SC["ScreenCaptureKit +<br/>Vision OCR / 辅助功能选区"]
+        IMG["PDF 与图片文件<br/>Vision 版面、PDF 文字 + PaddleOCR-VL"]
     end
 
     subgraph Core["Rust 核心 (patter-core)"]
@@ -230,7 +233,7 @@ flowchart LR
     end
 
     subgraph Infer["推理执行（本机 MLX 或局域网主机）"]
-        MLX["MLX Swift Worker<br/>（ASR · 说话人区分 · VAD · 翻译）"]
+        MLX["MLX Swift Worker<br/>（ASR · 说话人区分 · VAD · 翻译 · OCR）"]
         HOST["patter-host (Rust TLS/HTTP)<br/>或 OpenAI 兼容端点"]
     end
 
@@ -243,6 +246,7 @@ flowchart LR
     SCHED --> MLX
     SCHED -. 可选远端 .-> HOST
     SC --> MLX
+    IMG --> MLX
     SC -. 可选远端 .-> HOST
     MLX --> OUT
     HOST --> OUT
@@ -252,10 +256,10 @@ flowchart LR
 
 | 路径 | 技术栈 | 职责 |
 | :--- | :--- | :--- |
-| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | 按职责分模块组织（`App`、`Captions`、`Inference`、`Models`、`Screen`、`Translate`、`Usage`、`Browser`、`Transcript`、`Settings`、`Updates`、`Benchmarks`） |
+| [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | 按职责分模块组织（`App`、`Captions`、`Inference`、`Models`、`Screen`、`Documents`、`Translate`、`Usage`、`Browser`、`Transcript`、`Settings`、`Updates`、`Benchmarks`） |
 | [`packages/CaptureKit`](packages/CaptureKit) | Swift + Core Audio | 音频进程枚举、硬件/虚拟音频输入、私有 Core Audio tap 与有界环形缓冲 |
 | [`packages/LanguageKit`](packages/LanguageKit) | Swift | 目标语种规范化、简繁字形转换、已懂语种跳译决策 |
-| [`packages/MLXRuntime`](packages/MLXRuntime) | Swift + MLX | 独立 `patter-mlx-worker`（`Core`、`ASR`、`Translation`、`Audio`）、`models.json` 与构建/安装脚本 |
+| [`packages/MLXRuntime`](packages/MLXRuntime) | Swift + MLX | 独立 `patter-mlx-worker`（`Core`、`ASR`、`Translation`、`Audio`、`OCR`）、`models.json` 与构建/安装脚本 |
 | [`crates/patter-core`](crates/patter-core) | Rust | C ABI 核心引擎：会话状态机、来源策略、分段与调度 |
 | [`crates/patter-host`](crates/patter-host) | Rust | 基于 TLS/HTTP 的局域网推理主机、一次性配对与 OpenAI 兼容接口 |
 | [`extensions/chrome`](extensions/chrome) | JavaScript (MV3) | 网页语种识别与双语翻译、划词气泡、标签页音频捕获与 Native Messaging 桥接 |
@@ -304,4 +308,4 @@ node extensions/tests/chrome-smoke.cjs
 
 Patter 源代码采用 **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)** 协议开源。
 
-> **关于第三方模型权重：** 本仓库及应用安装包不包含任何模型权重。内置列表及自定义模型均由用户在运行时从 Hugging Face 单独下载，并继续受各自上游协议约束（例如 Qwen3-ASR、Voxtral Realtime、Cohere Transcribe 2、Hy-MT3、Qwen3、MossFormer2 与 CAM++ 为 Apache-2.0，VibeVoice-ASR、WeSpeaker 与 Silero VAD 为 MIT，TranslateGemma 为 Google Gemma Terms of Use，Sortformer 为 NVIDIA Open Model License）。
+> **关于第三方模型权重：** 本仓库及应用安装包不包含任何模型权重。内置列表及自定义模型均由用户在运行时从 Hugging Face 单独下载，并继续受各自上游协议约束（例如 Qwen3-ASR、Voxtral Realtime、Cohere Transcribe 2、Hy-MT3、Qwen3、MossFormer2、CAM++ 与 PaddleOCR-VL 为 Apache-2.0，VibeVoice-ASR、WeSpeaker 与 Silero VAD 为 MIT，TranslateGemma 为 Google Gemma Terms of Use，Sortformer 为 NVIDIA Open Model License）。
