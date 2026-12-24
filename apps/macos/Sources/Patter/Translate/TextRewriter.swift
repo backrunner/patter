@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import PatterLanguageKit
 import SwiftUI
 
@@ -10,6 +11,26 @@ struct ReplaceableSelection {
     let bundle: String
     /// Nil when the app exposes no selection and the text came from its Copy command.
     let selected: SelectedText?
+}
+
+/// A verified editable control in another app that can receive a translated result in one click.
+struct InputDestination {
+    enum Mode: Equatable {
+        /// Replace the selected `source` text; when `axSelection` is non-nil, verify AX still reports that selection.
+        case replaceSelection(source: String, axSelection: String?)
+        /// Insert at the active cursor or current selection of the editable control.
+        case insertAtCursor
+    }
+    let pid: pid_t
+    let bundle: String
+    let appName: String
+    var mode: Mode
+    let element: AXUIElement?
+
+    var replacesSelection: Bool {
+        if case .replaceSelection = mode { return true }
+        return false
+    }
 }
 
 @MainActor
@@ -38,6 +59,7 @@ enum SelectionAccess {
             try await PasteboardExchange.paste(translation, into: selection.pid)
             return
         }
+        guard selected.editable else { throw SelectionIssue.readOnly }
         func current() async -> String? { await Task.detached { SelectedTextReader.selectedText(selected.element) }.value }
         guard await current() == selection.text else { throw SelectionIssue.changed }
         func replaced(within milliseconds: Int) async -> Bool {
@@ -55,6 +77,81 @@ enum SelectionAccess {
         }
         try await PasteboardExchange.paste(translation, into: selection.pid)
         guard await replaced(within: 500) else { throw SelectionIssue.readOnly }
+    }
+
+    /// Inserts or replaces text inside a verified editable control from the floating translation popup.
+    static func apply(_ destination: InputDestination, translation: String, excluded: Set<String> = []) async throws {
+        try SelectionPolicy.checkSource(bundle: destination.bundle, pid: destination.pid, excluded: excluded)
+        guard AXIsProcessTrusted() else { throw SelectionIssue.permission }
+        guard !IsSecureEventInputEnabled() else { throw SelectionIssue.protected }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
+           let app = NSRunningApplication(processIdentifier: destination.pid), !app.isTerminated {
+            NSApp.yieldActivation(to: app)
+            _ = app.activate()
+            for _ in 0..<20 where NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == destination.pid else { throw SelectionIssue.changed }
+        let live = try await Task.detached(priority: .userInitiated) {
+            try SelectedTextReader.focusedInput(pid: destination.pid)
+        }.value
+        guard live.editable else { throw SelectionIssue.readOnly }
+
+        let textToInsert: String
+        switch destination.mode {
+        case let .replaceSelection(source, axSelection):
+            if let expected = destination.element, !CFEqual(live.element, expected) { throw SelectionIssue.changed }
+            if let axSelection {
+                guard live.selectedText == axSelection else { throw SelectionIssue.changed }
+            }
+            textToInsert = keepingOuterWhitespace(of: source, translation)
+            if textToInsert == source { return }
+        case .insertAtCursor:
+            textToInsert = translation
+        }
+
+        let beforeRange = live.selectedRange
+        let beforeCount = await Task.detached { SelectedTextReader.characterCount(live.element) }.value
+        let beforeSelected = live.selectedText
+
+        func verifyDirectWrite(within milliseconds: Int) async -> Bool {
+            for _ in 0..<(milliseconds / 25) {
+                let changed = await Task.detached { () -> Bool in
+                    if let beforeSelected, !beforeSelected.isEmpty {
+                        return SelectedTextReader.selectedText(live.element) != beforeSelected
+                    }
+                    if let beforeRange, let nowRange = SelectedTextReader.selectedRange(live.element),
+                       nowRange.location != beforeRange.location || nowRange.length != beforeRange.length {
+                        return true
+                    }
+                    if let beforeCount, let nowCount = SelectedTextReader.characterCount(live.element), nowCount != beforeCount {
+                        return true
+                    }
+                    return false
+                }.value
+                if changed { return true }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            return false
+        }
+
+        if live.settable, !live.web {
+            let accepted = await Task.detached {
+                AXUIElementSetAttributeValue(live.element, kAXSelectedTextAttribute as CFString, textToInsert as CFString) == .success
+            }.value
+            if accepted, await verifyDirectWrite(within: 300) { return }
+        }
+
+        try await PasteboardExchange.paste(textToInsert, into: destination.pid)
+        if case let .replaceSelection(_, .some(axSelection)) = destination.mode, beforeSelected == axSelection {
+            for _ in 0..<20 {
+                let currentSelected = await Task.detached { SelectedTextReader.selectedText(live.element) }.value
+                if currentSelected != axSelection { return }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            throw SelectionIssue.readOnly
+        }
     }
 
     static func keepingOuterWhitespace(of source: String, _ translation: String) -> String {
@@ -75,6 +172,7 @@ final class TextRewriter {
         task = Task {
             do {
                 let selection = try await SelectionAccess.grab(source, excluded: excluded)
+                if let selected = selection.selected, !selected.editable { throw SelectionIssue.readOnly }
                 let primary = TranslationDirection.primary()
                 let direction = TranslationDirection.resolve(selection.text, primary: primary, second: TranslationDirection.second(for: primary))
                 let bounds = selection.selected?.bounds

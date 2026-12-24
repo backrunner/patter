@@ -54,6 +54,98 @@ final class SelectionTranslationTests: XCTestCase {
         XCTAssertEqual(checks, 2)
     }
 
+    @MainActor func testAssessFocusDistinguishesEditableAndReadOnlyControls() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        let editableView = NSTextView(frame: NSRect(x: 0, y: 140, width: 400, height: 40))
+        editableView.isEditable = true; editableView.isSelectable = true
+
+        let readOnlyView = NSTextView(frame: NSRect(x: 0, y: 100, width: 400, height: 40))
+        readOnlyView.isEditable = false; readOnlyView.isSelectable = true
+
+        let editableField = NSTextField(frame: NSRect(x: 0, y: 70, width: 200, height: 24))
+        editableField.isEditable = true; editableField.isSelectable = true; editableField.isEnabled = true
+
+        let readOnlyField = NSTextField(labelWithString: "Read only label")
+        readOnlyField.isSelectable = true
+
+        let disabledField = NSTextField(frame: NSRect(x: 200, y: 70, width: 200, height: 24))
+        disabledField.isEditable = true; disabledField.isEnabled = false
+
+        let slider = NSSlider(value: 0.5, minValue: 0, maxValue: 1, target: nil, action: nil)
+        for view in [editableView, readOnlyView, editableField, readOnlyField, disabledField, slider] as [NSView] {
+            window.contentView?.addSubview(view)
+        }
+
+        func checkAppKit(_ role: String, enabled: Bool = true, settable: Bool, valueSettable: Bool) throws -> SelectionPolicy.FocusAssessment {
+            try SelectionPolicy.assessFocus(focused: 0, traits: { index in
+                index == 0
+                    ? .init(role: role, subrole: nil, protected: false, enabled: enabled,
+                            selectedTextSettable: settable, valueSettable: valueSettable)
+                    : .init(role: kAXWindowRole, subrole: nil, protected: false)
+            }, parent: { _ in 1 })
+        }
+
+        XCTAssertTrue(try checkAppKit(editableView.accessibilityRole()?.rawValue ?? kAXTextAreaRole,
+                                      settable: editableView.isEditable, valueSettable: editableView.isEditable).editable)
+        XCTAssertFalse(try checkAppKit(readOnlyView.accessibilityRole()?.rawValue ?? kAXTextAreaRole,
+                                       settable: readOnlyView.isEditable, valueSettable: readOnlyView.isEditable).editable)
+        XCTAssertTrue(try checkAppKit(editableField.accessibilityRole()?.rawValue ?? kAXTextFieldRole,
+                                      enabled: editableField.isEnabled, settable: editableField.isEditable, valueSettable: editableField.isEditable).editable)
+        XCTAssertFalse(try checkAppKit(readOnlyField.accessibilityRole()?.rawValue ?? kAXStaticTextRole,
+                                       settable: readOnlyField.isEditable, valueSettable: readOnlyField.isEditable).editable)
+        XCTAssertFalse(try checkAppKit(disabledField.accessibilityRole()?.rawValue ?? kAXTextFieldRole,
+                                       enabled: disabledField.isEnabled, settable: true, valueSettable: true).editable)
+        XCTAssertFalse(try checkAppKit(slider.accessibilityRole()?.rawValue ?? kAXSliderRole,
+                                       settable: false, valueSettable: true).editable, "non-text value controls are not text inputs")
+
+        // Web hierarchies: read-only article, <input>, <input readonly>, contenteditable, and contenteditable="false" islands.
+        func checkWeb(_ chain: [SelectionPolicy.Traits]) throws -> SelectionPolicy.FocusAssessment {
+            try SelectionPolicy.assessFocus(focused: 0, traits: { chain[$0] }, parent: { $0 + 1 < chain.count ? $0 + 1 : nil })
+        }
+        let webWindow = SelectionPolicy.Traits(role: kAXWindowRole, subrole: nil, protected: false)
+        let readOnlyPage = SelectionPolicy.Traits(role: "AXWebArea", subrole: nil, protected: false, editable: false)
+
+        XCTAssertEqual(try checkWeb([
+            .init(role: kAXStaticTextRole, subrole: nil, protected: false),
+            readOnlyPage, webWindow,
+        ]), .init(editable: false, web: true))
+
+        XCTAssertEqual(try checkWeb([
+            .init(role: kAXTextFieldRole, subrole: nil, protected: false, valueSettable: true),
+            readOnlyPage, webWindow,
+        ]), .init(editable: true, web: true))
+
+        XCTAssertEqual(try checkWeb([
+            .init(role: kAXTextFieldRole, subrole: nil, protected: false, editable: false, selectedTextSettable: false, valueSettable: false),
+            readOnlyPage, webWindow,
+        ]), .init(editable: false, web: true))
+
+        XCTAssertEqual(try checkWeb([
+            .init(role: kAXStaticTextRole, subrole: nil, protected: false),
+            .init(role: kAXGroupRole, subrole: nil, protected: false, editable: true),
+            readOnlyPage, webWindow,
+        ]), .init(editable: true, web: true), "contenteditable ancestor makes inner text editable")
+
+        XCTAssertEqual(try checkWeb([
+            .init(role: kAXStaticTextRole, subrole: nil, protected: false),
+            .init(role: kAXGroupRole, subrole: nil, protected: false, editable: false),
+            .init(role: kAXGroupRole, subrole: nil, protected: false, editable: true),
+            readOnlyPage, webWindow,
+        ]), .init(editable: false, web: true), "contenteditable=false island overrides outer editor")
+
+        XCTAssertEqual(try checkWeb([
+            .init(role: kAXButtonRole, subrole: nil, protected: false),
+            .init(role: kAXGroupRole, subrole: nil, protected: false, editable: true),
+            readOnlyPage, webWindow,
+        ]), .init(editable: false, web: true), "buttons inside rich editors are not text inputs")
+
+        XCTAssertEqual(try checkWeb([
+            .init(role: kAXTextFieldRole, subrole: nil, protected: false, valueSettable: false),
+            .init(role: kAXGroupRole, subrole: nil, protected: false, editable: true),
+            readOnlyPage, webWindow,
+        ]), .init(editable: false, web: true), "readonly <input> inside contenteditable stays readonly")
+    }
+
     @MainActor func testAXTransportTargetsOnlyOwnedWindowWhenAlreadyTrusted() async throws {
         guard AXIsProcessTrusted() else {
             XCTAssertThrowsError(try SelectedTextReader.read(pid: getpid())) { error in
@@ -78,9 +170,45 @@ final class SelectionTranslationTests: XCTestCase {
             }
             throw SelectionIssue.changed
         }
+        func waitForText(_ expected: String) async throws {
+            for _ in 0..<20 {
+                if (try? String(contentsOf: dir.appending(path: "text"), encoding: .utf8)) == expected { return }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertEqual(try? String(contentsOf: dir.appending(path: "text"), encoding: .utf8), expected)
+        }
+
         try await stage("ordinary")
-        let result = try await Task.detached { try SelectedTextReader.read(pid: pid) }.value
-        XCTAssertEqual(result, "The library opens on Friday.")
+        let selected = try await Task.detached { try SelectedTextReader.selection(pid: pid) }.value
+        XCTAssertEqual(selected.text, "The library opens on Friday.")
+        XCTAssertTrue(selected.editable)
+        let replaceDest = InputDestination(pid: pid, bundle: "app.patter.qa.selection", appName: "Fixture",
+                                           mode: .replaceSelection(source: selected.text, axSelection: selected.text),
+                                           element: selected.element)
+        try await SelectionAccess.apply(replaceDest, translation: "图书馆周五开放。")
+        try await waitForText("Outside before. 图书馆周五开放。 Outside after.")
+
+        // Deselecting text after capturing a selection must refuse replacement instead of inserting a duplicate.
+        try await stage("cursor")
+        do {
+            try await SelectionAccess.apply(replaceDest, translation: "Should not insert")
+            XCTFail("Expected SelectionIssue.changed when selection was cleared")
+        } catch SelectionIssue.changed {}
+
+        let cursorFocus = try await Task.detached { try SelectedTextReader.focusedInput(pid: pid) }.value
+        XCTAssertTrue(cursorFocus.editable)
+        let insertDest = InputDestination(pid: pid, bundle: "app.patter.qa.selection", appName: "Fixture",
+                                          mode: .insertAtCursor, element: cursorFocus.element)
+        try await SelectionAccess.apply(insertDest, translation: "Inserted phrase. ")
+        try await waitForText("Outside before. Inserted phrase. The library opens on Friday. Outside after.")
+
+        try await stage("readonly")
+        let readOnlySelection = try await Task.detached { try SelectedTextReader.selection(pid: pid) }.value
+        XCTAssertEqual(readOnlySelection.text, "The library opens on Friday.")
+        XCTAssertFalse(readOnlySelection.editable)
+        let readOnlyFocus = try await Task.detached { try SelectedTextReader.focusedInput(pid: pid) }.value
+        XCTAssertFalse(readOnlyFocus.editable)
+
         try await stage("secure")
         do {
             _ = try await Task.detached { try SelectedTextReader.read(pid: pid) }.value

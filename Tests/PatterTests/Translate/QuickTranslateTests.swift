@@ -104,6 +104,61 @@ final class QuickTranslateTests: XCTestCase {
         XCTAssertNotNil(model.issue)
     }
 
+    func testEditableDestinationSupportsOneClickReplaceAndInsert() async throws {
+        var applied: [(InputDestination.Mode, String)] = []
+        var shouldFail = false
+        let model = QuickTranslator(
+            translate: { text, _, _, _, _ in text.uppercased() },
+            applyInput: { destination, text, _ in
+                if shouldFail { throw SelectionIssue.readOnly }
+                applied.append((destination.mode, text))
+            }
+        )
+
+        // Read-only selection has no destination and cannot insert.
+        model.show("bonjour", origin: .selection("Safari"), destination: nil)
+        try await wait { model.output == "BONJOUR" && !model.busy }
+        let readOnlyAttempt = await model.applyDestination()
+        XCTAssertFalse(readOnlyAttempt)
+        XCTAssertTrue(applied.isEmpty)
+
+        // Editable selection (e.g. from Services "Translate with Patter" or ⌃⌥T in an input box) supports one-click replace.
+        let editable = InputDestination(pid: 42, bundle: "com.apple.Notes", appName: "Notes",
+                                        mode: .replaceSelection(source: "bonjour", axSelection: "bonjour"), element: nil)
+        model.show("bonjour", origin: .selection("Notes"), app: "com.apple.Notes", destination: editable)
+        try await wait { model.output == "BONJOUR" && !model.busy }
+        XCTAssertEqual(model.destination?.replacesSelection, true)
+        let replaced = await model.applyDestination()
+        XCTAssertTrue(replaced)
+        XCTAssertEqual(applied.count, 1)
+        XCTAssertEqual(applied.first?.0, .replaceSelection(source: "bonjour", axSelection: "bonjour"))
+        XCTAssertEqual(applied.first?.1, "BONJOUR")
+        // After replacing once (e.g. when pinned), subsequent inputs insert at the cursor.
+        XCTAssertEqual(model.destination?.mode, .insertAtCursor)
+
+        // Editing text in the popup preserves the editable destination as cursor-insertion and blocks stale output while debouncing.
+        model.show("salut", origin: .selection("Notes"), app: "com.apple.Notes",
+                   destination: InputDestination(pid: 42, bundle: "com.apple.Notes", appName: "Notes",
+                                                 mode: .replaceSelection(source: "salut", axSelection: "salut"), element: nil))
+        try await wait { model.output == "SALUT" && !model.busy }
+        model.input = "bonsoir"; model.edited()
+        XCTAssertTrue(model.pending)
+        XCTAssertEqual(model.destination?.mode, .insertAtCursor)
+        let staleAttempt = await model.applyDestination()
+        XCTAssertFalse(staleAttempt, "must not insert stale translation while edit debounce is pending")
+        try await wait { model.output == "BONSOIR" && !model.busy && !model.pending }
+        let inserted = await model.applyDestination()
+        XCTAssertTrue(inserted)
+        XCTAssertEqual(applied.last?.0, .insertAtCursor)
+        XCTAssertEqual(applied.last?.1, "BONSOIR")
+
+        // Underlying error is surfaced to the user without clearing the translation.
+        shouldFail = true
+        let failed = await model.applyDestination()
+        XCTAssertFalse(failed)
+        XCTAssertEqual(model.issue, SelectionIssue.readOnly.localizedDescription)
+    }
+
     func testTheWindowStaysOnScreenAndClearOfTheSelection() {
         let area = CGRect(x: 0, y: 0, width: 1400, height: 900), card = CGSize(width: 460, height: 150)
         let below = QuickTranslateWindow.corner(for: card, near: CGRect(x: 300, y: 600, width: 80, height: 20), in: area)

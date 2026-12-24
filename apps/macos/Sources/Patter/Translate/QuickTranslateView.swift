@@ -163,13 +163,17 @@ struct QuickTranslateView: View {
                 }
                 if let origin { Text(origin).font(.caption).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1) }
                 Spacer(minLength: 8)
-                let unready = model.output.isEmpty || model.busy
+                let unready = model.output.isEmpty || model.busy || model.pending
                 CopyButton(value: model.output).keyboardShortcut("c", modifiers: [.command, .shift]).disabled(unready)
                     .help(l("Copy the translation (⇧⌘C)", "复制译文（⇧⌘C）"))
-                if let window, model.replacement != nil {
-                    Button(l("Replace", "替换原文"), action: window.replace).buttonStyle(.borderedProminent)
+                if let window, let destination = model.destination {
+                    let replacing = destination.replacesSelection
+                    Button(replacing ? l("Replace", "替换原文") : l("Insert", "一键输入"), action: window.replace)
+                        .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.return, modifiers: .command).disabled(unready)
-                        .help(l("Put the translation in place of the selected text (⌘↩)", "用译文替换选中的文字（⌘↩）"))
+                        .help(replacing
+                              ? l("Put the translation in place of the selected text (⌘↩)", "用译文替换选中的文字（⌘↩）")
+                              : l("Insert the translation into \(destination.appName) (⌘↩)", "将译文一键输入到 \(destination.appName)（⌘↩）"))
                 }
             }
         }
@@ -178,7 +182,7 @@ struct QuickTranslateView: View {
         switch model.origin {
         case .clipboard: l("From the clipboard", "来自剪贴板")
         case .selection(let app): l("From \(app)", "来自 \(app)")
-        case .typed: nil
+        case .typed: model.destination.map { l("To \($0.appName)", "输入至 \($0.appName)") }
         }
     }
     private var accessibilityButton: some View {
@@ -261,17 +265,25 @@ final class QuickTranslateWindow: NSObject, NSWindowDelegate {
     static let cardWidth: CGFloat = 460
 
     private let model: QuickTranslator
+    private let excluded: () -> Set<String>
     private let onConnections: () -> Void
+    var onBecomeKeyWhilePinned: (() -> Void)?
     private var panel: Panel?
+    private var showing = false
     /// The card's top left corner, which stays put while the card grows. Above a selection
     /// the bottom stays put instead, so a long translation doesn't cover the original.
     private var top: NSPoint?
     private var bottom: CGFloat?
     private var pinned: Bool { UserDefaults.standard.bool(forKey: QuickTranslateView.Window.pinnedKey) }
 
-    init(model: QuickTranslator, onConnections: @escaping () -> Void) { self.model = model; self.onConnections = onConnections }
+    init(model: QuickTranslator, excluded: @escaping () -> Set<String> = { [] }, onConnections: @escaping () -> Void) {
+        self.model = model
+        self.excluded = excluded
+        self.onConnections = onConnections
+    }
 
     var isVisible: Bool { panel?.isVisible == true }
+    var isKeyWindow: Bool { panel?.isKeyWindow == true }
 
     static func makeContent(model: QuickTranslator, window: QuickTranslateView.Window, onConnections: @escaping () -> Void) -> some View {
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -297,7 +309,9 @@ final class QuickTranslateWindow: NSObject, NSWindowDelegate {
             bottom = bounds.flatMap { corner.y > $0.maxY ? corner.y - card.height : nil }
             place(panel, at: corner)
         }
+        showing = true
         panel.makeKeyAndOrderFront(nil)
+        showing = false
         // Text that arrived by itself is for reading, so don't select it.
         if model.origin == .typed { model.requestFocus() } else { panel.makeFirstResponder(nil) }
     }
@@ -346,10 +360,14 @@ final class QuickTranslateWindow: NSObject, NSWindowDelegate {
     private func replace() {
         // The source app must have keyboard focus again before it can take a paste.
         panel?.orderOut(nil)
+        let blocked = excluded()
         Task {
-            guard await model.replaceSelection() else { panel?.makeKeyAndOrderFront(nil); return }
+            guard await model.applyDestination(excluded: blocked) else { panel?.makeKeyAndOrderFront(nil); return }
             if pinned { panel?.orderFrontRegardless() } else { model.clear() }
         }
+    }
+    func windowDidBecomeKey(_ notification: Notification) {
+        if !showing, pinned { onBecomeKeyWhilePinned?() }
     }
     func windowDidResize(_ notification: Notification) {
         guard let top, let panel, panel.isVisible else { return }
