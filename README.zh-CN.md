@@ -10,7 +10,7 @@
 [![Stack](https://img.shields.io/badge/Swift%206.3%20%2B%20Rust%20%2B%20MLX-1F2937?style=flat-square)](#架构概览)
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-2563EB?style=flat-square)](LICENSE)
 
-[English](README.md) · **简体中文**
+[English](README.md) · **简体中文** · [下载 Mac 版](https://github.com/backrunner/patter/releases/latest)
 
 <br />
 
@@ -87,11 +87,20 @@ Patter 是一款基于 **Swift**、**Rust** 与 **MLX** 打造的 Apple Silicon 
 
 ### 环境要求
 
-- **Apple Silicon Mac**，系统版本 **macOS 14.2 及以上**
-- **Rust** 工具链（`cargo`、`rustc`）
-- 支持 **Swift 6.3 及以上** 的 **Xcode**，并安装 **Metal Toolchain** 组件
+Patter 需要搭载 **Apple Silicon** 的 Mac，系统版本为 **macOS 14.2 及以上**。
+
+### 安装 Patter
+
+1. 在[最新正式版](https://github.com/backrunner/patter/releases/latest)页面下载文件名以 `arm64.dmg` 结尾的安装包。
+2. 打开磁盘映像，将 **Patter** 拖入「应用程序」文件夹。从该目录启动即可启用[自动更新](docs/auto-updates.md)。
+3. 打开「设置 → 模型」下载翻译模型。使用实时字幕还需要下载听写模型。
 
 ### 从源码构建与运行
+
+从源码构建还需要以下工具。
+
+- **Rust** 工具链（`cargo`、`rustc`）
+- 支持 **Swift 6.3 及以上** 的 **Xcode**，并安装 **Metal Toolchain** 组件
 
 首次构建会自动下载已锁定版本的 Rust 与 SwiftPM 依赖，并打包生成包含 MLX worker、Rust 推理主机、Chrome 扩展与矢量图标的 macOS 应用包：
 

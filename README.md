@@ -10,7 +10,7 @@
 [![Stack](https://img.shields.io/badge/Swift%206.3%20%2B%20Rust%20%2B%20MLX-1F2937?style=flat-square)](#architecture)
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-2563EB?style=flat-square)](LICENSE)
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md) · [Download for Mac](https://github.com/backrunner/patter/releases/latest)
 
 <br />
 
@@ -87,11 +87,20 @@ Patter is a native macOS menu bar application built with **Swift**, **Rust**, an
 
 ### Requirements
 
-- **Mac with Apple Silicon** running **macOS 14.2+**
-- **Rust** toolchain (`cargo`, `rustc`)
-- **Xcode** with **Swift 6.3+** and the **Metal Toolchain** component installed
+Patter requires a **Mac with Apple Silicon** running **macOS 14.2 or later**.
+
+### Install Patter
+
+1. Download the `arm64.dmg` file from the [latest stable release](https://github.com/backrunner/patter/releases/latest).
+2. Open the disk image and drag **Patter** into **Applications**. Launch it from there to enable [automatic updates](docs/auto-updates.md).
+3. Open **Settings → Models** to download a translation model. For live captions, download a transcription model too.
 
 ### Build & Run
+
+Building from source also requires the following tools.
+
+- **Rust** toolchain (`cargo`, `rustc`)
+- **Xcode** with **Swift 6.3+** and the **Metal Toolchain** component installed
 
 The first build downloads pinned Rust and SwiftPM dependencies and packages the macOS app bundle together with the MLX worker, Rust inference host, Chrome extension, and vector-rendered app icons:
 
