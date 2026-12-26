@@ -667,8 +667,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     func windowDidResignKey(_ notification: Notification) {
         if notification.object as? NSWindow === window { refreshVisibleCatalog(nil) }
     }
+    func windowWillClose(_ notification: Notification) {
+        if notification.object as? NSWindow === window { state.quickTranslator.cancelVoice(from: .page) }
+    }
+    func windowWillMiniaturize(_ notification: Notification) {
+        if notification.object as? NSWindow === window { state.quickTranslator.cancelVoice(from: .page) }
+    }
+    func applicationDidHide(_ notification: Notification) { state.quickTranslator.cancelVoice() }
 
     func applicationWillTerminate(_ notification: Notification) {
+        state.quickTranslator.cancelVoice()
         state.updater.shutdown()
         state.inferenceHost.stop()
         BrowserIntegration.stopSessions()

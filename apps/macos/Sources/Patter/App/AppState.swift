@@ -1,5 +1,6 @@
 import AppKit
 import CaptureKit
+import Combine
 import PatterLanguageKit
 import SwiftUI
 
@@ -62,6 +63,7 @@ final class AppState: ObservableObject {
     let screenTranslation = ScreenTranslation()
     let documentTranslation = DocumentTranslation()
     let quickTranslator = QuickTranslator()
+    private var voiceSettingsObserver: AnyCancellable?
     let archive: TranscriptArchive
     private let saveTranscripts: () -> Bool
     private var archiveSession = UUID()
@@ -189,6 +191,10 @@ final class AppState: ObservableObject {
         self.clock = clock
         self.transcriptLimit = max(1, transcriptLimit)
         self.saveTranscripts = saveTranscripts
+        voiceSettingsObserver = self.library.$ready.combineLatest($remoteConfiguration)
+            .map { VoiceInput.Settings(localReady: $0.contains("asr"), configuration: $1) }
+            .removeDuplicates()
+            .sink { [weak quickTranslator] in quickTranslator?.voiceSettings = $0 }
         pipeline.onEvent = { [weak self] event in self?.receive(event) }
         self.library.onUse = { [weak self] kind in
             guard let self, self.remoteConfiguration.device(for: kind) != nil else { return }

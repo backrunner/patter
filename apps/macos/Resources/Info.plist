@@ -23,7 +23,7 @@
 <key>LSItemContentTypes</key><array><string>public.audio</string></array>
 </dict></array>
 <key>NSAudioCaptureUsageDescription</key><string>Patter captures the audio processes you select to generate local captions.</string>
-<key>NSMicrophoneUsageDescription</key><string>Patter captures audio from the microphones and input devices you select to generate live captions.</string>
+<key>NSMicrophoneUsageDescription</key><string>Patter uses the default microphone for voice input in Translate and the inputs you select for live captions.</string>
 <key>NSServices</key><array>
 <dict>
 <key>NSMenuItem</key><dict><key>default</key><string>Translate with Patter</string></dict>

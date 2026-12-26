@@ -18,6 +18,7 @@ struct QuickTranslateView: View {
     @AppStorage(TranslationDirection.secondKey) private var second = ""
     @AppStorage(Window.pinnedKey) private var pinned = false
     @FocusState private var focused: Bool
+    private var surface: QuickTranslator.VoiceSurface { window == nil ? .page : .window }
 
     /// The empty floating window is just a place to type. It grows once there is something to show.
     private var expanded: Bool {
@@ -27,12 +28,33 @@ struct QuickTranslateView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
-            TextField("", text: $model.input, prompt: Text(l("Type or paste text", "输入或粘贴文字")), axis: .vertical)
-                .labelsHidden().multilineTextAlignment(.leading).textFieldStyle(.plain).font(.title3)
-                .lineLimit(1...(model.origin == .typed ? 8 : 4)).focused($focused)
-                .onChange(of: model.input) { _, _ in model.edited() }
-                .onSubmit { model.refresh() }
-                .accessibilityLabel(l("Text to translate", "要翻译的文字"))
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                TextField("", text: $model.input, prompt: Text(l("Type or paste text", "输入或粘贴文字")), axis: .vertical)
+                    .labelsHidden().multilineTextAlignment(.leading).textFieldStyle(.plain).font(.title3)
+                    .lineLimit(1...(model.origin == .typed ? 8 : 4)).focused($focused)
+                    .onChange(of: model.input) { _, _ in model.edited() }
+                    .onSubmit { model.refresh() }
+                    .accessibilityLabel(l("Text to translate", "要翻译的文字"))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if model.voiceSettings.available { voiceControls }
+            }
+            if case let .failed(message, microphoneAccess) = model.voiceState {
+                Label(message, systemImage: "exclamationmark.triangle").font(.callout)
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if microphoneAccess {
+                    Button(l("Open Microphone Settings…", "打开麦克风设置…")) { SystemPrivacy.openMicrophone() }
+                }
+            }
+            if case let .confirm(profile, _) = model.voiceState {
+                HStack {
+                    let host = profile.baseURL.host ?? profile.name
+                    Text(l("Send audio to \(host) for transcription?", "将录音发送至 \(host) 听写？"))
+                        .font(.callout).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button(l("Cancel", "取消")) { model.cancelVoice() }.buttonStyle(.bordered)
+                    Button(l("Send", "发送")) { model.finishVoice() }.buttonStyle(.borderedProminent)
+                }
+            }
             if expanded {
                 Divider()
                 result
@@ -40,9 +62,46 @@ struct QuickTranslateView: View {
             }
         }
         .onAppear { focused = model.origin == .typed; model.refreshEngine() }
+        .onDisappear { model.cancelVoice(from: surface) }
         .onChange(of: model.focusRequests) { _, _ in focused = true }
         .onChange(of: primary) { _, _ in model.refresh() }
         .onChange(of: second) { _, _ in model.refresh() }
+    }
+
+    private var voiceControls: some View {
+        HStack(spacing: 2) {
+            switch model.voiceState {
+            case .idle, .failed:
+                let title = l("Voice input", "语音输入")
+                Button { model.startVoice(from: surface) } label: { Image(systemName: "mic").font(.title3) }
+                    .help(l("Record up to 30 seconds with the default microphone", "使用默认麦克风录音，最长 30 秒"))
+                    .accessibilityLabel(title)
+            case .recording(let start):
+                cancelVoiceButton
+                Text(start, style: .timer).monospacedDigit().foregroundStyle(.secondary)
+                let title = l("Stop recording", "结束录音")
+                Button { model.finishVoice() } label: {
+                    Image(systemName: "stop.circle.fill").font(.title2).foregroundStyle(.red)
+                }
+                .help(title).accessibilityLabel(title)
+            case .preparing, .transcribing:
+                ProgressView().controlSize(.small)
+                if case .preparing = model.voiceState {
+                    Text(l("Starting…", "正在启动…")).font(.callout)
+                } else {
+                    Text(l("Transcribing…", "正在听写…")).font(.callout)
+                }
+                cancelVoiceButton
+            case .confirm: EmptyView()
+            }
+        }
+        .buttonStyle(QuietButtonStyle()).foregroundStyle(.secondary)
+        .fixedSize().padding(.trailing, -6)
+    }
+    private var cancelVoiceButton: some View {
+        let cancel = l("Cancel voice input", "取消语音输入")
+        return Button { model.cancelVoice() } label: { Image(systemName: "xmark.circle") }
+            .help(cancel).accessibilityLabel(cancel)
     }
 
     // MARK: Languages
@@ -61,7 +120,7 @@ struct QuickTranslateView: View {
             } label: { languageLabel(sourceTitle, note: model.source.isEmpty && model.direction?.source != nil ? l("detected", "自动检测") : nil) }
             .accessibilityLabel(l("From", "源语言")).accessibilityValue(sourceTitle)
             Button { model.swap() } label: { Image(systemName: "arrow.left.arrow.right") }
-                .buttonStyle(QuietButtonStyle()).disabled(model.direction == nil)
+                .buttonStyle(QuietButtonStyle()).disabled(!model.canSwap)
                 .help(l("Swap languages", "交换语言")).accessibilityLabel(l("Swap languages", "交换语言"))
             Menu {
                 Picker(l("To", "目标语言"), selection: $model.target) {
@@ -72,7 +131,7 @@ struct QuickTranslateView: View {
                         Text(PatterLanguages.title(for: model.target)).tag(model.target)
                     }
                 }.pickerStyle(.inline).labelsHidden()
-            } label: { languageLabel(targetTitle) }
+            } label: { languageLabel(targetTitle, note: adjustedTarget ? l("auto", "自动") : nil) }
             .accessibilityLabel(l("To", "目标语言")).accessibilityValue(targetTitle)
             Spacer(minLength: 8)
             if let window {
@@ -103,8 +162,12 @@ struct QuickTranslateView: View {
             LanguageDetection.languageName($0.key) == LanguageDetection.languageName(source) }?.key ?? source)
     }
     private var targetTitle: String {
-        if !model.target.isEmpty { return PatterLanguages.title(for: model.target) }
-        return model.direction.map { PatterLanguages.title(for: $0.target) } ?? pairTitle
+        if let direction = model.direction { return PatterLanguages.title(for: direction.target) }
+        return model.target.isEmpty ? pairTitle : PatterLanguages.title(for: model.target)
+    }
+    private var adjustedTarget: Bool {
+        guard let direction = model.direction, !model.target.isEmpty else { return false }
+        return model.target != direction.target
     }
     private var pairTitle: String {
         PatterLanguages.title(for: primary) + " ⇄ " + PatterLanguages.title(for: TranslationDirection.second(for: primary))
@@ -163,7 +226,7 @@ struct QuickTranslateView: View {
                 }
                 if let origin { Text(origin).font(.caption).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1) }
                 Spacer(minLength: 8)
-                let unready = model.output.isEmpty || model.busy || model.pending
+                let unready = model.output.isEmpty || model.busy || model.pending || model.voiceActive
                 CopyButton(value: model.output).keyboardShortcut("c", modifiers: [.command, .shift]).disabled(unready)
                     .help(l("Copy the translation (⇧⌘C)", "复制译文（⇧⌘C）"))
                 if let window, let destination = model.destination {
@@ -379,7 +442,12 @@ final class QuickTranslateWindow: NSObject, NSWindowDelegate {
         let card = card(of: panel)
         top = NSPoint(x: card.minX, y: card.maxY); bottom = nil
     }
-    func windowDidResignKey(_ notification: Notification) { if !pinned { panel?.close() } }
+    func windowWillClose(_ notification: Notification) { model.cancelVoice(from: .window) }
+    func windowDidResignKey(_ notification: Notification) {
+        // The system microphone prompt temporarily takes focus from this panel.
+        if case .preparing = model.voiceState { return }
+        if !pinned { panel?.close() }
+    }
 }
 
 /// A shadow around `shape` and nothing under it, where it would darken the glass. The window's

@@ -30,7 +30,8 @@ Patter is a native macOS menu bar application built with **Swift**, **Rust**, an
 
 ## Key Features
 
-- **Quick Translate** — `⌃⌥D` opens a small window for a word or phrase. Text in your language goes to your second language, and everything else comes back, without choosing a direction. Click the pin to keep the window open while you work elsewhere.
+- **Quick Translate** — `⌃⌥D` opens a small window for a word or phrase. Click the pin to keep it open while you work elsewhere. If the input matches your chosen target, Patter switches to the other language for that text without changing your preference. Simplified and Traditional Chinese conversion still works.
+- **Voice input** — With a transcription model ready, click the microphone in Translate or Quick Translate. Speak for up to 30 seconds, then click stop to append the words and translate. Patter uses the default microphone and asks before sending audio to another device or online service.
 - **Selection, Clipboard & Rewrite** — `⌃⌥T` translates the text selected in any app, or the clipboard when nothing is selected. `⌃⌥E` replaces selected text in place, in native apps too. Both are also in the macOS **Services** menu.
 - **Immersive Webpage Translation** — Recognizes the page's language from its text, skips passages you can already read, and translates what is near the viewport first. Works on selected text and inside input fields as well.
 - **Usage** — Tokens by model or provider for any day, week, month or year. Only counts are stored, on this Mac.
@@ -94,7 +95,7 @@ Patter requires a **Mac with Apple Silicon** running **macOS 14.2 or later**.
 
 1. Download the `arm64.dmg` file from the [latest stable release](https://github.com/backrunner/patter/releases/latest).
 2. Open the disk image and drag **Patter** into **Applications**. Launch it from there to enable [automatic updates](docs/auto-updates.md).
-3. Open **Settings → Models** to download a translation model. For live captions, download a transcription model too.
+3. Open **Settings → Models** to download a translation model. For voice input or live captions, download a transcription model too.
 
 ### Build & Run
 

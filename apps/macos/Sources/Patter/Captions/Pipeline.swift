@@ -138,11 +138,7 @@ private final class InputTrack {
     let file: FileFeed?
     let speakerChannel: Int?
     var eof: Date?
-    private var converter: AVAudioConverter?
-    private var resampleInput: AVAudioPCMBuffer?
-    private var resampleOutput: AVAudioPCMBuffer?
-    private var outputStart: UInt64 = 0
-    private var expectedInput: UInt64?
+    let resampler = InputResampler()
     var reportedLoss: UInt64 = 0
     var lastDraftAt: UInt64?
     private(set) var speakerScope = UUID().uuidString
@@ -181,10 +177,23 @@ private final class InputTrack {
         self.epoch = epoch
         speakerScope = UUID().uuidString
         earliestHostTime = AudioGetCurrentHostTime()
-        converter?.reset()
-        expectedInput = nil
+        resampler.reset()
         reportedLoss = 0
         lastDraftAt = nil
+    }
+}
+
+/// Converts one input stream to the mono 16 kHz format used by speech recognition.
+final class InputResampler {
+    private var converter: AVAudioConverter?
+    private var resampleInput: AVAudioPCMBuffer?
+    private var resampleOutput: AVAudioPCMBuffer?
+    private var outputStart: UInt64 = 0
+    private var expectedInput: UInt64?
+
+    func reset() {
+        converter?.reset()
+        expectedInput = nil
     }
 
     func resample(_ chunk: CapturedPCM) throws -> (UInt64, [Float]) {
@@ -612,7 +621,7 @@ final class LivePipeline {
                     }
                     // HAL may still hold audio captured before the route changed.
                     guard chunk.hostTime >= track.earliestHostTime else { continue }
-                    let (start, pcm) = try track.resample(chunk)
+                    let (start, pcm) = try track.resampler.resample(chunk)
                     track.musicFilter?.feed(pcm)
                     let time = AudioConvertHostTimeToNanos(chunk.hostTime)
                     guard pcm.withUnsafeBufferPointer({

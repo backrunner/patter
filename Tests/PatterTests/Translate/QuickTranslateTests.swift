@@ -16,6 +16,71 @@ final class QuickTranslateTests: XCTestCase {
         XCTAssertEqual(TranslationDirection.defaultSecond(for: "zh-Hans"), "English")
     }
 
+    func testFixedTargetOnlyChangesForMatchingInput() async throws {
+        let defaults = UserDefaults.standard
+        let keys = ["screenTargetLanguage", TranslationDirection.secondKey, "quickSource", "quickTarget"]
+        let saved = keys.map { defaults.object(forKey: $0) }
+        defer { for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) } }
+        defaults.set("zh-Hans", forKey: keys[0])
+        defaults.set("Japanese", forKey: keys[1])
+        let model = QuickTranslator { _, target, _, _, _ in target }
+        model.source = ""
+        model.target = "zh-Hans"
+        model.show("图书馆周五开放，欢迎大家来借书。", origin: .typed)
+        try await wait { model.output == "Japanese" }
+        XCTAssertEqual(model.direction?.target, "Japanese")
+        XCTAssertEqual(defaults.string(forKey: "quickTarget"), "zh-Hans")
+        model.input = "The library opens on Friday for every reader."
+        model.edited()
+        try await wait { model.output == "zh-Hans" }
+        XCTAssertEqual(model.resolved("圖書館週五開放，歡迎大家來借書。").target, "zh-Hans")
+        XCTAssertEqual(model.resolved("图书馆开放了。The library is open.").target, "zh-Hans")
+        XCTAssertEqual(model.resolved("12345").target, "zh-Hans")
+
+        model.target = "English"
+        try await wait { !model.pending && !model.busy }
+        XCTAssertEqual(model.resolved(model.input).target, "zh-Hans")
+        XCTAssertEqual(model.resolved("Hello world!").target, "zh-Hans")
+        XCTAssertEqual(model.resolved("I am fine.").target, "zh-Hans")
+        XCTAssertEqual(model.resolved("I love you").target, "zh-Hans")
+        XCTAssertEqual(model.resolved("Bonjour tout le monde.").target, "English")
+        XCTAssertEqual(model.resolved("图书馆开放了。").target, "English")
+        model.source = "en-US"
+        XCTAssertEqual(model.resolved("OK").target, "zh-Hans")
+        model.source = "Chinese"
+        model.target = "zh-Hans"
+        XCTAssertEqual(model.resolved("欢迎").target, "Japanese")
+        XCTAssertEqual(model.resolved("歡迎").target, "zh-Hans")
+        model.clear()
+    }
+
+    func testOldPartialsAndSwapCannotReplaceANewerTranslation() async throws {
+        let defaults = UserDefaults.standard
+        let saved = defaults.object(forKey: "quickTarget"), source = defaults.object(forKey: "quickSource")
+        defer { defaults.set(saved, forKey: "quickTarget"); defaults.set(source, forKey: "quickSource") }
+        var partials = [(String) -> Void]()
+        let model = QuickTranslator { _, target, _, _, partial in
+            partials.append(partial)
+            if partials.count > 1 { try await Task.sleep(for: .seconds(5)) }
+            return target
+        }
+        defer { model.clear() }
+        model.source = ""
+        model.target = "Japanese"
+        model.show("The library opens on Friday.", origin: .typed)
+        try await wait { model.output == "Japanese" }
+        model.target = "French"
+        try await wait { partials.count == 2 }
+        guard partials.count == 2 else { return }
+        partials[1]("La bibliothèque")
+        try await wait { model.output == "La bibliothèque" }
+        partials[0]("古い訳")
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(model.output, "La bibliothèque")
+        model.swap()
+        XCTAssertEqual(model.input, "The library opens on Friday.")
+    }
+
     func testKeyCombinationsRoundTripAndNeedAModifier() throws {
         for action in ScreenShortcuts.Action.allCases {
             XCTAssertEqual(KeyCombination(stored: action.standard.stored), action.standard)

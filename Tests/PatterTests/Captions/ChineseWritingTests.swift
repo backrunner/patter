@@ -45,6 +45,9 @@ final class ChineseWritingTests: XCTestCase {
         XCTAssertEqual(screen, traditional)
         XCTAssertEqual(page, simplified)
         let unavailable = try RemoteEndpoint(RemoteProfile(name: "Offline", baseURL: RemoteProfile.address("http://127.0.0.1:1")), token: "")
+        let explicit = try await TextTranslationService.shared.translate(traditional, to: "zh-Hans", from: "Chinese",
+            snapshot: TextTranslationRoute(endpoint: unavailable, model: .selected))
+        XCTAssertEqual(explicit, simplified)
         let converted = try await unavailable.translate(simplified, to: "zh-Hant")
         XCTAssertEqual(converted, traditional)
     }

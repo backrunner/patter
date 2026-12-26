@@ -29,12 +29,14 @@ struct TranslationDirection: Equatable {
         return preferred ?? "Spanish"
     }
 
-    static func resolve(_ text: String, primary: String, second: String) -> Self {
+    static func resolve(_ text: String, primary: String, second: String,
+                        source: String? = nil, reported: String? = nil) -> Self {
         let sample = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2_000))
         let destination = TranslationTarget(primary)
-        let detected = LanguageDetection.dominantName(sample)
-        let names = LanguageDetection.names(in: sample, reported: nil)
-        if LanguageDetection.isPurelyLanguage(primary, detected: detected, text: sample, names: names) {
+        let detected = source ?? LanguageDetection.dominantName(sample) ?? reported
+        let matches = source.map { same($0, primary) } ?? LanguageDetection.isPurelyLanguage(
+            primary, detected: detected, text: sample, names: LanguageDetection.names(in: sample, reported: reported))
+        if matches {
             // Traditional text under a Simplified preference still has something to convert.
             if destination.script != nil, destination.display(sample) != sample { return .init(source: detected, target: primary) }
             return .init(source: detected ?? LanguageDetection.languageName(primary).capitalized, target: second)
@@ -42,7 +44,7 @@ struct TranslationDirection: Equatable {
         return .init(source: detected, target: primary)
     }
 
-    private static func same(_ a: String, _ b: String) -> Bool { LanguageDetection.languageName(a) == LanguageDetection.languageName(b) }
+    static func same(_ a: String, _ b: String) -> Bool { LanguageDetection.languageName(a) == LanguageDetection.languageName(b) }
 }
 
 /// What translates the text and where that happens, in words the interface can show.

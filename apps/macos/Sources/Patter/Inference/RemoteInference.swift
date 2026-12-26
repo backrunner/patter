@@ -367,7 +367,7 @@ actor TextTranslationService {
                    onPartial: ((String) -> Void)? = nil) async throws -> String {
         guard !text.isEmpty, !target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, target.count <= 64, !target.contains(where:\.isNewline), text.utf8.count <= 65_536 else { throw PatterError(l("Invalid text or target language.", "文本或目标语言无效。")) }
         try Task.checkCancellation()
-        if language == nil, let written = TranslationTarget(target).chineseOriginal(text) { return written }
+        if let written = TranslationTarget(target).chineseOriginal(text, language: language) { return written }
         let route = try snapshot ?? TextTranslationRoute.selected(source: source)
         // An endpoint limits its own parallel requests. The queue below only protects the local model.
         if let endpoint = route.endpoint {

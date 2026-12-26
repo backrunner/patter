@@ -279,6 +279,9 @@ enum SystemPrivacy {
     static func openScreenRecording() {
         open("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
     }
+    static func openMicrophone() {
+        open("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+    }
     static func openAccessibility() {
         open("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
     }
