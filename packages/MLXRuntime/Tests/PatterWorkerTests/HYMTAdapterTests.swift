@@ -41,6 +41,13 @@ final class HYMTAdapterTests: XCTestCase {
         XCTAssertFalse(LanguageDetection.isPurelyLanguage("zh-Hans", detected: nil, text: "好的。The train leaves at noon.", names: ["Chinese", "English"]))
         XCTAssertFalse(LanguageDetection.isPurelyLanguage("zh-Hans", detected: "English", text: "The train leaves at noon.", names: ["English"]))
         XCTAssertFalse(LanguageDetection.isPurelyLanguage("English", detected: "Chinese", text: "图书馆明天九点开门。", names: ["Chinese"]))
+
+        // Primary language detection identifies the matrix language on mixed text without loosening isPurelyLanguage.
+        let zhMixed = "使用 GitHub Actions 部署 React Native 应用到 App Store"
+        XCTAssertEqual(LanguageDetection.primaryLanguage(in: zhMixed), "Chinese")
+        XCTAssertFalse(LanguageDetection.isPurelyLanguage("zh-Hans", detected: nil, text: zhMixed, names: LanguageDetection.names(in: zhMixed, reported: nil)))
+        let hymtMixed = try? HYMTAdapter.promptPrefix(target: "English", source: LanguageDetection.primaryLanguage(in: zhMixed), variant: .v3)
+        XCTAssertEqual(hymtMixed?.hasPrefix("将以下文本翻译为英语"), true)
     }
 
     func testHybridOverlapTrackReconstructionAlignsSpeakersAndUsesCleanSolo() {

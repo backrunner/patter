@@ -16,6 +16,7 @@ struct QuickTranslateView: View {
     var onConnections: () -> Void = {}
     @AppStorage("screenTargetLanguage") private var primary = PatterLanguages.localTarget
     @AppStorage(TranslationDirection.secondKey) private var second = ""
+    @AppStorage(TranslationDirection.learnedKey) private var learned = ""
     @AppStorage(Window.pinnedKey) private var pinned = false
     @FocusState private var focused: Bool
     private var surface: QuickTranslator.VoiceSurface { window == nil ? .page : .window }
@@ -66,6 +67,7 @@ struct QuickTranslateView: View {
         .onChange(of: model.focusRequests) { _, _ in focused = true }
         .onChange(of: primary) { _, _ in model.refresh() }
         .onChange(of: second) { _, _ in model.refresh() }
+        .onChange(of: learned) { _, _ in if model.target.isEmpty { model.refresh() } }
     }
 
     private var voiceControls: some View {
@@ -170,7 +172,8 @@ struct QuickTranslateView: View {
         return model.target != direction.target
     }
     private var pairTitle: String {
-        PatterLanguages.title(for: primary) + " ⇄ " + PatterLanguages.title(for: TranslationDirection.second(for: primary))
+        _ = (second, learned)
+        return PatterLanguages.title(for: primary) + " ⇄ " + PatterLanguages.title(for: TranslationDirection.second(for: primary, model.defaults))
     }
 
     // MARK: Result
@@ -278,6 +281,7 @@ struct TranslateView: View {
     @ObservedObject private var conflicts = ShortcutConflicts.shared
     @AppStorage("screenTargetLanguage") private var primary = PatterLanguages.localTarget
     @AppStorage(TranslationDirection.secondKey) private var second = ""
+    @AppStorage(TranslationDirection.learnedKey) private var learned = ""
     @AppStorage(ScreenShortcuts.enabledKey) private var enabled = true
     @State private var keys: [ScreenShortcuts.Action: KeyCombination] = [:]
 
@@ -302,6 +306,7 @@ struct TranslateView: View {
                 LabeledContent {
                     Button(l("Change…", "更改…")) { state.page = .languages }
                 } label: {
+                    let _ = (second, learned)
                     SettingsLabel(title: PatterLanguages.title(for: primary) + " ⇄ " + PatterLanguages.title(for: TranslationDirection.second(for: primary)),
                                   detail: l("Patter picks the direction from the text.", "Patter 会根据文字自动选择翻译方向。"))
                 }
@@ -442,7 +447,7 @@ final class QuickTranslateWindow: NSObject, NSWindowDelegate {
         let card = card(of: panel)
         top = NSPoint(x: card.minX, y: card.maxY); bottom = nil
     }
-    func windowWillClose(_ notification: Notification) { model.cancelVoice(from: .window) }
+    func windowWillClose(_ notification: Notification) { model.windowClosed() }
     func windowDidResignKey(_ notification: Notification) {
         // The system microphone prompt temporarily takes focus from this panel.
         if case .preparing = model.voiceState { return }

@@ -286,7 +286,7 @@ final class TranslationEngine {
         written: Bool,
         maxTokens: Int
     ) throws -> BatchItem {
-        let effectiveSource = source ?? LanguageDetection.dominantName(chunk)
+        let effectiveSource = source ?? LanguageDetection.dominantName(chunk) ?? LanguageDetection.primaryLanguage(in: chunk)
         let cacheKey = ResultKey(
             modelKey: modelKey,
             target: target,

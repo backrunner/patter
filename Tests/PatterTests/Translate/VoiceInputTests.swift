@@ -35,6 +35,23 @@ private final class TestMicrophone: ProcessAudioInput {
 
 @MainActor
 final class VoiceInputTests: XCTestCase {
+    private var savedStandardLearned: Any?
+
+    override func setUp() {
+        super.setUp()
+        savedStandardLearned = UserDefaults.standard.object(forKey: TranslationDirection.learnedKey)
+        UserDefaults.standard.removeObject(forKey: TranslationDirection.learnedKey)
+    }
+
+    override func tearDown() {
+        if let savedStandardLearned {
+            UserDefaults.standard.set(savedStandardLearned, forKey: TranslationDirection.learnedKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: TranslationDirection.learnedKey)
+        }
+        savedStandardLearned = nil
+        super.tearDown()
+    }
     private func wait(_ condition: () -> Bool) async throws {
         for _ in 0..<200 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertTrue(condition())
@@ -233,7 +250,6 @@ extension RemoteInferenceTests {
             ("Tingting", "图书馆星期五开放。", "zh-Hans", "English", "图书馆", "library"),
         ]
         for (speaker, words, preferred, expected, original, translation) in cases {
-            defaults.set(preferred, forKey: keys[3])
             let samples = try speech(in: folder, voice: speaker, words: words)
             let mic = TestMicrophone(samples, rate: 16_000)
             let voice = mic.input { route, pcm in try await route.transcribe(pcm, setup: setup) }
@@ -241,6 +257,7 @@ extension RemoteInferenceTests {
                 try await TextTranslationService.shared.translate(text, to: target, from: language,
                     snapshot: TextTranslationRoute(endpoint: nil, model: setup))
             })
+            model.target = preferred
             model.voiceSettings = .init(localReady: true, configuration: .init())
             model.startVoice(from: .page)
             let deadline = ContinuousClock.now + .seconds(60)

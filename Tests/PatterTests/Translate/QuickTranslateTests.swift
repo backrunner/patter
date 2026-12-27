@@ -1,35 +1,122 @@
 import AppKit
 import Carbon
+import PatterLanguageKit
 import XCTest
 @testable import Patter
 
 @MainActor
 final class QuickTranslateTests: XCTestCase {
+    private var savedStandardLearned: Any?
+
+    override func setUp() {
+        super.setUp()
+        savedStandardLearned = UserDefaults.standard.object(forKey: TranslationDirection.learnedKey)
+        UserDefaults.standard.removeObject(forKey: TranslationDirection.learnedKey)
+    }
+
+    override func tearDown() {
+        if let savedStandardLearned {
+            UserDefaults.standard.set(savedStandardLearned, forKey: TranslationDirection.learnedKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: TranslationDirection.learnedKey)
+        }
+        savedStandardLearned = nil
+        super.tearDown()
+    }
     func testDirectionFollowsTheTwoLanguagesOfTheUser() {
-        func target(_ text: String, _ primary: String, _ second: String) -> String { TranslationDirection.resolve(text, primary: primary, second: second).target }
+        let suiteName = "patter.test.direction.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        func target(_ text: String, _ primary: String, _ second: String) -> String {
+            TranslationDirection.resolve(text, primary: primary, second: second, defaults: defaults).target
+        }
         XCTAssertEqual(target("The library opens on Friday for every reader.", "zh-Hans", "English"), "zh-Hans")
         XCTAssertEqual(target("图书馆周五开放，欢迎大家来借书。", "zh-Hans", "English"), "English")
         XCTAssertEqual(target("圖書館週五開放，歡迎大家來借書。", "zh-Hans", "English"), "zh-Hans", "the other written form is converted")
         XCTAssertEqual(target("図書館は金曜日に開きます。", "zh-Hans", "English"), "zh-Hans")
         XCTAssertEqual(target("The library opens on Friday for every reader.", "English", "Japanese"), "Japanese")
-        XCTAssertNotEqual(TranslationDirection.defaultSecond(for: "English"), "English")
-        XCTAssertEqual(TranslationDirection.defaultSecond(for: "zh-Hans"), "English")
+        XCTAssertNotEqual(TranslationDirection.defaultSecond(for: "English", defaults), "English")
+        XCTAssertEqual(TranslationDirection.defaultSecond(for: "zh-Hans", defaults), "English")
     }
 
-    func testFixedTargetOnlyChangesForMatchingInput() async throws {
-        let defaults = UserDefaults.standard
-        let keys = ["screenTargetLanguage", TranslationDirection.secondKey, "quickSource", "quickTarget"]
-        let saved = keys.map { defaults.object(forKey: $0) }
-        defer { for (key, value) in zip(keys, saved) { defaults.set(value, forKey: key) } }
-        defaults.set("zh-Hans", forKey: keys[0])
-        defaults.set("Japanese", forKey: keys[1])
-        let model = QuickTranslator { _, target, _, _, _ in target }
+    func testPrimaryLanguageAccuratelyResolvesMixedChineseEnglishAndNoise() {
+        let suiteName = "patter.test.mixed.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("zh-Hans", forKey: "screenTargetLanguage")
+
+        // Chinese matrix sentences embedding technical terms, acronyms, proper nouns, code, paths, and URLs:
+        let chineseDominant = [
+            "对于输入内容的语言识别，存在 Markdown 和 JSON 的时候我们会有错误判断",
+            "使用 GitHub Actions 部署 React Native 应用到 App Store",
+            "今天 PM 让我们把 iOS 和 macOS 端的 SDK API 文档更新成 PDF",
+            "帮我 check 一下这个 PR",
+            "我刚 push 了 commit 到 main branch",
+            "这个 bug 很难 debug，需要 fix 一下",
+            "运行 `swift test --filter QuickTranslateTests` 时在 /Volumes/BRData/projects/patter 报错了，详见 https://github.com/example/patter/issues/42",
+            "买了一件T恤，去A座开会，顺便测一下5G网速",
+            "Hello, 今天下午三点我们在三楼会议室讨论新版本方案。",
+        ]
+        for sentence in chineseDominant {
+            XCTAssertEqual(LanguageDetection.primaryLanguage(in: sentence), "Chinese", sentence)
+            let direction = TranslationDirection.resolve(
+                sentence,
+                primary: "zh-Hans",
+                second: TranslationDirection.second(for: "zh-Hans", defaults),
+                defaults: defaults
+            )
+            XCTAssertEqual(direction.target, "English", "Chinese-dominant mixed text should translate to English: \(sentence)")
+        }
+
+        // English matrix sentences embedding Chinese terms, names, or greetings:
+        let englishDominant = [
+            "Please ask 张三 to update the 接口文档 before Friday's release.",
+            "I pushed the 代码 to main",
+            "The word 你好 means hello in Chinese.",
+            "We decided to postpone the release until next Tuesday (下周二).",
+            "他说：The library will be open on Friday for every reader in town. 然后离开。",
+            "你好，could you send me the updated design document before tomorrow's meeting?",
+            "QuickTranslatorViewController",
+            "Application Services",
+        ]
+        for sentence in englishDominant {
+            XCTAssertEqual(LanguageDetection.primaryLanguage(in: sentence), "English", sentence)
+            let direction = TranslationDirection.resolve(
+                sentence,
+                primary: "zh-Hans",
+                second: TranslationDirection.second(for: "zh-Hans", defaults),
+                defaults: defaults
+            )
+            XCTAssertEqual(direction.target, "zh-Hans", "English-dominant mixed text should translate to zh-Hans: \(sentence)")
+        }
+
+        // Other multilingual & noise edge cases:
+        XCTAssertEqual(LanguageDetection.primaryLanguage(in: "明日の sprint review で GitHub Actions の設定を確認します"), "Japanese")
+        XCTAssertEqual(LanguageDetection.primaryLanguage(in: "東京大学医学部附属病院に行きました。"), "Japanese")
+        XCTAssertEqual(LanguageDetection.primaryLanguage(in: "今天天气很好ですね"), "Chinese")
+        XCTAssertEqual(LanguageDetection.primaryLanguage(in: "我们明天下午三点在会议室见，はい。"), "Chinese")
+        XCTAssertEqual(LanguageDetection.primaryLanguage(in: "내일 GitHub Actions 배포 일정을 확인해 주세요."), "Korean")
+        XCTAssertEqual(LanguageDetection.primaryLanguage(in: "Nous utilisons GitHub Actions et React Native pour déployer notre application."), "French")
+        XCTAssertEqual(LanguageDetection.primaryLanguage(in: "Hi! ¿Puedes enviarme el documento actualizado antes de la reunión de mañana?"), "Spanish")
+        XCTAssertNil(LanguageDetection.primaryLanguage(in: "12345"))
+        XCTAssertNil(LanguageDetection.primaryLanguage(in: "https://example.com/library"))
+        XCTAssertNil(LanguageDetection.primaryLanguage(in: "package.json"))
+    }
+
+    func testFixedTargetOnlyChangesForMatchingInputAndResetsAfterSession() async throws {
+        let suiteName = "patter.test.fixed.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("zh-Hans", forKey: "screenTargetLanguage")
+        defaults.set("Japanese", forKey: TranslationDirection.secondKey)
+        let model = QuickTranslator(defaults: defaults, translate: { _, target, _, _, _ in target })
         model.source = ""
         model.target = "zh-Hans"
         model.show("图书馆周五开放，欢迎大家来借书。", origin: .typed)
         try await wait { model.output == "Japanese" }
         XCTAssertEqual(model.direction?.target, "Japanese")
-        XCTAssertEqual(defaults.string(forKey: "quickTarget"), "zh-Hans")
+        XCTAssertNil(defaults.string(forKey: "quickTarget"), "manual target is transient and not pinned permanently")
         model.input = "The library opens on Friday for every reader."
         model.edited()
         try await wait { model.output == "zh-Hans" }
@@ -43,15 +130,117 @@ final class QuickTranslateTests: XCTestCase {
         XCTAssertEqual(model.resolved("Hello world!").target, "zh-Hans")
         XCTAssertEqual(model.resolved("I am fine.").target, "zh-Hans")
         XCTAssertEqual(model.resolved("I love you").target, "zh-Hans")
+        XCTAssertEqual(model.resolved("Please check 接口文档 before Friday.").target, "zh-Hans")
         XCTAssertEqual(model.resolved("Bonjour tout le monde.").target, "English")
         XCTAssertEqual(model.resolved("图书馆开放了。").target, "English")
+        XCTAssertEqual(model.resolved("帮我 check 一下这个 PR").target, "English")
         model.source = "en-US"
         XCTAssertEqual(model.resolved("OK").target, "zh-Hans")
         model.source = "Chinese"
         model.target = "zh-Hans"
         XCTAssertEqual(model.resolved("欢迎").target, "Japanese")
         XCTAssertEqual(model.resolved("歡迎").target, "zh-Hans")
+
+        // Closing or clearing returns manual overrides back to Automatic.
+        model.windowClosed()
+        XCTAssertEqual(model.target, "")
+        XCTAssertEqual(model.source, "")
+
+        model.target = "French"
+        model.input = ""
+        model.edited()
+        XCTAssertEqual(model.target, "", "clearing input text back to empty resets manual target to Automatic")
         model.clear()
+    }
+
+    func testAdaptiveTargetLearningWithMisclickRevertDraftDedupAndDecay() async throws {
+        let suiteName = "patter.test.learning.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set("zh-Hans", forKey: "screenTargetLanguage")
+
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let model = QuickTranslator(
+            defaults: defaults,
+            translate: { text, target, _, _, _ in "\(text)->\(target)" },
+            clock: { now }
+        )
+
+        // Default target for Chinese input starts as English.
+        XCTAssertEqual(TranslationDirection.second(for: "zh-Hans", defaults, now: now), "English")
+        XCTAssertEqual(model.resolved("今天我们需要检查 API 接口").target, "English")
+
+        // 1st session: progressive typing of one draft + misclick French -> corrected to Japanese counts as 1 Japanese use.
+        model.target = "Japanese"
+        model.show("今天下午", origin: .typed)
+        try await wait { model.output == "今天下午->Japanese" && !model.busy }
+        model.input = "今天下午三点在会议室开会"
+        model.edited()
+        try await wait { model.output == "今天下午三点在会议室开会->Japanese" && !model.busy }
+        // Simulate accidental switch to French then back to Japanese on the exact same text:
+        model.target = "French"
+        try await wait { model.output == "今天下午三点在会议室开会->French" && !model.busy }
+        model.target = "Japanese"
+        try await wait { model.output == "今天下午三点在会议室开会->Japanese" && !model.busy }
+        model.windowClosed()
+        XCTAssertEqual(model.target, "")
+        XCTAssertEqual(TranslationDirection.second(for: "zh-Hans", defaults, now: now), "English", "1 manual use must not hijack default")
+
+        // 2nd distinct session: still below threshold (2.0 < 2.5).
+        model.target = "Japanese"
+        model.show("请查收更新后的设计文档", origin: .typed)
+        try await wait { model.output == "请查收更新后的设计文档->Japanese" && !model.busy }
+        // Swap back-translation must not count as a manual preference for Chinese/Japanese.
+        model.swap()
+        try await wait { !model.busy && !model.pending }
+        model.windowClosed()
+        XCTAssertEqual(TranslationDirection.second(for: "zh-Hans", defaults, now: now), "English", "2 manual uses stay on English")
+
+        // 3rd distinct session: crosses threshold (3.0 >= 2.5) -> Automatic mode learns Japanese!
+        model.target = "Japanese"
+        model.show("下周二我们准备发布新版本", origin: .typed)
+        try await wait { model.output == "下周二我们准备发布新版本->Japanese" && !model.busy }
+        model.windowClosed()
+        XCTAssertEqual(model.target, "")
+        XCTAssertEqual(TranslationDirection.second(for: "zh-Hans", defaults, now: now), "Japanese")
+
+        // Now in Automatic mode (target == ""), mixed Chinese+English automatically points to Japanese,
+        // while English input still translates back to zh-Hans!
+        model.show("帮我 review 一下这个 PR 的代码", origin: .selection("Xcode"))
+        try await wait { model.output == "帮我 review 一下这个 PR 的代码->Japanese" && !model.busy }
+        XCTAssertEqual(model.direction?.target, "Japanese")
+        XCTAssertEqual(
+            TranslationDirection.resolve(
+                "Please ask 张三 to review this pull request.",
+                primary: "zh-Hans",
+                second: TranslationDirection.second(for: "zh-Hans", defaults, now: now),
+                defaults: defaults,
+                now: now
+            ).target,
+            "zh-Hans"
+        )
+
+        // Exponential decay: 60 days later (~4.3 half-lives), 3 manual selections of Korean overtake decayed Japanese.
+        now = now.addingTimeInterval(60 * 86_400)
+        for phrase in ["第一条韩语测试消息", "第二条韩语测试消息", "第三条韩语测试消息"] {
+            model.target = "Korean"
+            model.show(phrase, origin: .typed)
+            try await wait { model.output == "\(phrase)->Korean" && !model.busy }
+            model.windowClosed()
+        }
+        XCTAssertEqual(TranslationDirection.second(for: "zh-Hans", defaults, now: now), "Korean")
+
+        // Per-source foreign learning: repeatedly manually translating Japanese -> English teaches that pair
+        // while keeping English -> zh-Hans and zh-Hans -> Korean independent.
+        for jaPhrase in ["図書館は金曜日に開きます。", "明日の十時に会議室で会いましょう。", "新しい設計書を確認してください。"] {
+            model.target = "English"
+            model.show(jaPhrase, origin: .selection("Safari"))
+            try await wait { model.output == "\(jaPhrase)->English" && !model.busy }
+            model.windowClosed()
+        }
+        XCTAssertEqual(model.resolved("来週の月曜日にリリースします。").target, "English")
+        XCTAssertEqual(model.resolved("The library opens on Friday.").target, "zh-Hans")
+        XCTAssertEqual(model.resolved("下周一发布新版本").target, "Korean")
     }
 
     func testOldPartialsAndSwapCannotReplaceANewerTranslation() async throws {

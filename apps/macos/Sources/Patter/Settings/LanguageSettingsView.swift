@@ -6,6 +6,7 @@ struct LanguageSettingsView: View {
     @ObservedObject var state: AppState
     @AppStorage("screenTargetLanguage") private var screenTarget = PatterLanguages.localTarget
     @AppStorage(TranslationDirection.secondKey) private var second = ""
+    @AppStorage(TranslationDirection.learnedKey) private var learned = ""
     @AppStorage("cohereLanguage") private var cohereLanguage = "auto"
     @AppStorage("cohereClean") private var cohereClean = false
     @AppStorage("cohereWordTimestamps") private var cohereWords = false
@@ -17,6 +18,7 @@ struct LanguageSettingsView: View {
             Section {
                 TranslationLanguagePicker(target: $screenTarget, allowOriginal: false)
                 Picker(selection: $second) {
+                    let _ = learned
                     Text(l("Automatic", "自动") + " · " + PatterLanguages.title(for: TranslationDirection.defaultSecond(for: screenTarget))).tag("")
                     Divider()
                     ForEach(PatterLanguages.targets.filter { LanguageDetection.languageName($0.key) != LanguageDetection.languageName(screenTarget) }, id: \.key) {
@@ -91,6 +93,7 @@ struct LanguageSettingsView: View {
             UnderstoodLanguagesSheet(selection: $understood)
         }
         .onChange(of: understood) { _, value in UserDefaults.standard.set(value, forKey: "understoodLanguages") }
+        .onChange(of: second) { _, _ in TranslationDirection.clearLearnedTargets(forSource: screenTarget) }
         .onChange(of: state.target) { _, newTarget in
             if newTarget.isEmpty || (!state.alternateTarget.isEmpty
                 && LanguageDetection.languageName(newTarget) == LanguageDetection.languageName(state.alternateTarget)) {

@@ -53,19 +53,19 @@ public enum LanguageDetection {
     private static let pureHanRunRegex = try! NSRegularExpression(pattern: #"\p{sc=Han}{4,}"#)
     private static let clauseSplitSet = CharacterSet(charactersIn: ",;:—–，；：、()[]（）「」『』")
 
-    private static let cyrillicLanguages: Set<String> = [
+    static let cyrillicLanguages: Set<String> = [
         "russian", "ukrainian", "bulgarian", "serbian", "belarusian", "macedonian",
         "kazakh", "kyrgyz", "mongolian", "tajik", "tatar", "bashkir",
         "cyrillic kazakh", "cyrillic mongolian",
     ]
-    private static let arabicLanguages: Set<String> = [
+    static let arabicLanguages: Set<String> = [
         "arabic", "persian", "urdu", "uyghur", "pashto", "sindhi",
         "central kurdish", "arabic kazakh",
     ]
-    private static let devanagariLanguages: Set<String> = [
+    static let devanagariLanguages: Set<String> = [
         "hindi", "marathi", "nepali", "sanskrit",
     ]
-    private static let nonLatinOnlyLanguages: Set<String> = [
+    static let nonLatinOnlyLanguages: Set<String> = [
         "chinese", "cantonese", "japanese", "korean",
         "russian", "ukrainian", "bulgarian", "belarusian", "macedonian",
         "arabic", "persian", "urdu", "uyghur", "pashto",
@@ -77,7 +77,7 @@ public enum LanguageDetection {
     ]
 
     @inline(__always)
-    private static func isUnicodeLetter(_ scalar: Unicode.Scalar) -> Bool {
+    static func isUnicodeLetter(_ scalar: Unicode.Scalar) -> Bool {
         switch scalar.properties.generalCategory {
         case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter:
             return true
@@ -87,7 +87,7 @@ public enum LanguageDetection {
     }
 
     @inline(__always)
-    private static func classifyScalar(_ scalar: Unicode.Scalar) -> ScriptFamily? {
+    static func classifyScalar(_ scalar: Unicode.Scalar) -> ScriptFamily? {
         let v = scalar.value
         if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) {
             return .latin
@@ -172,7 +172,7 @@ public enum LanguageDetection {
         return scan
     }
 
-    private static func localizedDisplayName(for hypothesis: NLLanguage) -> String? {
+    static func localizedDisplayName(for hypothesis: NLLanguage) -> String? {
         let raw = hypothesis.rawValue
         let code = Locale(identifier: raw).language.languageCode?.identifier ?? raw
         switch code {
@@ -189,7 +189,7 @@ public enum LanguageDetection {
 
     /// Sums NLLanguageRecognizer probabilities grouped by canonical display name so script/dialect
     /// splits (e.g. `zh-Hans` + `zh-Hant` -> `"Chinese"`, `nb` + `nn` -> `"Norwegian"`) are not penalized.
-    private static func groupedHypotheses(in text: String, maxCount: Int = 6) -> [(name: String, score: Double)] {
+    static func groupedHypotheses(in text: String, maxCount: Int = 6) -> [(name: String, score: Double)] {
         lock.withLock {
             recognizer.reset()
             recognizer.processString(text)
@@ -239,7 +239,7 @@ public enum LanguageDetection {
         sentenceRanges(in: text).map { String(text[$0]) }
     }
 
-    private static func matches(of regex: NSRegularExpression, in text: String) -> [String] {
+    static func matches(of regex: NSRegularExpression, in text: String) -> [String] {
         let ns = text as NSString
         let range = NSRange(location: 0, length: ns.length)
         return regex.matches(in: text, range: range).compactMap { match in

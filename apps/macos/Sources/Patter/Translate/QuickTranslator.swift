@@ -43,72 +43,101 @@ final class QuickTranslator: ObservableObject {
     @Published private(set) var destination: InputDestination?
     /// Counts how often the window asked for the cursor to be in the text field.
     @Published private(set) var focusRequests = 0
-    /// Empty means detect.
-    @Published var source = UserDefaults.standard.string(forKey: "quickSource") ?? "" {
-        didSet { UserDefaults.standard.set(source, forKey: "quickSource"); refresh() }
+    /// Empty means detect; transient for the current session.
+    @Published var source = "" {
+        didSet { if !suppressLanguageRefresh, oldValue != source { refresh() } }
     }
-    /// Empty means follow the user's two languages.
-    @Published var target = UserDefaults.standard.string(forKey: "quickTarget") ?? "" {
-        didSet { UserDefaults.standard.set(target, forKey: "quickTarget"); refresh() }
+    /// Empty means follow automatic/learned direction; transient for the current session.
+    @Published var target = "" {
+        didSet {
+            if !swapping, oldValue != target { targetChosenBySwap = false }
+            if !suppressLanguageRefresh, oldValue != target { refresh() }
+        }
     }
 
     static let characterLimit = 20_000
     private struct Key: Hashable { let text: String, source: String, target: String, engine: String }
+    private struct ManualRecord {
+        var text: String
+        let sourceKey: String
+        var target: String
+    }
     private var remembered: [Key: String] = [:]
     private var rememberedOrder: [Key] = []
+    private var lastManualRecord: ManualRecord?
+    private var suppressLanguageRefresh = false
+    private var swapping = false
+    private var targetChosenBySwap = false
     private var task: Task<Void, Never>?
     private var translationID = UUID()
     private var sourceApp: String?
     private var translated: String?
     private var speechLanguage: String?
+    let defaults: UserDefaults
+    let clock: () -> Date
     let translate: (String, String, String?, String?, @escaping (String) -> Void) async throws -> String
     let applyInput: (InputDestination, String, Set<String>) async throws -> Void
 
     init(voiceInput: VoiceInput = VoiceInput(),
+         defaults: UserDefaults = .standard,
          translate: @escaping (String, String, String?, String?, @escaping (String) -> Void) async throws -> String = { text, target, language, app, partial in
         try await TextTranslationService.shared.translate(text, to: target, source: app, from: language, onPartial: partial)
     }, applyInput: @escaping (InputDestination, String, Set<String>) async throws -> Void = { destination, text, excluded in
         try await SelectionAccess.apply(destination, translation: text, excluded: excluded)
-    }) {
+    }, clock: @escaping () -> Date = Date.init) {
         self.voiceInput = voiceInput
+        self.defaults = defaults
+        self.clock = clock
         self.translate = translate
         self.applyInput = applyInput
     }
 
     func resolved(_ text: String) -> TranslationDirection {
-        let primary = TranslationDirection.primary()
-        // A fixed target is a preference. Only divert this input, without changing the saved choice.
-        let preferred = target.isEmpty ? primary : target
-        let alternate = TranslationDirection.same(preferred, primary) ? TranslationDirection.second(for: primary) : primary
-        if source.isEmpty, let guess = shortLatinMatch(text, preferred: preferred, alternate: alternate) {
-            return .init(source: guess, target: alternate)
-        }
-        return TranslationDirection.resolve(text, primary: preferred, second: alternate,
-                                            source: source.isEmpty ? nil : source, reported: speechLanguage)
+        let primary = TranslationDirection.primary(defaults)
+        let second = TranslationDirection.second(for: primary, defaults, now: clock())
+        return TranslationDirection.resolve(
+            text,
+            primary: primary,
+            second: second,
+            preferredTarget: target.isEmpty ? nil : target,
+            source: source.isEmpty ? nil : source,
+            reported: speechLanguage,
+            defaults: defaults,
+            now: clock()
+        )
     }
 
-    // Short greetings often score below the threshold for continuous speech.
-    // Require support from the script or ASR and reject conflicting language evidence.
-    private func shortLatinMatch(_ text: String, preferred: String, alternate: String) -> String? {
-        guard text.count <= 24, text.filter(\.isLetter).count >= 4,
-              LanguageDetection.scriptFamilies(in: text) == [.latin] else { return nil }
-        if let speechLanguage {
-            guard TranslationDirection.same(speechLanguage, preferred) else { return nil }
-        } else if !LanguageDetection.hasUnaccountedScript(in: text, allowedLanguages: [alternate]) {
-            return nil
+    func resetManualLanguages(refreshing: Bool = false) {
+        lastManualRecord = nil
+        targetChosenBySwap = false
+        guard !source.isEmpty || !target.isEmpty else { return }
+        suppressLanguageRefresh = true
+        source = ""
+        target = ""
+        suppressLanguageRefresh = false
+        if refreshing {
+            refresh()
+        } else {
+            translated = nil
+            if !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                direction = resolved(input)
+            }
         }
-        let threshold = text.split(whereSeparator: \.isWhitespace).count <= 2 ? 0.1 : 0.55
-        guard let guess = LanguageDetection.dominantName(text, threshold: threshold),
-              TranslationDirection.same(guess, preferred),
-              LanguageDetection.names(in: text, reported: nil).allSatisfy({ TranslationDirection.same($0, preferred) })
-        else { return nil }
-        return guess
+    }
+
+    func windowClosed() {
+        cancelVoice(from: .window)
+        task?.cancel()
+        busy = false
+        pending = false
+        resetManualLanguages(refreshing: false)
     }
 
     func show(_ text: String, origin: Origin, app: String? = nil, destination: InputDestination? = nil) {
         cancelVoice()
         speechLanguage = nil
         task?.cancel()
+        lastManualRecord = nil
         self.origin = origin
         sourceApp = app ?? destination?.bundle
         self.destination = destination
@@ -138,6 +167,9 @@ final class QuickTranslator: ObservableObject {
     func edited() {
         guard input != translated else { return }
         markTyped()
+        if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            resetManualLanguages(refreshing: false)
+        }
         schedule(after: engine?.exposure == .thirdParty ? .milliseconds(800) : .milliseconds(300))
     }
     private func markTyped() {
@@ -155,12 +187,18 @@ final class QuickTranslator: ObservableObject {
         guard canSwap, let direction else { return }
         speechLanguage = nil
         let next = output.isEmpty ? input : output
-        let from = direction.target, to = direction.source ?? TranslationDirection.second(for: direction.target)
+        let from = direction.target, to = direction.source ?? TranslationDirection.second(for: direction.target, defaults, now: clock())
         task?.cancel()
-        // Both setters refresh. Only the last request survives, after the text is in place.
+        // Update both fields atomically and mark as swap so back-translation checks do not bias learned targets.
+        swapping = true
+        suppressLanguageRefresh = true
         input = next
         source = from
         target = PatterLanguages.targets.first { LanguageDetection.languageName($0.key) == LanguageDetection.languageName(to) }?.key ?? to
+        suppressLanguageRefresh = false
+        swapping = false
+        targetChosenBySwap = true
+        refresh()
     }
 
     func applyDestination(excluded: Set<String> = []) async -> Bool {
@@ -182,6 +220,7 @@ final class QuickTranslator: ObservableObject {
         task?.cancel()
         input = ""; output = ""; issue = nil; direction = nil; busy = false; pending = false
         destination = nil; origin = .typed; sourceApp = nil; translated = nil
+        resetManualLanguages(refreshing: false)
     }
 
     // MARK: Voice input
@@ -294,7 +333,12 @@ final class QuickTranslator: ObservableObject {
             issue = nil
             let key = Key(text: text, source: source, target: direction.target,
                           engine: [engine?.host, engine?.model].compactMap { $0 }.joined(separator: "|"))
-            if let saved = remembered[key] { output = saved; busy = false; return }
+            if let saved = remembered[key] {
+                output = saved
+                busy = false
+                recordManualUsageIfNeeded(text: text, direction: direction)
+                return
+            }
             busy = true
             do {
                 let result = try await translate(text, direction.target, source.isEmpty ? nil : source, sourceApp) { partial in
@@ -306,6 +350,9 @@ final class QuickTranslator: ObservableObject {
                 guard !Task.isCancelled else { return }
                 output = result
                 remember(result, key)
+                if !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    recordManualUsageIfNeeded(text: text, direction: direction)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 output = ""
@@ -317,5 +364,45 @@ final class QuickTranslator: ObservableObject {
     private func remember(_ value: String, _ key: Key) {
         if remembered.updateValue(value, forKey: key) == nil { rememberedOrder.append(key) }
         if rememberedOrder.count > 64 { remembered.removeValue(forKey: rememberedOrder.removeFirst()) }
+    }
+
+    private func recordManualUsageIfNeeded(text: String, direction: TranslationDirection) {
+        guard !target.isEmpty, !targetChosenBySwap else { return }
+        let manualTarget = TranslationDirection.canonicalTargetKey(target)
+        guard !manualTarget.isEmpty,
+              TranslationDirection.same(direction.target, manualTarget),
+              let detectedSource = direction.source,
+              !TranslationDirection.same(detectedSource, manualTarget) else { return }
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty else { return }
+        let sourceKey = LanguageDetection.languageName(detectedSource)
+        guard !sourceKey.isEmpty else { return }
+
+        if let prev = lastManualRecord, prev.sourceKey == sourceKey {
+            if prev.target == manualTarget,
+               trimmedText.hasPrefix(prev.text) || prev.text.hasPrefix(trimmedText) {
+                lastManualRecord?.text = trimmedText
+                return
+            }
+            if prev.target != manualTarget, prev.text == trimmedText {
+                TranslationDirection.recordManualTarget(
+                    manualTarget,
+                    forSource: detectedSource,
+                    reverting: prev.target,
+                    defaults: defaults,
+                    now: clock()
+                )
+                lastManualRecord = ManualRecord(text: trimmedText, sourceKey: sourceKey, target: manualTarget)
+                return
+            }
+        }
+
+        TranslationDirection.recordManualTarget(
+            manualTarget,
+            forSource: detectedSource,
+            defaults: defaults,
+            now: clock()
+        )
+        lastManualRecord = ManualRecord(text: trimmedText, sourceKey: sourceKey, target: manualTarget)
     }
 }
