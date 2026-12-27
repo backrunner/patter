@@ -2,21 +2,31 @@ import AppKit
 import Carbon
 import SwiftUI
 
-/// Every global shortcut, with a warning on each one that something else also uses.
+/// Every global and in-window shortcut, with a warning on each one that something else also uses.
 struct ShortcutSettingsView: View {
     @ObservedObject var conflicts: ShortcutConflicts
     @AppStorage(ScreenShortcuts.enabledKey) private var enabled = true
     @StateObject private var recorder = ShortcutRecorder()
     @State private var combinations: [ScreenShortcuts.Action: KeyCombination] = [:]
+    @State private var windowCombinations: [WindowShortcuts.Action: KeyCombination] = [:]
+    @State private var chromeShortcuts = BrowserShortcuts.synced()
+    @State private var browserEnabled = BrowserIntegration.enabled
     @State private var accessible = AXIsProcessTrusted()
+    @State private var layoutTick = 0
 
     @MainActor init(conflicts: ShortcutConflicts? = nil) { self.conflicts = conflicts ?? .shared }
 
-    private var clashing: [ScreenShortcuts.Action] { ScreenShortcuts.Action.allCases.filter { conflicts.found[$0] != nil } }
+    private var clashingCount: Int {
+        (enabled ? conflicts.found.count : 0) + conflicts.windowFound.count
+    }
+    private var hasCustomShortcuts: Bool {
+        ScreenShortcuts.Action.allCases.contains(where: \.isCustom) || WindowShortcuts.Action.allCases.contains(where: \.isCustom)
+    }
 
     var body: some View {
+        let _ = layoutTick
         Form {
-            if enabled, !clashing.isEmpty { warning }
+            if clashingCount > 0 { warning }
             Section {
                 Toggle(isOn: $enabled) {
                     SettingsLabel(title: l("Global shortcuts", "全局快捷键"),
@@ -43,41 +53,68 @@ struct ShortcutSettingsView: View {
                 }
             }
             .disabled(!enabled)
-            Section {
+            Section(l("Screen", "屏幕")) {
                 row(.region)
                 row(.display)
-            } header: { Text(l("Screen", "屏幕")) } footer: {
+            }
+            .disabled(!enabled)
+            Section {
+                ForEach(WindowShortcuts.Action.allCases) { windowRow($0) }
+            } header: {
+                Text(l("In Patter", "在 Patter 窗口中"))
+            } footer: {
                 VStack(alignment: .leading, spacing: 8) {
                     SettingsFooter(l("Click a shortcut, then press new keys. macOS doesn't share every app's shortcuts, so if another app also reacts, choose different keys here.",
                                      "点击快捷键后按下新的按键。macOS 不会提供所有应用的快捷键，如果按下后其他应用也有反应，请在此更换。"))
                     HStack {
                         Spacer()
-                        Button(l("Restore Defaults", "恢复默认设置")) { recorder.stop(); ScreenShortcuts.restoreDefaults() }
-                            .disabled(!ScreenShortcuts.Action.allCases.contains(where: \.isCustom))
+                        Button(l("Restore Defaults", "恢复默认设置")) {
+                            recorder.stop()
+                            ScreenShortcuts.restoreDefaults(notify: false)
+                            WindowShortcuts.restoreDefaults(notify: true)
+                        }
+                        .disabled(!hasCustomShortcuts)
                     }
                 }
             }
-            .disabled(!enabled)
-            if BrowserIntegration.enabled {
+            if browserEnabled {
                 Section(l("In Chrome", "在 Chrome 中")) {
-                    LabeledContent(l("Translate the page", "翻译网页")) { Text(verbatim: "⌥A").foregroundStyle(.secondary) }
-                    LabeledContent(l("Translate the selection", "翻译选中文字")) { Text(verbatim: "⌥S").foregroundStyle(.secondary) }
-                    LabeledContent(l("Replace the selection", "替换选中文字")) { Text(verbatim: "⌥D").foregroundStyle(.secondary) }
+                    ForEach(BrowserShortcuts.Command.allCases) { command in
+                        let text = chromeShortcuts?[command] ?? command.standard
+                        LabeledContent(command.title) {
+                            Text(text.isEmpty ? l("Not set", "未设置") : text)
+                                .foregroundStyle(text.isEmpty ? .tertiary : .secondary)
+                        }
+                    }
                     LabeledContent {
                         CopyButton(title: l("Copy Address", "复制地址"), value: "chrome://extensions/shortcuts")
                     } label: {
-                        SettingsLabel(title: l("Change these in Chrome", "在 Chrome 中更改"),
-                                      detail: l("Defaults are shown. Chrome manages its own shortcuts.", "此处为默认按键，实际按键由 Chrome 管理。"))
+                        SettingsLabel(
+                            title: l("Change these in Chrome", "在 Chrome 中更改"),
+                            detail: chromeShortcuts != nil
+                                ? l("Synced from Chrome. Chrome manages its own shortcuts.", "已从 Chrome 同步，实际按键由 Chrome 管理。")
+                                : l("Defaults are shown until Chrome connects. Chrome manages its own shortcuts.", "连接 Chrome 前显示默认按键，实际按键由 Chrome 管理。")
+                        )
                     }
                 }
             }
         }
         .formStyle(.grouped)
+        .background(RecorderWindowObserver(recorder: recorder).frame(width: 0, height: 0).accessibilityHidden(true))
         .onAppear(perform: reload)
         .onDisappear { recorder.stop() }
         .onReceive(NotificationCenter.default.publisher(for: ScreenShortcuts.didChange).receive(on: DispatchQueue.main)) { _ in reload() }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: BrowserIntegration.shortcutsNotification).receive(on: DispatchQueue.main)) { _ in
+            UserDefaults.standard.synchronize()
+            chromeShortcuts = BrowserShortcuts.synced()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in recorder.stop() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in accessible = AXIsProcessTrusted() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            accessible = AXIsProcessTrusted()
+            browserEnabled = BrowserIntegration.enabled
+            UserDefaults.standard.synchronize()
+            chromeShortcuts = BrowserShortcuts.synced()
+        }
     }
 
     private var warning: some View {
@@ -85,13 +122,13 @@ struct ShortcutSettingsView: View {
             HStack(spacing: 12) {
                 Image(systemName: "exclamationmark.triangle.fill").font(.title2).foregroundStyle(.orange).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(clashing.count == 1 ? l("1 shortcut is already in use", "1 个快捷键已被占用")
-                         : l("\(clashing.count) shortcuts are already in use", "\(clashing.count) 个快捷键已被占用")).fontWeight(.semibold)
+                    Text(clashingCount == 1 ? l("1 shortcut is already in use", "1 个快捷键已被占用")
+                         : l("\(clashingCount) shortcuts are already in use", "\(clashingCount) 个快捷键已被占用")).fontWeight(.semibold)
                     Text(l("Pressing them may do two things at once, or nothing in Patter.", "按下时可能同时触发两个操作，或 Patter 没有反应。"))
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
-                if clashing.count > 1 {
+                if clashingCount > 1 {
                     Button(l("Fix All", "全部更换")) { recorder.stop(); conflicts.resolveAll() }.buttonStyle(.borderedProminent)
                         .help(l("Give each one free keys", "为每个快捷键换成未占用的按键"))
                 }
@@ -101,25 +138,62 @@ struct ShortcutSettingsView: View {
     }
 
     private func row(_ action: ScreenShortcuts.Action) -> some View {
-        let recording = recorder.action == action
-        return VStack(alignment: .leading, spacing: 8) {
+        shortcutRow(
+            title: action.title,
+            detail: action.detail,
+            icon: action.icon,
+            current: combinations[action],
+            recording: recorder.action == action,
+            conflict: enabled ? conflicts.found[action] : nil,
+            suggestion: conflicts.detector.suggestion(for: action),
+            onRecord: { recorder.action == action ? recorder.stop() : recorder.start(action) },
+            onSave: { recorder.stop(); action.save($0) }
+        )
+    }
+
+    private func windowRow(_ action: WindowShortcuts.Action) -> some View {
+        shortcutRow(
+            title: action.title,
+            detail: action.detail,
+            icon: action.icon,
+            current: windowCombinations[action],
+            recording: recorder.windowAction == action,
+            conflict: conflicts.windowFound[action],
+            suggestion: conflicts.detector.suggestion(for: action, globalEnabled: enabled),
+            onRecord: { recorder.windowAction == action ? recorder.stop() : recorder.start(action) },
+            onSave: { recorder.stop(); action.save($0) }
+        )
+    }
+
+    private func shortcutRow(
+        title: String,
+        detail: String,
+        icon: String,
+        current: KeyCombination?,
+        recording: Bool,
+        conflict: ShortcutConflict?,
+        suggestion: KeyCombination?,
+        onRecord: @escaping () -> Void,
+        onSave: @escaping (KeyCombination?) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
             LabeledContent {
                 HStack(spacing: 6) {
-                    Button { recording ? recorder.stop() : recorder.start(action) } label: {
-                        Text(recording ? recorder.pending?.keys.title ?? l("Press keys…", "请按下按键…") : combinations[action]?.title ?? l("Add…", "添加…"))
+                    Button(action: onRecord) {
+                        Text(recording ? recorder.pending?.keys.title ?? l("Press keys…", "请按下按键…") : current?.title ?? l("Add…", "添加…"))
                             .foregroundStyle(recording ? AnyShapeStyle(.patterText) : AnyShapeStyle(.primary)).frame(minWidth: 84)
                     }
-                    .accessibilityLabel(l("Change shortcut", "更改快捷键") + " · " + action.title)
-                    .accessibilityValue(combinations[action]?.title ?? l("None", "无"))
-                    Button { recorder.stop(); action.save(nil) } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary) }
-                        .buttonStyle(.borderless).opacity(combinations[action] == nil || recording ? 0 : 1)
-                        .disabled(combinations[action] == nil || recording)
-                        .help(l("Remove shortcut", "移除快捷键")).accessibilityLabel(l("Remove shortcut", "移除快捷键") + " · " + action.title)
+                    .accessibilityLabel(l("Change shortcut", "更改快捷键") + " · " + title)
+                    .accessibilityValue(current?.title ?? l("None", "无"))
+                    Button { onSave(nil) } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary) }
+                        .buttonStyle(.borderless).opacity(current == nil || recording ? 0 : 1)
+                        .disabled(current == nil || recording)
+                        .help(l("Remove shortcut", "移除快捷键")).accessibilityLabel(l("Remove shortcut", "移除快捷键") + " · " + title)
                 }
-            } label: { SettingsLabel(title: action.title, detail: action.detail, icon: action.icon) }
+            } label: { SettingsLabel(title: title, detail: detail, icon: icon) }
             if recording, let pending = recorder.pending {
                 notice(pending.conflict.message) {
-                    if case .action = pending.conflict {
+                    if pending.conflict.isPatterAction {
                         Button(l("Move Here", "改用于此处")) { recorder.accept() }
                     } else {
                         Button(l("Use Anyway", "仍然使用")) { recorder.accept() }
@@ -130,10 +204,10 @@ struct ShortcutSettingsView: View {
                 Text(l("Press Delete to remove the shortcut or Escape to cancel. If nothing happens, another app is using those keys.",
                        "按 Delete 移除，按 Esc 取消。如果按下后没有反应，说明其他应用正在使用这组按键。"))
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).padding(.leading, 32)
-            } else if enabled, let conflict = conflicts.found[action] {
+            } else if let conflict {
                 notice(conflict.message) {
-                    if let keys = conflicts.detector.suggestion(for: action) {
-                        Button(l("Use \(keys.title)", "改用 \(keys.title)")) { recorder.stop(); action.save(keys) }
+                    if let keys = suggestion {
+                        Button(l("Use \(keys.title)", "改用 \(keys.title)")) { onSave(keys) }
                     }
                 }
             }
@@ -151,9 +225,45 @@ struct ShortcutSettingsView: View {
     }
 
     private func reload() {
-        combinations = conflicts.detector.assigned
+        let detector = conflicts.detector
+        combinations = detector.assigned
+        windowCombinations = detector.windowAssigned
+        browserEnabled = BrowserIntegration.enabled
+        chromeShortcuts = BrowserShortcuts.synced()
         accessible = AXIsProcessTrusted()
+        layoutTick &+= 1
     }
+}
+
+private struct RecorderWindowObserver: NSViewRepresentable {
+    final class Probe: NSView {
+        weak var recorder: ShortcutRecorder?
+        private var tokens: [NSObjectProtocol] = []
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            clearObservers()
+            recorder?.hostWindow = window
+            guard let window else { recorder?.stop(); return }
+            let center = NotificationCenter.default
+            for name in [NSWindow.didResignKeyNotification, NSWindow.willCloseNotification] {
+                tokens.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.recorder?.stop() }
+                })
+            }
+        }
+
+        private func clearObservers() {
+            for token in tokens { NotificationCenter.default.removeObserver(token) }
+            tokens.removeAll()
+        }
+
+        deinit { clearObservers() }
+    }
+
+    let recorder: ShortcutRecorder
+    func makeNSView(context: Context) -> Probe { let v = Probe(frame: .zero); v.recorder = recorder; return v }
+    func updateNSView(_ nsView: Probe, context: Context) { nsView.recorder = recorder; recorder.hostWindow = nsView.window }
 }
 
 private extension ScreenShortcuts.Action {
@@ -180,49 +290,137 @@ private extension ScreenShortcuts.Action {
 /// Captures the next key press. Free keys are saved at once; taken ones wait for the user to decide.
 @MainActor
 final class ShortcutRecorder: ObservableObject {
+    enum Target: Equatable {
+        case global(ScreenShortcuts.Action)
+        case window(WindowShortcuts.Action)
+    }
     struct Pending: Equatable { let keys: KeyCombination; let conflict: ShortcutConflict }
-    @Published private(set) var action: ScreenShortcuts.Action?
+    @Published private(set) var target: Target?
     @Published private(set) var pending: Pending?
-    private var monitor: Any?
+        var action: ScreenShortcuts.Action? {
+        if case .global(let action) = target { return action }
+        return nil
+    }
+    var windowAction: WindowShortcuts.Action? {
+        if case .window(let action) = target { return action }
+        return nil
+    }
+    weak var hostWindow: NSWindow?
+    nonisolated(unsafe) private var monitor: Any?
     private let detector: () -> ShortcutDetector
+    private let globalEnabled: () -> Bool
 
-    init(detector: (() -> ShortcutDetector)? = nil) { self.detector = detector ?? { ShortcutConflicts.shared.detector } }
+    init(detector: (() -> ShortcutDetector)? = nil, globalEnabled: (() -> Bool)? = nil) {
+        self.detector = detector ?? { ShortcutConflicts.shared.detector }
+        self.globalEnabled = globalEnabled ?? { ScreenShortcuts.enabled }
+    }
 
-    func start(_ action: ScreenShortcuts.Action) {
-        stop()
-        self.action = action
-        ScreenShortcuts.isRecording = true
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.action != nil else { return event }
-            self.press(event)
-            return nil
+    deinit {
+        guard let orphanedMonitor = monitor else { return }
+        if Thread.isMainThread {
+            NSEvent.removeMonitor(orphanedMonitor)
+            MainActor.assumeIsolated { ScreenShortcuts.isRecording = false }
+        } else {
+            Task { @MainActor in
+                NSEvent.removeMonitor(orphanedMonitor)
+                ScreenShortcuts.isRecording = false
+            }
         }
     }
 
-    func press(_ event: NSEvent) {
-        guard let action else { return }
-        let bare = event.modifierFlags.isDisjoint(with: [.control, .option, .command])
-        if bare, event.keyCode == UInt16(kVK_Escape) { stop(); return }
-        if bare, [UInt16(kVK_Delete), UInt16(kVK_ForwardDelete)].contains(event.keyCode) { stop(); action.save(nil); return }
-        guard let keys = KeyCombination(event: event) else { NSSound.beep(); return }
-        if let conflict = detector().conflict(keys, for: action) { pending = Pending(keys: keys, conflict: conflict) }
-        else { stop(); action.save(keys) }
+    func start(_ action: ScreenShortcuts.Action) { begin(.global(action)) }
+    func start(_ action: WindowShortcuts.Action) { begin(.window(action)) }
+
+    private func begin(_ next: Target) {
+        stop()
+        target = next
+        ScreenShortcuts.isRecording = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.handleEventFromMonitorForTesting(event) ?? event
+        }
     }
 
-    /// Use the taken keys after all. Another Patter action gives them up.
+    func handleEventFromMonitorForTesting(_ event: NSEvent) -> NSEvent? {
+        guard target != nil else { return event }
+        if let host = hostWindow {
+            guard host.isVisible, host.isKeyWindow, event.window == nil || event.window === host else {
+                stop()
+                return event
+            }
+        }
+        return handleMonitorEvent(event)
+    }
+
+    private func handleMonitorEvent(_ event: NSEvent) -> NSEvent? {
+        let unmodified = event.modifierFlags.isDisjoint(with: [.shift, .control, .option, .command])
+        if pending != nil, unmodified {
+            if event.keyCode == UInt16(kVK_Tab) { return event }
+            if [UInt16(kVK_Space), UInt16(kVK_Return)].contains(event.keyCode), hostWindow?.firstResponder is NSButton {
+                return event
+            }
+        }
+        press(event)
+        return nil
+    }
+
+    func press(_ event: NSEvent) {
+        guard let target else { return }
+        let unmodified = event.modifierFlags.isDisjoint(with: [.shift, .control, .option, .command])
+        if unmodified, event.keyCode == UInt16(kVK_Escape) { stop(); return }
+        if unmodified, [UInt16(kVK_Delete), UInt16(kVK_ForwardDelete)].contains(event.keyCode) {
+            stop()
+            save(nil, for: target)
+            return
+        }
+        guard let keys = KeyCombination(event: event) else { NSSound.beep(); return }
+        let conflict: ShortcutConflict? = switch target {
+        case .global(let action): detector().conflict(keys, for: action)
+        case .window(let action): detector().conflict(keys, for: action, globalEnabled: globalEnabled())
+        }
+        if let conflict { pending = Pending(keys: keys, conflict: conflict) }
+        else { stop(); save(keys, for: target) }
+    }
+
+    /// Use the taken keys after all. Conflicting Patter actions give them up atomically.
     func accept() {
-        guard let action, let pending else { return }
+        guard let target, let pending else { return }
         stop()
-        if case .action(let other) = pending.conflict { other.save(nil) }
-        action.save(pending.keys)
+        if pending.conflict.isPatterAction {
+            switch target {
+            case .global(let current):
+                for other in ScreenShortcuts.Action.allCases where other != current && other.combination == pending.keys {
+                    other.save(nil, notify: false)
+                }
+                for other in WindowShortcuts.Action.allCases where other.combination == pending.keys {
+                    other.save(nil, notify: false)
+                }
+            case .window(let current):
+                for other in WindowShortcuts.Action.allCases where other != current && other.scope == current.scope && other.combination == pending.keys {
+                    other.save(nil, notify: false)
+                }
+                if globalEnabled() {
+                    for other in ScreenShortcuts.Action.allCases where other.combination == pending.keys {
+                        other.save(nil, notify: false)
+                    }
+                }
+            }
+        }
+        save(pending.keys, for: target)
+    }
+
+    private func save(_ keys: KeyCombination?, for target: Target) {
+        switch target {
+        case .global(let action): action.save(keys)
+        case .window(let action): action.save(keys)
+        }
     }
 
     func stop() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         pending = nil
-        guard action != nil else { return }
-        action = nil
+        guard target != nil else { return }
+        target = nil
         ScreenShortcuts.isRecording = false
     }
 }

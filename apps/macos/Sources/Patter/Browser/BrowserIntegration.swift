@@ -16,6 +16,7 @@ enum BrowserIntegration {
     static let stopNotification = Notification.Name("app.patter.mac.stopChromeSessions." + notificationScope)
     static let activityNotification = Notification.Name("app.patter.mac.chromeActivityChanged." + notificationScope)
     static let tabRequestNotification = Notification.Name("app.patter.mac.chromeTabRequested." + notificationScope)
+    static let shortcutsNotification = Notification.Name("app.patter.mac.chromeShortcutsChanged." + notificationScope)
     static func stopSessions() {
         DistributedNotificationCenter.default().postNotificationName(stopNotification, object: nil, userInfo: nil, deliverImmediately: true)
     }
@@ -24,6 +25,9 @@ enum BrowserIntegration {
     }
     static func requestTab() {
         DistributedNotificationCenter.default().postNotificationName(tabRequestNotification, object: nil, userInfo: nil, deliverImmediately: true)
+    }
+    static func announceShortcuts() {
+        DistributedNotificationCenter.default().postNotificationName(shortcutsNotification, object: nil, userInfo: nil, deliverImmediately: true)
     }
 
     private struct Registration: Codable {
@@ -67,6 +71,109 @@ enum BrowserIntegration {
         if registered() != nil { try fm.removeItem(at: manifest) }
         stopSessions()
         if (try? fm.destinationOfSymbolicLink(atPath: extensionFolder.path)) != nil { try fm.removeItem(at: extensionFolder) }
+        UserDefaults.standard.removeObject(forKey: BrowserShortcuts.defaultsKey)
+    }
+}
+
+/// Shortcuts reported by the Chrome extension from `chrome.commands.getAll()`.
+enum BrowserShortcuts {
+    enum Command: String, CaseIterable, Identifiable {
+        case page = "translate-page"
+        case selection = "translate-selection"
+        case rewrite = "rewrite-selection"
+
+        var id: Self { self }
+        var title: String {
+            switch self {
+            case .page: l("Translate the page", "翻译网页")
+            case .selection: l("Translate the selection", "翻译选中文字")
+            case .rewrite: l("Replace the selection", "替换选中文字")
+            }
+        }
+        var standard: String {
+            switch self {
+            case .page: "⌥A"
+            case .selection: "⌥S"
+            case .rewrite: "⌥D"
+            }
+        }
+    }
+
+    static let defaultsKey = "chromeShortcuts.v1"
+
+    /// Recorded shortcuts keyed by command, or nil before Chrome has connected.
+    static func synced(from defaults: UserDefaults = .standard) -> [Command: String]? {
+        guard let raw = defaults.dictionary(forKey: defaultsKey) as? [String: String] else { return nil }
+        var result: [Command: String] = [:]
+        for command in Command.allCases {
+            result[command] = format(raw[command.rawValue] ?? "")
+        }
+        return result
+    }
+
+    /// Saves shortcuts reported by the extension and notifies open settings windows when they change.
+    static func record(_ payload: [String: String]?, defaults: UserDefaults = .standard, notify: Bool = true) {
+        guard let payload else { return }
+        if defaults === UserDefaults.standard,
+           defaults.volatileDomain(forName: UserDefaults.argumentDomain)[defaultsKey] != nil {
+            return
+        }
+        var clean: [String: String] = [:]
+        for command in Command.allCases {
+            guard let value = payload[command.rawValue], value.utf8.count <= 64 else { continue }
+            clean[command.rawValue] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !clean.isEmpty else { return }
+        let existing = defaults.dictionary(forKey: defaultsKey) as? [String: String]
+        var merged = existing ?? [:]
+        for (key, value) in clean { merged[key] = value }
+        guard merged != existing else { return }
+        defaults.set(merged, forKey: defaultsKey)
+        if defaults === UserDefaults.standard { defaults.synchronize() }
+        if notify { BrowserIntegration.announceShortcuts() }
+    }
+
+    /// Normalizes textual modifiers such as `Alt+Shift+S` into macOS symbols while keeping native strings like `⌥A` or `⌥+` intact.
+    static func format(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.contains("+") else { return trimmed }
+        let modifierTokens: [String]
+        let keyPart: String
+        if trimmed.hasSuffix("++") {
+            let prefix = String(trimmed.dropLast(2))
+            modifierTokens = prefix.split(separator: "+").map(String.init)
+            guard !modifierTokens.isEmpty else { return trimmed }
+            keyPart = "+"
+        } else {
+            let parts = trimmed.split(separator: "+").map(String.init)
+            guard parts.count >= 2, let last = parts.last else { return trimmed }
+            modifierTokens = Array(parts.dropLast())
+            keyPart = last
+        }
+        var control = false, option = false, shift = false, command = false
+        for token in modifierTokens {
+            switch token.lowercased() {
+            case "ctrl", "control", "macctrl": control = true
+            case "alt", "option", "opt": option = true
+            case "shift": shift = true
+            case "cmd", "command", "meta": command = true
+            default: return trimmed
+            }
+        }
+        var out = ""
+        if control { out += "⌃" }
+        if option { out += "⌥" }
+        if shift { out += "⇧" }
+        if command { out += "⌘" }
+        let special: [String: String] = [
+            "space": "␣", "enter": "↩", "return": "↩", "tab": "⇥",
+            "backspace": "⌫", "delete": "⌦", "esc": "⎋", "escape": "⎋",
+            "left": "←", "right": "→", "up": "↑", "down": "↓",
+            "arrowleft": "←", "arrowright": "→", "arrowup": "↑", "arrowdown": "↓",
+            "comma": ",", "period": ".", "plus": "+",
+        ]
+        let key = special[keyPart.lowercased()] ?? (keyPart.count == 1 ? keyPart.uppercased() : keyPart)
+        return out + key
     }
 }
 

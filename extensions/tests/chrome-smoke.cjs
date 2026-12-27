@@ -72,7 +72,7 @@ while True:
     const wrapper=path.join(scratch,"native-local-qa");
     const local=Buffer.from(JSON.stringify({devices:[],stages:{},overrides:{}})).toString("hex");
     write(wrapper,'#!/usr/bin/env python3\nimport os,sys\napp='+JSON.stringify(registration.path)
-      +'\nos.execv(app,[app,*sys.argv[1:],"-saveTranscripts","YES","-inferenceEndpoints.v1","<'+local+'>","-excludedSources","()","-understoodLanguages","()"])\n');
+      +'\nos.execv(app,[app,*sys.argv[1:],"-saveTranscripts","YES","-inferenceEndpoints.v1","<'+local+'>","-excludedSources","()","-understoodLanguages","()","-chromeShortcuts.v1","{}"])\n');
     fs.chmodSync(wrapper,0o755);chromeRegistration.path=wrapper;
   }
   write(path.join(profile,"NativeMessagingHosts/app.patter.chrome.json"),JSON.stringify(chromeRegistration));

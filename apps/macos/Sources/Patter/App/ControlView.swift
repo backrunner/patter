@@ -97,7 +97,7 @@ private struct Sidebar: View {
             } else if page == .general && updater.state.hasPendingUpdate {
                 Circle().fill(Color.patter).frame(width: 7, height: 7)
                     .accessibilityLabel(l("Update available", "有可用更新"))
-            } else if page == .shortcuts && !shortcuts.found.isEmpty {
+            } else if page == .shortcuts && shortcuts.hasConflicts {
                 Image(systemName: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
                     .help(l("Some shortcuts are already in use", "部分快捷键已被占用"))
                     .accessibilityLabel(l("Some shortcuts are already in use", "部分快捷键已被占用"))

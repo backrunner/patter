@@ -45,4 +45,27 @@ final class BrowserBridgeTests: XCTestCase {
         let process = try BrowserCaptureLease.acquireNative(in: other)
         try withExtendedLifetime(process) { XCTAssertThrowsError(try BrowserCaptureLease.acquireTab(in: other)) }
     }
+
+    func testBrowserShortcutsRecordFormatAndDecodeFromNativeMessages() throws {
+        let suiteName = "patter.test.chromeShortcuts.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertNil(BrowserShortcuts.synced(from: defaults))
+
+        let payload = Data("""
+        {"id":"1","type":"info","tab":1,"session":"00000000-0000-0000-0000-000000000001",
+         "shortcuts":{"translate-page":"Alt+Shift+P","translate-selection":"","rewrite-selection":"⌥+","ignored":"⌘X"}}
+        """.utf8)
+        let message = try JSONDecoder().decode(BrowserMessage.self, from: payload)
+        BrowserShortcuts.record(message.shortcuts, defaults: defaults, notify: false)
+
+        let synced = try XCTUnwrap(BrowserShortcuts.synced(from: defaults))
+        XCTAssertEqual(synced[.page], "⌥⇧P")
+        XCTAssertEqual(synced[.selection], "")
+        XCTAssertEqual(synced[.rewrite], "⌥+")
+        XCTAssertEqual(BrowserShortcuts.format("Command+Return"), "⌘↩")
+        XCTAssertEqual(BrowserShortcuts.format("MacCtrl+Alt+Left"), "⌃⌥←")
+        XCTAssertEqual(BrowserShortcuts.format("Alt++"), "⌥+")
+    }
 }

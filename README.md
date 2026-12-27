@@ -165,17 +165,20 @@ When a player enables its standard captions or subtitles, Patter hides its own i
 
 ### Shortcuts
 
-Global shortcuts are on by default. Change or remove each one under **Settings → Shortcuts**.
+Every global and in-window shortcut can be changed or removed under **Settings → Shortcuts**; Chrome extension shortcuts are synced from Chrome once it connects and edited at `chrome://extensions/shortcuts`. Global shortcuts are on by default.
 
-Patter warns you when a shortcut is already used by another Patter action, by macOS, by a common command such as Copy, or by a running app, and offers free keys instead. macOS does not reveal every app's shortcuts, so a clash can still go unnoticed. The defaults below match those of the window managers Rectangle and Magnet.
+Patter warns you when a shortcut is already used by another Patter action, by macOS, by a common command such as Copy, or by a running app, and offers free keys instead. macOS does not reveal every app's shortcuts, so a clash can still go unnoticed. The global defaults below match those of the window managers Rectangle and Magnet.
 
-| Shortcut | Action |
-| :--- | :--- |
-| `⌃⌥D` | Open quick translate |
-| `⌃⌥T` | Translate selected text, or the clipboard |
-| `⌃⌥E` | Replace selected text with its translation |
-| `⌃⌥R` | Region capture &amp; translate |
-| `⌃⌥F` | Translate display under cursor |
+| Shortcut | Scope | Action |
+| :--- | :--- | :--- |
+| `⌃⌥D` | Global | Open quick translate |
+| `⌃⌥T` | Global | Translate selected text, or the clipboard |
+| `⌃⌥E` | Global | Replace selected text with its translation |
+| `⌃⌥R` | Global | Region capture &amp; translate |
+| `⌃⌥F` | Global | Translate display under cursor |
+| `⇧⌘C` | Quick Translate | Copy translation |
+| `⌘↩` | Quick Translate / Captions / Screen | Insert or replace with translation, start or stop captions, or select region |
+| `⌘←` / `⌘→` | Documents | Previous / next PDF page |
 
 Reading and replacing a selection in other apps requires the Accessibility permission. Patter never reads password fields. Some apps do not expose their selection. For those Patter uses Copy or Paste for a moment and then restores your clipboard.
 

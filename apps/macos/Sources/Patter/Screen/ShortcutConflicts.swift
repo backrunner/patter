@@ -3,8 +3,12 @@ import Carbon
 
 /// Something else that already responds to a key combination.
 enum ShortcutConflict: Equatable {
-    /// Another Patter action.
+    /// Another Patter global action.
     case action(ScreenShortcuts.Action)
+    /// Another Patter in-window action.
+    case windowAction(WindowShortcuts.Action)
+    /// Multiple Patter in-window actions across different scopes.
+    case windowActions([WindowShortcuts.Action])
     /// A shortcut from System Settings, by name when Patter knows it.
     case system(String?)
     /// Another app, by name unless macOS only reports that the keys are taken.
@@ -14,15 +18,32 @@ enum ShortcutConflict: Equatable {
     /// The character these keys type.
     case typing(String)
 
+    var isPatterAction: Bool {
+        switch self {
+        case .action, .windowAction, .windowActions: true
+        default: false
+        }
+    }
+
     var message: String {
         switch self {
         case .action(let other): l("Already used in Patter for “\(other.title)”.", "已用于 Patter 的「\(other.title)」。")
+        case .windowAction(let other): l("Already used in Patter for “\(other.title)”.", "已用于 Patter 的「\(other.title)」。")
+        case .windowActions(let actions):
+            if let first = actions.first {
+                actions.count == 1
+                    ? l("Already used in Patter for “\(first.title)”.", "已用于 Patter 的「\(first.title)」。")
+                    : l("Already used in Patter for “\(first.title)” and \(actions.count - 1) more.",
+                        "已用于 Patter 的「\(first.title)」等 \(actions.count) 项功能。")
+            } else {
+                l("Already used in Patter.", "已用于 Patter 的其他功能。")
+            }
         case .system(let name?): l("macOS uses these keys for \(name).", "macOS 已将这组按键用于「\(name)」。")
         case .system(nil): l("macOS uses these keys for one of its own shortcuts.", "macOS 自带的快捷键正在使用这组按键。")
         case .app(let name?): l("\(name) uses these keys too.", "\(name) 也在使用这组按键。")
         case .app(nil): l("Another app has reserved these keys.", "其他应用已占用这组按键。")
-        case .command(let name): l("Apps use these keys for \(name), which would stop working.", "各应用用这组按键「\(name)」，设为全局快捷键后将失效。")
-        case .typing(let character): l("These keys type “\(character)”, which you could no longer enter.", "这组按键用于输入“\(character)”，设为全局快捷键后将无法输入。")
+        case .command(let name): l("Apps use these keys for \(name), which would stop working.", "各应用用这组按键「\(name)」，设为快捷键后将失效。")
+        case .typing(let character): l("These keys type “\(character)”, which you could no longer enter.", "这组按键用于输入“\(character)”，设置后将无法输入。")
         }
     }
 }
@@ -36,6 +57,7 @@ struct NamedShortcut: Equatable, Sendable {
 /// Decides whether a combination is free. Its inputs are values, so tests need no real shortcuts.
 struct ShortcutDetector {
     var assigned: [ScreenShortcuts.Action: KeyCombination] = [:]
+    var windowAssigned: [WindowShortcuts.Action: KeyCombination] = [:]
     var system: [NamedShortcut] = []
     var apps: [NamedShortcut] = []
     /// Whether another process holds the keys exclusively.
@@ -43,10 +65,27 @@ struct ShortcutDetector {
 
     func conflict(_ keys: KeyCombination, for action: ScreenShortcuts.Action) -> ShortcutConflict? {
         if let other = ScreenShortcuts.Action.allCases.first(where: { $0 != action && assigned[$0] == keys }) { return .action(other) }
+        let windowMatches = WindowShortcuts.Action.allCases.filter { windowAssigned[$0] == keys }
+        if windowMatches.count == 1, let only = windowMatches.first { return .windowAction(only) }
+        if windowMatches.count > 1 { return .windowActions(windowMatches) }
         if let match = system.first(where: { $0.combination == keys }) { return .system(match.name) }
         if let match = apps.first(where: { $0.combination == keys }) { return .app(match.name) }
         if claimed(keys) { return .app(nil) }
         if let command = Self.command(keys) { return .command(command) }
+        return Self.typed(keys).map { .typing($0) }
+    }
+
+    func conflict(_ keys: KeyCombination, for action: WindowShortcuts.Action, globalEnabled: Bool = true) -> ShortcutConflict? {
+        if let other = WindowShortcuts.Action.allCases.first(where: { $0 != action && $0.scope == action.scope && windowAssigned[$0] == keys }) {
+            return .windowAction(other)
+        }
+        if globalEnabled, let other = ScreenShortcuts.Action.allCases.first(where: { assigned[$0] == keys }) {
+            return .action(other)
+        }
+        if let match = system.first(where: { $0.combination == keys }) { return .system(match.name) }
+        if let match = apps.first(where: { $0.combination == keys }) { return .app(match.name) }
+        if claimed(keys) { return .app(nil) }
+        if let command = Self.command(keys, textEditing: action.scope == .quickTranslate) { return .command(command) }
         return Self.typed(keys).map { .typing($0) }
     }
 
@@ -59,10 +98,18 @@ struct ShortcutDetector {
             .first { conflict($0, for: action) == nil }
     }
 
-    private static func command(_ keys: KeyCombination) -> String? {
+    func suggestion(for action: WindowShortcuts.Action, globalEnabled: Bool = true) -> KeyCombination? {
+        let key = Int((windowAssigned[action] ?? action.standard).key)
+        return [cmdKey, cmdKey | shiftKey, optionKey | cmdKey, controlKey | cmdKey,
+                controlKey | optionKey, controlKey | optionKey | shiftKey, controlKey | shiftKey | cmdKey, optionKey | shiftKey | cmdKey]
+            .map { KeyCombination(key: key, modifiers: $0) }
+            .first { conflict($0, for: action, globalEnabled: globalEnabled) == nil }
+    }
+
+    private static func command(_ keys: KeyCombination, textEditing: Bool = true) -> String? {
         let modifiers = Int(keys.modifiers)
         let editing = [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow, kVK_Delete, kVK_ForwardDelete]
-        if modifiers & controlKey == 0, editing.contains(Int(keys.key)) { return l("moving or deleting in text", "移动光标或删除文字") }
+        if textEditing, modifiers & controlKey == 0, editing.contains(Int(keys.key)) { return l("moving or deleting in text", "移动光标或删除文字") }
         guard modifiers == cmdKey || modifiers == cmdKey | shiftKey else { return nil }
         if Int(keys.key) == kVK_Tab { return l("switching apps", "切换应用") }
         let shifted = modifiers & shiftKey != 0
@@ -230,14 +277,26 @@ enum AppShortcuts {
 final class ShortcutConflicts: ObservableObject {
     static let shared = ShortcutConflicts()
     @Published private(set) var found: [ScreenShortcuts.Action: ShortcutConflict] = [:]
+    @Published private(set) var windowFound: [WindowShortcuts.Action: ShortcutConflict] = [:]
+    var hasConflicts: Bool { !found.isEmpty || !windowFound.isEmpty }
+    var totalCount: Int { found.count + windowFound.count }
     private var apps: [NamedShortcut] = []
     private var scan: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
+    private var changeObserver: NSObjectProtocol?
 
     /// `apps` stands in for running apps in previews.
     init(apps: [NamedShortcut] = []) {
         self.apps = apps
-        if !apps.isEmpty { refresh() }
+        refresh()
+        changeObserver = NotificationCenter.default.addObserver(forName: ScreenShortcuts.didChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+    }
+
+    deinit {
+        scan?.cancel()
+        if let changeObserver { NotificationCenter.default.removeObserver(changeObserver) }
     }
 
     /// Check again now and once running apps have been read. The first call starts following apps
@@ -256,29 +315,58 @@ final class ShortcutConflicts: ObservableObject {
     }
 
     var detector: ShortcutDetector {
-        ShortcutDetector(assigned: Dictionary(uniqueKeysWithValues: ScreenShortcuts.Action.allCases.compactMap { action in action.combination.map { (action, $0) } }),
-                         system: SystemShortcuts.current(), apps: apps, claimed: ScreenShortcuts.isClaimed)
+        ShortcutDetector(
+            assigned: Dictionary(uniqueKeysWithValues: ScreenShortcuts.Action.allCases.compactMap { action in action.combination.map { (action, $0) } }),
+            windowAssigned: Dictionary(uniqueKeysWithValues: WindowShortcuts.Action.allCases.compactMap { action in action.combination.map { (action, $0) } }),
+            system: SystemShortcuts.current(), apps: apps, claimed: ScreenShortcuts.isClaimed
+        )
     }
 
     private func refresh() {
+        let enabled = ScreenShortcuts.enabled
+        let current = detector
         var next: [ScreenShortcuts.Action: ShortcutConflict] = [:]
-        if ScreenShortcuts.enabled {
-            let detector = detector
-            for (action, keys) in detector.assigned { next[action] = detector.conflict(keys, for: action) }
+        if enabled {
+            for (action, keys) in current.assigned { next[action] = current.conflict(keys, for: action) }
+        }
+        var nextWindow: [WindowShortcuts.Action: ShortcutConflict] = [:]
+        for (action, keys) in current.windowAssigned {
+            nextWindow[action] = current.conflict(keys, for: action, globalEnabled: enabled)
         }
         if next != found { found = next }
+        if nextWindow != windowFound { windowFound = nextWindow }
     }
 
-    /// Give every conflicting action free keys.
+    /// Give every conflicting action free keys in a single batch notification.
     func resolveAll() {
-        for action in ScreenShortcuts.Action.allCases where found[action] != nil {
-            if let keys = detector.suggestion(for: action) { action.save(keys) }
+        let enabled = ScreenShortcuts.enabled
+        var current = detector
+        var changed = false
+        if enabled {
+            for action in ScreenShortcuts.Action.allCases {
+                guard let existing = current.assigned[action], current.conflict(existing, for: action) != nil,
+                      let keys = current.suggestion(for: action) else { continue }
+                current.assigned[action] = keys
+                action.save(keys, notify: false)
+                changed = true
+            }
+        }
+        for action in WindowShortcuts.Action.allCases {
+            guard let existing = current.windowAssigned[action],
+                  current.conflict(existing, for: action, globalEnabled: enabled) != nil,
+                  let keys = current.suggestion(for: action, globalEnabled: enabled) else { continue }
+            current.windowAssigned[action] = keys
+            action.save(keys, notify: false)
+            changed = true
+        }
+        if changed {
+            refresh()
+            NotificationCenter.default.post(name: ScreenShortcuts.didChange, object: nil)
         }
     }
 
     private func rescan() {
         scan?.cancel()
-        guard ScreenShortcuts.enabled else { refresh(); return }
         let applications = NSWorkspace.shared.runningApplications.compactMap { app -> AppShortcuts.Application? in
             guard app.processIdentifier != getpid(), app.activationPolicy != .prohibited, let id = app.bundleIdentifier else { return nil }
             return .init(bundleID: id, name: app.localizedName ?? id)

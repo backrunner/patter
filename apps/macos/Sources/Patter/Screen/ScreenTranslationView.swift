@@ -9,6 +9,7 @@ struct ScreenTranslationView: View {
     @State private var continuous = false
     @State private var displayID: UInt32?
     @State private var displays = NSScreen.screens
+    @State private var regionTitle = WindowShortcuts.Action.captureRegion.combination?.title
 
     init(state: AppState, reader: ScreenTranslation) {
         self.state = state; self.reader = reader; self.selection = reader.selectionSource
@@ -54,7 +55,7 @@ struct ScreenTranslationView: View {
                         }.disabled(reader.busy)
                         .help(l("Translate the current selection", "翻译当前选区"))
                     }
-                } footer: { SettingsFooter(l("Change the global shortcuts under Shortcuts.", "可在「快捷键」页更改全局快捷键。")) }
+                } footer: { SettingsFooter(l("Change shortcuts under Shortcuts.", "可在「快捷键」页更改快捷键。")) }
                 if !reader.lines.isEmpty {
                     Section {
                         ForEach(reader.lines) { line in
@@ -77,7 +78,11 @@ struct ScreenTranslationView: View {
                 }
             }.formStyle(.grouped)
             .floatingBar { actionBar }
-        }.onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in displays = NSScreen.screens }
+        }.onAppear { regionTitle = WindowShortcuts.Action.captureRegion.combination?.title }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in displays = NSScreen.screens }
+        .onReceive(NotificationCenter.default.publisher(for: ScreenShortcuts.didChange).receive(on: DispatchQueue.main)) { _ in
+            regionTitle = WindowShortcuts.Action.captureRegion.combination?.title
+        }
     }
 
     /// Capture actions float over the form; while busy they collapse into progress and Stop.
@@ -102,7 +107,10 @@ struct ScreenTranslationView: View {
                     Button { reader.capture(area: true, continuous: continuous, displayID: displayID, target: target, state: state) }
                         label: { Label(l("Select Region", "框选翻译"), systemImage: "viewfinder") }
                         .glassButtonStyle(prominent: true).controlSize(.large)
-                        .keyboardShortcut(.return, modifiers: .command)
+                        .windowShortcut(.captureRegion) {
+                            reader.capture(area: true, continuous: continuous, displayID: displayID, target: target, state: state)
+                        }
+                        .help(WindowShortcuts.Action.captureRegion.help("Select a screen region to translate", "框选屏幕区域并翻译", title: regionTitle))
                 }
             }
         }

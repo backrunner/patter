@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Combine
 import SwiftUI
 
@@ -224,6 +225,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         })
         observers.append(NotificationCenter.default.addObserver(forName: ScreenShortcuts.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.applyScreenShortcuts() }
+        })
+        observers.append(DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main
+        ) { _ in
+            NotificationCenter.default.post(name: ScreenShortcuts.didChange, object: nil)
         })
         state.$automaticCaptions.receive(on: DispatchQueue.main).sink { [weak self] _ in
             self?.updateStatusGlyph()

@@ -239,16 +239,34 @@ struct CopyButton: View {
     let title: String
     /// Put together only when it is copied, since it can be a whole document.
     let value: () -> String
+    let shortcut: WindowShortcuts.Action?
     @State private var copied = false
-    init(title: String = l("Copy", "复制"), value: @autoclosure @escaping () -> String) { self.title = title; self.value = value }
+    @State private var resetTask: Task<Void, Never>?
+    init(title: String = l("Copy", "复制"), value: @autoclosure @escaping () -> String, shortcut: WindowShortcuts.Action? = nil) {
+        self.title = title
+        self.value = value
+        self.shortcut = shortcut
+    }
     var body: some View {
-        Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(value(), forType: .string)
-            copied = true
-            Task { try? await Task.sleep(for: .seconds(1.6)); copied = false }
-        } label: {
+        if let shortcut {
+            button.windowShortcut(shortcut, perform: copy)
+        } else {
+            button
+        }
+    }
+    private var button: some View {
+        Button(action: copy) {
             Label(copied ? l("Copied", "已复制") : title, systemImage: copied ? "checkmark" : "doc.on.doc")
+        }
+    }
+    private func copy() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value(), forType: .string)
+        copied = true
+        resetTask?.cancel()
+        resetTask = Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            if !Task.isCancelled { copied = false }
         }
     }
 }

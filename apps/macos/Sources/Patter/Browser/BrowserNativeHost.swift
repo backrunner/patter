@@ -13,6 +13,7 @@ struct BrowserMessage: Decodable {
     let pcm16Base64: String?
     let name: String?
     let endTimeMs: UInt64?
+    let shortcuts: [String: String]?
 }
 
 @MainActor
@@ -124,6 +125,7 @@ final class BrowserNativeHost {
         guard m.id.utf8.count <= 80, m.tab >= 0, UUID(uuidString:m.session) != nil else { exiting = true; return }
         do {
             guard permitted else { revoke(); return }
+            BrowserShortcuts.record(m.shortcuts)
             if m.type == "info" {
                 var row = Self.engine(); row["id"] = m.id
                 reply(row); return

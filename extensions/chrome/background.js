@@ -5,7 +5,32 @@ const pending = new Map();
 const notices = new Map();
 const page = name => chrome.runtime.getURL(name);
 const translate = key => chrome.i18n.getMessage(key);
-let host, audioController, offscreenTransition=Promise.resolve();
+let host, audioController, offscreenTransition=Promise.resolve(), syncedShortcuts="";
+
+async function currentShortcuts() {
+  try {
+    const items = await chrome.commands.getAll(), out = {};
+    for (const c of items) {
+      if (c.name === "translate-page" || c.name === "translate-selection" || c.name === "rewrite-selection") {
+        out[c.name] = c.shortcut || "";
+      }
+    }
+    return out;
+  } catch { return undefined; }
+}
+function noteShortcuts(shortcuts) {
+  if (shortcuts) syncedShortcuts = JSON.stringify(shortcuts);
+  return shortcuts;
+}
+async function syncShortcutsIfChanged(tab) {
+  if (!host || !Number.isInteger(tab)) return;
+  const shortcuts = await currentShortcuts();
+  if (!shortcuts) return;
+  const encoded = JSON.stringify(shortcuts);
+  if (encoded === syncedShortcuts || !host) return;
+  syncedShortcuts = encoded;
+  await native("info",{tab,key:crypto.randomUUID()},{shortcuts}).catch(()=>{});
+}
 
 function remember(tab, message) {
   notices.set(tab, message);
@@ -38,6 +63,7 @@ function native(type, s, fields = {}) {
     function disconnected() {
       if (host !== port) return;
       host = null;
+      syncedShortcuts = "";
       for (const call of pending.values()) { clearTimeout(call.timer); call.reject(new Error(translate("setup"))); }
       pending.clear();
       for (const s of [...sessions.values()]) { remember(s.tab, translate("disconnected")); closeSession(s); }
@@ -81,18 +107,20 @@ async function closeSession(s) {
 async function session(tab,target,language,automatic=false) {
   const existing = sessions.get(tab);
   if (existing) return existing;
-  const location = await chrome.tabs.get(tab);
+  const [location, shortcuts] = await Promise.all([chrome.tabs.get(tab), currentShortcuts()]);
   if ((!location.active && !automatic) || location.incognito || !/^https?:\/\//i.test(location.url || "")) throw new Error(translate("unavailable"));
   if (sessions.size >= 40) {
     // Many tabs translated by rule. The oldest one that is only text returns to its original.
     const oldest = [...sessions.values()].find(s=>!s.audio && !s.preparingAudio);
     if (oldest) await closeSession(oldest);
   }
+  const raced = sessions.get(tab);
+  if (raced) return raced;
   const s = {tab,key:crypto.randomUUID(),target,language,mode:"original",audio:false,queue:[],document:null};
   sessions.set(tab,s); notices.delete(tab);
   try {
     const title=(location.title || "").trim();
-    const opened = await native("open",s,{name:/^https?:/i.test(title) ? "" : title.slice(0,100)});
+    const opened = await native("open",s,{name:/^https?:/i.test(title) ? "" : title.slice(0,100),shortcuts:noteShortcuts(shortcuts)});
     if (!alive(s)) throw new Error(translate("changed"));
     s.engine = opened.engine;
     const {look} = await chrome.storage.local.get("look");
@@ -216,7 +244,10 @@ chrome.runtime.onInstalled.addListener(()=>{
   });
 });
 chrome.contextMenus.onClicked.addListener((info,tab)=>void perform(tab,info.menuItemId,{frame:info.frameId ?? 0,fallback:info.selectionText || ""}));
-chrome.commands.onCommand.addListener((command,tab)=>void perform(tab,{"translate-page":"page","translate-selection":"selection","rewrite-selection":"rewrite"}[command]));
+chrome.commands.onCommand.addListener((command,tab)=>{
+  if (host && tab?.id) void syncShortcutsIfChanged(tab.id);
+  void perform(tab,{"translate-page":"page","translate-selection":"selection","rewrite-selection":"rewrite"}[command]);
+});
 
 function enqueue(tab,work) {
   const job = (operations.get(tab) || Promise.resolve()).catch(()=>{}).then(work);
@@ -227,9 +258,13 @@ function enqueue(tab,work) {
 }
 async function runPopup(m) {
   const {action,tab} = m;
-  if (action === "status") return view(tab);
+  if (action === "status") {
+    if (host) void syncShortcutsIfChanged(tab);
+    return view(tab);
+  }
   if (action === "engine") {
-    const row = await native("info",{tab,key:crypto.randomUUID()});
+    const shortcuts = noteShortcuts(await currentShortcuts());
+    const row = await native("info",{tab,key:crypto.randomUUID()},{shortcuts});
     releaseHost(45000);
     return {engine:row.engine};
   }
@@ -325,7 +360,8 @@ chrome.runtime.onMessage.addListener((m,sender,respond) => {
       // Keep native frame well within LengthPrefixedJSON's 256 KiB cap while letting BrowserNativeHost
       // return its localized "Select less text." error whenever UTF-8 exceeds 65,536 bytes.
       const bounded = m.text.length > 70000 ? m.text.slice(0, 70000) : m.text;
-      const row = await native("selection",{tab:sender.tab.id,key:crypto.randomUUID(),target},{text:bounded});
+      const shortcuts = noteShortcuts(await currentShortcuts());
+      const row = await native("selection",{tab:sender.tab.id,key:crypto.randomUUID(),target},{text:bounded,shortcuts});
       respond({translation:row.translation,source:titleFor(row.source),targetTitle:titleFor(row.target),engine:destination(row.engine)});
     })().catch(e=>respond({error:e.message})).finally(()=>releaseHost(45000));
     return true;

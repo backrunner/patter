@@ -18,6 +18,8 @@ struct QuickTranslateView: View {
     @AppStorage(TranslationDirection.secondKey) private var second = ""
     @AppStorage(TranslationDirection.learnedKey) private var learned = ""
     @AppStorage(Window.pinnedKey) private var pinned = false
+    @State private var copyTitle = WindowShortcuts.Action.copyTranslation.combination?.title
+    @State private var applyTitle = WindowShortcuts.Action.applyTranslation.combination?.title
     @FocusState private var focused: Bool
     private var surface: QuickTranslator.VoiceSurface { window == nil ? .page : .window }
 
@@ -62,12 +64,24 @@ struct QuickTranslateView: View {
                 footer
             }
         }
-        .onAppear { focused = model.origin == .typed; model.refreshEngine() }
+        .onAppear {
+            focused = model.origin == .typed
+            model.refreshEngine()
+            reloadShortcuts()
+        }
         .onDisappear { model.cancelVoice(from: surface) }
         .onChange(of: model.focusRequests) { _, _ in focused = true }
         .onChange(of: primary) { _, _ in model.refresh() }
         .onChange(of: second) { _, _ in model.refresh() }
         .onChange(of: learned) { _, _ in if model.target.isEmpty { model.refresh() } }
+        .onReceive(NotificationCenter.default.publisher(for: ScreenShortcuts.didChange).receive(on: DispatchQueue.main)) { _ in
+            reloadShortcuts()
+        }
+    }
+
+    private func reloadShortcuts() {
+        copyTitle = WindowShortcuts.Action.copyTranslation.combination?.title
+        applyTitle = WindowShortcuts.Action.applyTranslation.combination?.title
     }
 
     private var voiceControls: some View {
@@ -230,16 +244,18 @@ struct QuickTranslateView: View {
                 if let origin { Text(origin).font(.caption).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1) }
                 Spacer(minLength: 8)
                 let unready = model.output.isEmpty || model.busy || model.pending || model.voiceActive
-                CopyButton(value: model.output).keyboardShortcut("c", modifiers: [.command, .shift]).disabled(unready)
-                    .help(l("Copy the translation (⇧⌘C)", "复制译文（⇧⌘C）"))
+                CopyButton(value: model.output, shortcut: .copyTranslation)
+                    .disabled(unready)
+                    .help(WindowShortcuts.Action.copyTranslation.help("Copy the translation", "复制译文", title: copyTitle))
                 if let window, let destination = model.destination {
                     let replacing = destination.replacesSelection
                     Button(replacing ? l("Replace", "替换原文") : l("Insert", "一键输入"), action: window.replace)
                         .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.return, modifiers: .command).disabled(unready)
+                        .windowShortcut(.applyTranslation, perform: window.replace)
+                        .disabled(unready)
                         .help(replacing
-                              ? l("Put the translation in place of the selected text (⌘↩)", "用译文替换选中的文字（⌘↩）")
-                              : l("Insert the translation into \(destination.appName) (⌘↩)", "将译文一键输入到 \(destination.appName)（⌘↩）"))
+                              ? WindowShortcuts.Action.applyTranslation.help("Put the translation in place of the selected text", "用译文替换选中的文字", title: applyTitle)
+                              : WindowShortcuts.Action.applyTranslation.help("Insert the translation into \(destination.appName)", "将译文一键输入到 \(destination.appName)", title: applyTitle))
                 }
             }
         }
@@ -283,7 +299,7 @@ struct TranslateView: View {
     @AppStorage(TranslationDirection.secondKey) private var second = ""
     @AppStorage(TranslationDirection.learnedKey) private var learned = ""
     @AppStorage(ScreenShortcuts.enabledKey) private var enabled = true
-    @State private var keys: [ScreenShortcuts.Action: KeyCombination] = [:]
+    @State private var keys: [ScreenShortcuts.Action: String] = [:]
 
     var body: some View {
         Form {
@@ -296,7 +312,7 @@ struct TranslateView: View {
                                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                                     .accessibilityLabel(l("Already in use", "已被占用"))
                             }
-                            Text(enabled ? keys[action]?.title ?? l("None", "无") : l("Off", "关闭")).foregroundStyle(.secondary)
+                            Text(enabled ? keys[action] ?? l("None", "无") : l("Off", "关闭")).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -316,7 +332,7 @@ struct TranslateView: View {
         .onAppear(perform: reload)
         .onReceive(NotificationCenter.default.publisher(for: ScreenShortcuts.didChange).receive(on: DispatchQueue.main)) { _ in reload() }
     }
-    private func reload() { keys = conflicts.detector.assigned }
+    private func reload() { keys = conflicts.detector.assigned.mapValues(\.title) }
 }
 
 /// A floating window that takes keystrokes while the user's app stays active, so its

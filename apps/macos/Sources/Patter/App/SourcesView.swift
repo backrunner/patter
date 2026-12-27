@@ -9,6 +9,7 @@ struct SourcesView: View {
     @State private var showExcluded = false
     @State private var showInactive = false
     @State private var manualRuleTarget: AutomaticPlayback.Rule?
+    @State private var captionTitle = WindowShortcuts.Action.toggleCaptions.combination?.title
 
     var body: some View {
         List {
@@ -111,7 +112,13 @@ struct SourcesView: View {
                 state.setAutomaticRule(rule, forRuleInput: input)
             }
         }
-        .onAppear { state.refresh() }
+        .onAppear {
+            state.refresh()
+            captionTitle = WindowShortcuts.Action.toggleCaptions.combination?.title
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ScreenShortcuts.didChange).receive(on: DispatchQueue.main)) { _ in
+            captionTitle = WindowShortcuts.Action.toggleCaptions.combination?.title
+        }
     }
 
     /// Music suppression and per-app/process overrides (blacklist or always-on) for automatic captions.
@@ -319,8 +326,13 @@ struct SourcesView: View {
                     }
                     .glassButtonStyle(prominent: true).controlSize(.large)
                     .tint(state.running ? .red : .patter)
-                    .keyboardShortcut(.return, modifiers: .command)
+                    .windowShortcut(.toggleCaptions) {
+                        if state.running { state.stopAll() } else { state.start() }
+                    }
                     .disabled(!state.running && !state.canStart)
+                    .help(state.running
+                          ? WindowShortcuts.Action.toggleCaptions.help("Stop Captions", "停止字幕", title: captionTitle)
+                          : WindowShortcuts.Action.toggleCaptions.help("Start Captions", "开始字幕", title: captionTitle))
                 }
             }
         }

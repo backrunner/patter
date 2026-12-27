@@ -34,6 +34,8 @@ struct QuickPanelView: View {
     @AppStorage("captionClickThrough") private var clickThrough = false
     @AppStorage("captionPositionLocked") private var positionLocked = false
     @AppStorage(ScreenShortcuts.enabledKey) private var shortcuts = true
+    @State private var captionTitle = WindowShortcuts.Action.toggleCaptions.combination?.title
+    @State private var screenTitles: [ScreenShortcuts.Action: String] = [:]
 
     init(state: AppState, reader: ScreenTranslation, model: QuickPanelModel) {
         self.state = state
@@ -47,7 +49,7 @@ struct QuickPanelView: View {
             header
             if let issue = state.issue { notice(issue) }
             updateBanner
-            if !conflicts.found.isEmpty { shortcutBanner }
+            if conflicts.hasConflicts { shortcutBanner }
             translation
             captions
             if !state.active.isEmpty || !state.latest.isEmpty || model.floatingHidden { captionWindow }
@@ -57,6 +59,17 @@ struct QuickPanelView: View {
         .padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 8)
         .frame(width: 320)
         .tint(.patter)
+        .onAppear(perform: reloadShortcuts)
+        .onReceive(NotificationCenter.default.publisher(for: ScreenShortcuts.didChange).receive(on: DispatchQueue.main)) { _ in
+            reloadShortcuts()
+        }
+    }
+
+    private func reloadShortcuts() {
+        captionTitle = WindowShortcuts.Action.toggleCaptions.combination?.title
+        screenTitles = Dictionary(uniqueKeysWithValues: ScreenShortcuts.Action.allCases.compactMap { action in
+            action.combination.map { (action, $0.title) }
+        })
     }
 
     @ViewBuilder private var updateBanner: some View {
@@ -92,8 +105,8 @@ struct QuickPanelView: View {
         Button { model.perform(.open(.shortcuts)) } label: {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
-                Text(conflicts.found.count == 1 ? l("1 shortcut is already in use", "1 个快捷键已被占用")
-                     : l("\(conflicts.found.count) shortcuts are already in use", "\(conflicts.found.count) 个快捷键已被占用"))
+                Text(conflicts.totalCount == 1 ? l("1 shortcut is already in use", "1 个快捷键已被占用")
+                     : l("\(conflicts.totalCount) shortcuts are already in use", "\(conflicts.totalCount) 个快捷键已被占用"))
                     .font(.callout).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
             }
@@ -240,8 +253,13 @@ struct QuickPanelView: View {
             }
             .glassButtonStyle(prominent: true).controlSize(.large)
             .tint(state.running ? .red : .patter)
-            .keyboardShortcut(.return, modifiers: .command)
+            .windowShortcut(.toggleCaptions) {
+                if state.running { state.stopAll() } else { model.perform(.startCaptions) }
+            }
             .disabled(!state.running && !state.canStart)
+            .help(state.running
+                  ? WindowShortcuts.Action.toggleCaptions.help("Stop Captions", "停止字幕", title: captionTitle)
+                  : WindowShortcuts.Action.toggleCaptions.help("Start Captions", "开始字幕", title: captionTitle))
             .padding(.top, 4)
         }
         .padding(8)
@@ -332,7 +350,7 @@ struct QuickPanelView: View {
             VStack(spacing: 4) {
                 Image(systemName: icon).font(.system(size: 16, weight: .medium)).frame(height: 20)
                 Text(title).font(.caption).lineLimit(1).minimumScaleFactor(0.8)
-                if shortcuts, let keys = action.combination { Text(verbatim: keys.title).font(.caption2).foregroundStyle(.tertiary) }
+                if shortcuts, let keyTitle = screenTitles[action] { Text(verbatim: keyTitle).font(.caption2).foregroundStyle(.tertiary) }
             }
             .frame(maxWidth: .infinity).padding(.vertical, 9)
         }

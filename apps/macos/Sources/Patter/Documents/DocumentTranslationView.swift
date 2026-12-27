@@ -9,6 +9,8 @@ struct DocumentTranslationView: View {
     @AppStorage("screenTargetLanguage") private var target = PatterLanguages.localTarget
     @State private var engine: TranslationEngineSummary?
     @State private var dropping = false
+    @State private var previousTitle = WindowShortcuts.Action.previousPage.combination?.title
+    @State private var nextTitle = WindowShortcuts.Action.nextPage.combination?.title
 
     init(state: AppState, document: DocumentTranslation) {
         self.state = state; self.document = document; self.library = state.library
@@ -52,9 +54,17 @@ struct DocumentTranslationView: View {
             document.open(url, target: target, state: state)
             return true
         } isTargeted: { dropping = $0 }
-        .onAppear { engine = .current() }
+        .onAppear {
+            engine = .current()
+            previousTitle = WindowShortcuts.Action.previousPage.combination?.title
+            nextTitle = WindowShortcuts.Action.nextPage.combination?.title
+        }
         .onChange(of: document.working) { _, _ in engine = .current() }
         .onChange(of: target) { _, language in document.retarget(language) }
+        .onReceive(NotificationCenter.default.publisher(for: ScreenShortcuts.didChange).receive(on: DispatchQueue.main)) { _ in
+            previousTitle = WindowShortcuts.Action.previousPage.combination?.title
+            nextTitle = WindowShortcuts.Action.nextPage.combination?.title
+        }
     }
 
     private func choose() {
@@ -96,15 +106,19 @@ struct DocumentTranslationView: View {
 
     private var pager: some View {
         HStack(spacing: 6) {
-            Button { document.viewed -= 1 } label: { Image(systemName: "chevron.left") }
-                .disabled(document.viewed == 0).keyboardShortcut(.leftArrow, modifiers: .command)
-                .help(l("Previous page (⌘←)", "上一页（⌘←）")).accessibilityLabel(l("Previous page", "上一页"))
+            Button { if document.viewed > 0 { document.viewed -= 1 } } label: { Image(systemName: "chevron.left") }
+                .windowShortcut(.previousPage) { if document.viewed > 0 { document.viewed -= 1 } }
+                .disabled(document.viewed == 0)
+                .help(WindowShortcuts.Action.previousPage.help("Previous page", "上一页", title: previousTitle))
+                .accessibilityLabel(l("Previous page", "上一页"))
             TextField(l("Page", "页码"), value: Binding(get: { document.viewed + 1 }, set: { document.viewed = min(max(1, $0), document.pages.count) - 1 }), format: .number.grouping(.never))
                 .labelsHidden().textFieldStyle(.roundedBorder).multilineTextAlignment(.center).monospacedDigit().frame(width: 46)
             Text(l("of \(document.pages.count)", "/ \(document.pages.count) 页")).monospacedDigit().foregroundStyle(.secondary)
-            Button { document.viewed += 1 } label: { Image(systemName: "chevron.right") }
-                .disabled(document.viewed >= document.pages.count - 1).keyboardShortcut(.rightArrow, modifiers: .command)
-                .help(l("Next page (⌘→)", "下一页（⌘→）")).accessibilityLabel(l("Next page", "下一页"))
+            Button { if document.viewed < document.pages.count - 1 { document.viewed += 1 } } label: { Image(systemName: "chevron.right") }
+                .windowShortcut(.nextPage) { if document.viewed < document.pages.count - 1 { document.viewed += 1 } }
+                .disabled(document.viewed >= document.pages.count - 1)
+                .help(WindowShortcuts.Action.nextPage.help("Next page", "下一页", title: nextTitle))
+                .accessibilityLabel(l("Next page", "下一页"))
         }
     }
 
