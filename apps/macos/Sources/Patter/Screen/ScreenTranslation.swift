@@ -381,6 +381,7 @@ final class ScreenTranslation: ObservableObject {
 
     func readSelectedText(target: String, state: AppState, onResult: (() -> Void)? = nil) {
         clear()
+        TextTranslationService.prewarm(target: target)
         let token = generation
         busy = true
         status = l("Reading selected text…", "正在读取选中文字…")
@@ -417,6 +418,9 @@ final class ScreenTranslation: ObservableObject {
         guard let screen = NSScreen.screens.first(where: {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
         }) ?? NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
+        // Warm the local translation worker concurrently while the user drags the region crosshair
+        // or while ScreenCaptureKit + Vision OCR reads the display.
+        TextTranslationService.prewarm(target: target)
         func begin(_ local: CGRect) {
             let frame = local.offsetBy(dx: screen.frame.minX, dy: screen.frame.minY)
             run(repeatCapture: continuous, frame: frame, cacheScope: target, onProblem: onProblem,

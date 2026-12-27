@@ -76,6 +76,15 @@ enum FusedOps {
     }
 
     static func fuse(_ layers: [Linear]) -> Linear? {
+        var pending = [MLXArray]()
+        guard let fused = fuseDeferred(layers, pendingEval: &pending) else { return nil }
+        if !pending.isEmpty { eval(pending) }
+        return fused
+    }
+
+    /// Constructs a fused `Linear` / `QuantizedLinear` lazily without committing an immediate
+    /// Metal command buffer, allowing callers to batch `eval` across multi-layer chunks.
+    static func fuseDeferred(_ layers: [Linear], pendingEval: inout [MLXArray]) -> Linear? {
         guard layers.count >= 2 else { return nil }
         for i in 1..<layers.count {
             guard canFuse(layers[0], layers[i]) else { return nil }
@@ -87,9 +96,10 @@ enum FusedOps {
             let scales = MLX.concatenated(qs.map(\.scales), axis: 0)
             let biases: MLXArray? = q0.biases != nil ? MLX.concatenated(qs.compactMap(\.biases), axis: 0) : nil
             let bias: MLXArray? = q0.bias != nil ? MLX.concatenated(qs.compactMap(\.bias), axis: 0) : nil
-            eval(weight, scales)
-            if let biases { eval(biases) }
-            if let bias { eval(bias) }
+            pendingEval.append(weight)
+            pendingEval.append(scales)
+            if let biases { pendingEval.append(biases) }
+            if let bias { pendingEval.append(bias) }
             return QuantizedLinear(
                 weight: weight,
                 bias: bias,
@@ -103,8 +113,8 @@ enum FusedOps {
         } else {
             let weight = MLX.concatenated(layers.map(\.weight), axis: 0)
             let bias: MLXArray? = layers[0].bias != nil ? MLX.concatenated(layers.compactMap(\.bias), axis: 0) : nil
-            eval(weight)
-            if let bias { eval(bias) }
+            pendingEval.append(weight)
+            if let bias { pendingEval.append(bias) }
             return Linear(weight: weight, bias: bias)
         }
     }
@@ -112,7 +122,14 @@ enum FusedOps {
     /// Fuses `[wq, wk, wv]` even when some projections carry an additive bias (`wq, wv`) and others do not (`wk`),
     /// synthesizing a zero bias vector for the bias-free rows (works for both `Linear` and `QuantizedLinear`).
     static func fuseAligningBiases(_ layers: [Linear]) -> Linear? {
-        if let direct = fuse(layers) { return direct }
+        var pending = [MLXArray]()
+        guard let fused = fuseAligningBiasesDeferred(layers, pendingEval: &pending) else { return nil }
+        if !pending.isEmpty { eval(pending) }
+        return fused
+    }
+
+    static func fuseAligningBiasesDeferred(_ layers: [Linear], pendingEval: inout [MLXArray]) -> Linear? {
+        if let direct = fuseDeferred(layers, pendingEval: &pendingEval) { return direct }
         guard layers.count >= 2,
               let sampleBias = layers.compactMap(\.bias).first else {
             return nil
@@ -134,7 +151,6 @@ enum FusedOps {
             let aligned: [Linear] = qs.map { q in
                 if q.bias != nil { return q }
                 let zeroB = MLXArray.zeros([q.shape.0], dtype: biasDType)
-                eval(zeroB)
                 return QuantizedLinear(
                     weight: q.weight,
                     bias: zeroB,
@@ -146,16 +162,41 @@ enum FusedOps {
                     globalScale: nil
                 )
             }
-            return fuse(aligned)
+            return fuseDeferred(aligned, pendingEval: &pendingEval)
         } else {
             guard layers.allSatisfy({ !($0 is QuantizedLinear) }) else { return nil }
             let aligned: [Linear] = layers.map { l in
                 if l.bias != nil { return l }
                 let zeroB = MLXArray.zeros([l.weight.dim(0)], dtype: biasDType)
-                eval(zeroB)
                 return Linear(weight: l.weight, bias: zeroB)
             }
-            return fuse(aligned)
+            return fuseDeferred(aligned, pendingEval: &pendingEval)
+        }
+    }
+
+    /// Evaluates deferred fused tensors and releases replaced unfused buffers in bounded 8-layer chunks.
+    /// Cuts cold-start Metal command buffer barriers from 128–340 down to 4 while reducing transient peak RAM by 4x.
+    static func materializeAndReleaseChunks(
+        _ chunks: [(tensors: [MLXArray], replaced: [Linear])],
+        groupSize: Int = 8
+    ) {
+        let step = max(1, groupSize)
+        var start = 0
+        while start < chunks.count {
+            let end = min(start + step, chunks.count)
+            var batchEval = [MLXArray]()
+            var batchReplaced = [Linear]()
+            for idx in start..<end {
+                batchEval.append(contentsOf: chunks[idx].tensors)
+                batchReplaced.append(contentsOf: chunks[idx].replaced)
+            }
+            if !batchEval.isEmpty {
+                eval(batchEval)
+            }
+            if !batchReplaced.isEmpty {
+                releaseReplaced(batchReplaced)
+            }
+            start = end
         }
     }
 
@@ -196,6 +237,7 @@ enum FusedOps {
 /// (`FastHunyuanRunner` for Hy-MT3 / HY-MT, `FastQwen3TextRunner` for Qwen3).
 protocol FastTextTranslationRunner: AnyObject, Sendable {
     var layerCount: Int { get }
+    var numQueryHeads: Int { get }
     /// Populates KV cache for a static prompt prefix WITHOUT running the large vocab `lm_head`.
     func prefillOnly(_ tokens: MLXArray, cache: [any MLXLMCommon.KVCache])
     /// Prefills suffix tokens and projects ONLY the final token through `lm_head` -> greedy token `[1]`.
@@ -279,8 +321,12 @@ private func extractPrivateMLXArray(_ object: Any, named target: String) -> MLXA
 }
 
 /// Extracts `(base, scale, traditional)` from a standard full-headDim `MLXNN.RoPE`
-/// and precomputes its `[headDim/2]` float32 inverse frequency vector.
-private func extractRoPEInvFreqAndStyle(from rope: Any, headDim: Int) -> (invFreq: MLXArray, traditional: Bool)? {
+/// and precomputes its `[headDim/2]` float32 inverse frequency vector (deduplicated via `cache`).
+private func extractRoPEInvFreqAndStyle(
+    from rope: Any,
+    headDim: Int,
+    cache: inout [String: MLXArray]
+) -> (invFreq: MLXArray, traditional: Bool)? {
     guard rope is MLXNN.RoPE, headDim == 64 || headDim == 128 || headDim == 256 else { return nil }
     var dims: Int?
     var traditional: Bool?
@@ -296,13 +342,20 @@ private func extractRoPEInvFreqAndStyle(from rope: Any, headDim: Int) -> (invFre
         }
     }
     guard dims == headDim, let traditional, let base, let scale else { return nil }
-    return (FusedMetalKernels.makeInvFreq(headDim: headDim, base: base, scale: scale), traditional)
+    let key = "\(headDim)|\(base.bitPattern)|\(scale.bitPattern)"
+    if let existing = cache[key] {
+        return (existing, traditional)
+    }
+    let built = FusedMetalKernels.makeInvFreq(headDim: headDim, base: base, scale: scale)
+    cache[key] = built
+    return (built, traditional)
 }
 
 /// Extracts `(base, scale)` from a standard non-traditional full-headDim `MLXNN.RoPE`
 /// and precomputes its `[headDim/2]` float32 inverse frequency vector for `FusedMetalKernels.qkNormRoPE`.
 private func extractStandardRoPEInvFreq(from rope: Any, headDim: Int) -> MLXArray? {
-    guard let info = extractRoPEInvFreqAndStyle(from: rope, headDim: headDim), !info.traditional else {
+    var cache = [String: MLXArray]()
+    guard let info = extractRoPEInvFreqAndStyle(from: rope, headDim: headDim, cache: &cache), !info.traditional else {
         return nil
     }
     return info.invFreq
@@ -344,6 +397,7 @@ final class FastHunyuanRunner: FastTextTranslationRunner, @unchecked Sendable {
     private let layers: [Layer]
 
     var layerCount: Int { layers.count }
+    var numQueryHeads: Int { layers.first?.numHeads ?? 0 }
 
     init?(wrapping model: any MLXLMCommon.LanguageModel) {
         guard let hunyuan = model as? HunyuanModel else { return nil }
@@ -358,9 +412,12 @@ final class FastHunyuanRunner: FastTextTranslationRunner, @unchecked Sendable {
         let epsVal = finalNorm.eps
         var built = [Layer]()
         built.reserveCapacity(rawLayers.count)
-        var replaced = [Linear]()
+        var fusionChunks = [(tensors: [MLXArray], replaced: [Linear])]()
+        fusionChunks.reserveCapacity(rawLayers.count)
 
         for (i, blk) in rawLayers.enumerated() {
+            var layerEval = [MLXArray]()
+            var layerReplaced = [Linear]()
             guard let inNorm = FusedOps.childModule(blk, key: "input_layernorm") as? RMSNorm,
                   let postNorm = FusedOps.childModule(blk, key: "post_attention_layernorm") as? RMSNorm,
                   let attn = FusedOps.childModule(blk, key: "self_attn"),
@@ -373,7 +430,7 @@ final class FastHunyuanRunner: FastTextTranslationRunner, @unchecked Sendable {
                   let gate = FusedOps.childModule(mlp, key: "gate_proj") as? Linear,
                   let up = FusedOps.childModule(mlp, key: "up_proj") as? Linear,
                   let down = FusedOps.childModule(mlp, key: "down_proj") as? Linear,
-                  let gateUp = FusedOps.fuse([gate, up]) else {
+                  let gateUp = FusedOps.fuseDeferred([gate, up], pendingEval: &layerEval) else {
                 return nil
             }
             guard abs(inNorm.eps - epsVal) < 1e-12 && abs(postNorm.eps - epsVal) < 1e-12 else { return nil }
@@ -392,16 +449,17 @@ final class FastHunyuanRunner: FastTextTranslationRunner, @unchecked Sendable {
             let numHeads = qDim / headDim
 
             let qkv: SharedQKVProjection
-            if let fusedAll = FusedOps.fuse([wq, wk, wv]) {
+            if let fusedAll = FusedOps.fuseDeferred([wq, wk, wv], pendingEval: &layerEval) {
                 qkv = .fusedQKV(fusedAll, qDim: qDim, kDim: kDim)
-                replaced.append(contentsOf: [wq, wk, wv])
-            } else if let fusedQK = FusedOps.fuse([wq, wk]) {
+                layerReplaced.append(contentsOf: [wq, wk, wv])
+            } else if let fusedQK = FusedOps.fuseDeferred([wq, wk], pendingEval: &layerEval) {
                 qkv = .fusedQKAndV(qk: fusedQK, v: wv, qDim: qDim)
-                replaced.append(contentsOf: [wq, wk])
+                layerReplaced.append(contentsOf: [wq, wk])
             } else {
                 qkv = .separate(q: wq, k: wk, v: wv)
             }
-            replaced.append(contentsOf: [gate, up])
+            layerReplaced.append(contentsOf: [gate, up])
+            fusionChunks.append((tensors: layerEval, replaced: layerReplaced))
 
             built.append(Layer(
                 inputNormW: inNorm.weight,
@@ -430,8 +488,8 @@ final class FastHunyuanRunner: FastTextTranslationRunner, @unchecked Sendable {
             extractedInvFreq = nil
         }
 
-        // All layers succeeded: release replaced unfused buffers to keep active memory unchanged.
-        FusedOps.releaseReplaced(replaced)
+        // All layers validated: materialize fused weights and release originals in 8-layer chunks.
+        FusedOps.materializeAndReleaseChunks(fusionChunks)
         Memory.clearCache()
 
         self.embedTokens = embed
@@ -709,6 +767,7 @@ final class FastQwen3TextRunner: FastTextTranslationRunner, @unchecked Sendable 
     private let layers: [Layer]
 
     var layerCount: Int { layers.count }
+    var numQueryHeads: Int { layers.first?.numHeads ?? 0 }
 
     init?(wrapping model: any MLXLMCommon.LanguageModel) {
         guard let qwen = model as? Qwen3Model else { return nil }
@@ -730,9 +789,12 @@ final class FastQwen3TextRunner: FastTextTranslationRunner, @unchecked Sendable 
         let epsVal = finalNorm.eps
         var built = [Layer]()
         built.reserveCapacity(rawLayers.count)
-        var replaced = [Linear]()
+        var fusionChunks = [(tensors: [MLXArray], replaced: [Linear])]()
+        fusionChunks.reserveCapacity(rawLayers.count)
 
         for (i, blk) in rawLayers.enumerated() {
+            var layerEval = [MLXArray]()
+            var layerReplaced = [Linear]()
             guard let inNorm = FusedOps.childModule(blk, key: "input_layernorm") as? RMSNorm,
                   let postNorm = FusedOps.childModule(blk, key: "post_attention_layernorm") as? RMSNorm,
                   let attn = FusedOps.childModule(blk, key: "self_attn"),
@@ -748,7 +810,7 @@ final class FastQwen3TextRunner: FastTextTranslationRunner, @unchecked Sendable 
                   let gate = FusedOps.childModule(mlp, key: "gate_proj") as? Linear,
                   let up = FusedOps.childModule(mlp, key: "up_proj") as? Linear,
                   let down = FusedOps.childModule(mlp, key: "down_proj") as? Linear,
-                  let gateUp = FusedOps.fuse([gate, up]) else {
+                  let gateUp = FusedOps.fuseDeferred([gate, up], pendingEval: &layerEval) else {
                 return nil
             }
             guard abs(inNorm.eps - epsVal) < 1e-12
@@ -765,16 +827,17 @@ final class FastQwen3TextRunner: FastTextTranslationRunner, @unchecked Sendable 
             let numHeads = qDim / headDim
 
             let qkv: SharedQKVProjection
-            if let fusedAll = FusedOps.fuse([wq, wk, wv]) {
+            if let fusedAll = FusedOps.fuseDeferred([wq, wk, wv], pendingEval: &layerEval) {
                 qkv = .fusedQKV(fusedAll, qDim: qDim, kDim: kDim)
-                replaced.append(contentsOf: [wq, wk, wv])
-            } else if let fusedQK = FusedOps.fuse([wq, wk]) {
+                layerReplaced.append(contentsOf: [wq, wk, wv])
+            } else if let fusedQK = FusedOps.fuseDeferred([wq, wk], pendingEval: &layerEval) {
                 qkv = .fusedQKAndV(qk: fusedQK, v: wv, qDim: qDim)
-                replaced.append(contentsOf: [wq, wk])
+                layerReplaced.append(contentsOf: [wq, wk])
             } else {
                 qkv = .separate(q: wq, k: wk, v: wv)
             }
-            replaced.append(contentsOf: [gate, up])
+            layerReplaced.append(contentsOf: [gate, up])
+            fusionChunks.append((tensors: layerEval, replaced: layerReplaced))
 
             built.append(Layer(
                 inputNormW: inNorm.weight,
@@ -795,7 +858,7 @@ final class FastQwen3TextRunner: FastTextTranslationRunner, @unchecked Sendable 
 
         let sharedInvFreq = extractStandardRoPEInvFreq(from: built[0].rope, headDim: built[0].headDim)
 
-        FusedOps.releaseReplaced(replaced)
+        FusedOps.materializeAndReleaseChunks(fusionChunks)
         Memory.clearCache()
 
         self.embedTokens = embed
@@ -1042,6 +1105,7 @@ final class FastStandardTransformerRunner: FastTextTranslationRunner, @unchecked
     private let layers: [Layer]
 
     var layerCount: Int { layers.count }
+    var numQueryHeads: Int { layers.first?.numHeads ?? 0 }
 
     init?(wrapping model: any MLXLMCommon.LanguageModel) {
         let inner: Module
@@ -1070,9 +1134,13 @@ final class FastStandardTransformerRunner: FastTextTranslationRunner, @unchecked
         let epsVal = finalNorm.eps
         var built = [Layer]()
         built.reserveCapacity(rawLayers.count)
-        var replaced = [Linear]()
+        var fusionChunks = [(tensors: [MLXArray], replaced: [Linear])]()
+        fusionChunks.reserveCapacity(rawLayers.count)
+        var ropeFreqCache = [String: MLXArray]()
 
         for (i, blk) in rawLayers.enumerated() {
+            var layerEval = [MLXArray]()
+            var layerReplaced = [Linear]()
             guard let inNorm = FusedOps.childModule(blk, key: "input_layernorm") as? RMSNorm,
                   let postNorm = FusedOps.childModule(blk, key: "post_attention_layernorm") as? RMSNorm,
                   let attn = FusedOps.childModule(blk, key: "self_attn"),
@@ -1087,7 +1155,7 @@ final class FastStandardTransformerRunner: FastTextTranslationRunner, @unchecked
                   let gate = FusedOps.childModule(mlp, key: "gate_proj") as? Linear,
                   let up = FusedOps.childModule(mlp, key: "up_proj") as? Linear,
                   let down = FusedOps.childModule(mlp, key: "down_proj") as? Linear,
-                  let gateUp = FusedOps.fuse([gate, up]) else {
+                  let gateUp = FusedOps.fuseDeferred([gate, up], pendingEval: &layerEval) else {
                 return nil
             }
             guard abs(inNorm.eps - epsVal) < 1e-12 && abs(postNorm.eps - epsVal) < 1e-12 else { return nil }
@@ -1101,18 +1169,19 @@ final class FastStandardTransformerRunner: FastTextTranslationRunner, @unchecked
             let numHeads = qDim / headDim
 
             let qkv: SharedQKVProjection
-            if let fusedAll = FusedOps.fuseAligningBiases([wq, wk, wv]) {
+            if let fusedAll = FusedOps.fuseAligningBiasesDeferred([wq, wk, wv], pendingEval: &layerEval) {
                 qkv = .fusedQKV(fusedAll, qDim: qDim, kDim: kDim)
-                replaced.append(contentsOf: [wq, wk, wv])
-            } else if let fusedQK = FusedOps.fuseAligningBiases([wq, wk]) {
+                layerReplaced.append(contentsOf: [wq, wk, wv])
+            } else if let fusedQK = FusedOps.fuseAligningBiasesDeferred([wq, wk], pendingEval: &layerEval) {
                 qkv = .fusedQKAndV(qk: fusedQK, v: wv, qDim: qDim)
-                replaced.append(contentsOf: [wq, wk])
+                layerReplaced.append(contentsOf: [wq, wk])
             } else {
                 qkv = .separate(q: wq, k: wk, v: wv)
             }
-            replaced.append(contentsOf: [gate, up])
+            layerReplaced.append(contentsOf: [gate, up])
+            fusionChunks.append((tensors: layerEval, replaced: layerReplaced))
 
-            let ropeInfo = extractRoPEInvFreqAndStyle(from: rope, headDim: headDim)
+            let ropeInfo = extractRoPEInvFreqAndStyle(from: rope, headDim: headDim, cache: &ropeFreqCache)
             built.append(Layer(
                 inputNormW: inNorm.weight,
                 postNormW: postNorm.weight,
@@ -1130,7 +1199,7 @@ final class FastStandardTransformerRunner: FastTextTranslationRunner, @unchecked
             ))
         }
 
-        FusedOps.releaseReplaced(replaced)
+        FusedOps.materializeAndReleaseChunks(fusionChunks)
         Memory.clearCache()
 
         self.embedTokens = embed
@@ -1361,8 +1430,12 @@ final class FastGemma3TextRunner: FastTextTranslationRunner, @unchecked Sendable
     private let layers: [Layer]
 
     var layerCount: Int { layers.count }
+    var numQueryHeads: Int { layers.first?.numHeads ?? 0 }
 
-    private static func extractGemmaRMSNorm(_ mod: Module) -> (foldedWeight: MLXArray, eps: Float)? {
+    private static func extractGemmaRMSNorm(
+        _ mod: Module,
+        pendingEval: inout [MLXArray]
+    ) -> (foldedWeight: MLXArray, eps: Float)? {
         guard let rawW = extractPrivateMLXArray(mod, named: "weight") else { return nil }
         var eps: Float?
         for child in Mirror(reflecting: mod).children where child.label == "eps" {
@@ -1370,16 +1443,17 @@ final class FastGemma3TextRunner: FastTextTranslationRunner, @unchecked Sendable
         }
         guard let eps else { return nil }
         let folded = 1.0 + rawW
-        eval(folded)
+        pendingEval.append(folded)
         return (folded, eps)
     }
 
     init?(wrapping model: any MLXLMCommon.LanguageModel) {
         guard let gemma3 = model as? Gemma3TextModel else { return nil }
+        var rootEval = [MLXArray]()
         let inner = gemma3.model
         guard let embed = FusedOps.childModule(inner, key: "embed_tokens") as? Embedding,
               let finalNormMod = FusedOps.childModule(inner, key: "norm"),
-              let (finalW, epsVal) = Self.extractGemmaRMSNorm(finalNormMod),
+              let (finalW, epsVal) = Self.extractGemmaRMSNorm(finalNormMod, pendingEval: &rootEval),
               let rawLayers = FusedOps.childArray(inner, key: "layers"),
               !rawLayers.isEmpty,
               let head = FusedOps.childModule(gemma3, key: "lm_head") as? Linear else {
@@ -1401,21 +1475,26 @@ final class FastGemma3TextRunner: FastTextTranslationRunner, @unchecked Sendable
         }
 
         let scaleBF16 = MLXArray(sqrt(Float(finalW.dim(0))), dtype: .bfloat16)
-        eval(scaleBF16)
+        rootEval.append(scaleBF16)
 
         var built = [Layer]()
         built.reserveCapacity(rawLayers.count)
-        var replaced = [Linear]()
+        var fusionChunks = [(tensors: [MLXArray], replaced: [Linear])]()
+        fusionChunks.reserveCapacity(rawLayers.count + 1)
+        fusionChunks.append((tensors: rootEval, replaced: []))
+        var ropeFreqCache = [String: MLXArray]()
 
         for blk in rawLayers {
+            var layerEval = [MLXArray]()
+            var layerReplaced = [Linear]()
             guard let inNormMod = FusedOps.childModule(blk, key: "input_layernorm"),
                   let postAttnMod = FusedOps.childModule(blk, key: "post_attention_layernorm"),
                   let preFFNMod = FusedOps.childModule(blk, key: "pre_feedforward_layernorm"),
                   let postFFNMod = FusedOps.childModule(blk, key: "post_feedforward_layernorm"),
-                  let (inW, e1) = Self.extractGemmaRMSNorm(inNormMod),
-                  let (postAW, e2) = Self.extractGemmaRMSNorm(postAttnMod),
-                  let (preFW, e3) = Self.extractGemmaRMSNorm(preFFNMod),
-                  let (postFW, e4) = Self.extractGemmaRMSNorm(postFFNMod),
+                  let (inW, e1) = Self.extractGemmaRMSNorm(inNormMod, pendingEval: &layerEval),
+                  let (postAW, e2) = Self.extractGemmaRMSNorm(postAttnMod, pendingEval: &layerEval),
+                  let (preFW, e3) = Self.extractGemmaRMSNorm(preFFNMod, pendingEval: &layerEval),
+                  let (postFW, e4) = Self.extractGemmaRMSNorm(postFFNMod, pendingEval: &layerEval),
                   abs(e1 - epsVal) < 1e-12, abs(e2 - epsVal) < 1e-12,
                   abs(e3 - epsVal) < 1e-12, abs(e4 - epsVal) < 1e-12,
                   let attn = FusedOps.childModule(blk, key: "self_attn"),
@@ -1426,14 +1505,14 @@ final class FastGemma3TextRunner: FastTextTranslationRunner, @unchecked Sendable
                   let wo = FusedOps.childModule(attn, key: "o_proj") as? Linear,
                   let qNormMod = FusedOps.childModule(attn, key: "q_norm"),
                   let kNormMod = FusedOps.childModule(attn, key: "k_norm"),
-                  let (qNW, eq) = Self.extractGemmaRMSNorm(qNormMod),
-                  let (kNW, ek) = Self.extractGemmaRMSNorm(kNormMod),
+                  let (qNW, eq) = Self.extractGemmaRMSNorm(qNormMod, pendingEval: &layerEval),
+                  let (kNW, ek) = Self.extractGemmaRMSNorm(kNormMod, pendingEval: &layerEval),
                   abs(eq - epsVal) < 1e-12, abs(ek - epsVal) < 1e-12,
                   let rope = FusedOps.childModule(attn, key: "rope") as? (any MLXLMCommon.RoPELayer),
                   let gate = FusedOps.childModule(mlp, key: "gate_proj") as? Linear,
                   let up = FusedOps.childModule(mlp, key: "up_proj") as? Linear,
                   let down = FusedOps.childModule(mlp, key: "down_proj") as? Linear,
-                  let gateUp = FusedOps.fuse([gate, up]) else {
+                  let gateUp = FusedOps.fuseDeferred([gate, up], pendingEval: &layerEval) else {
                 return nil
             }
 
@@ -1462,18 +1541,19 @@ final class FastGemma3TextRunner: FastTextTranslationRunner, @unchecked Sendable
             }
 
             let qkv: SharedQKVProjection
-            if let fusedAll = FusedOps.fuseAligningBiases([wq, wk, wv]) {
+            if let fusedAll = FusedOps.fuseAligningBiasesDeferred([wq, wk, wv], pendingEval: &layerEval) {
                 qkv = .fusedQKV(fusedAll, qDim: qDim, kDim: kDim)
-                replaced.append(contentsOf: [wq, wk, wv])
-            } else if let fusedQK = FusedOps.fuseAligningBiases([wq, wk]) {
+                layerReplaced.append(contentsOf: [wq, wk, wv])
+            } else if let fusedQK = FusedOps.fuseAligningBiasesDeferred([wq, wk], pendingEval: &layerEval) {
                 qkv = .fusedQKAndV(qk: fusedQK, v: wv, qDim: qDim)
-                replaced.append(contentsOf: [wq, wk])
+                layerReplaced.append(contentsOf: [wq, wk])
             } else {
                 qkv = .separate(q: wq, k: wk, v: wv)
             }
-            replaced.append(contentsOf: [gate, up])
+            layerReplaced.append(contentsOf: [gate, up])
+            fusionChunks.append((tensors: layerEval, replaced: layerReplaced))
 
-            let ropeInfo = extractRoPEInvFreqAndStyle(from: rope, headDim: headDim)
+            let ropeInfo = extractRoPEInvFreqAndStyle(from: rope, headDim: headDim, cache: &ropeFreqCache)
             built.append(Layer(
                 inputNormW: inW,
                 postAttnNormW: postAW,
@@ -1496,7 +1576,7 @@ final class FastGemma3TextRunner: FastTextTranslationRunner, @unchecked Sendable
             ))
         }
 
-        FusedOps.releaseReplaced(replaced)
+        FusedOps.materializeAndReleaseChunks(fusionChunks)
         Memory.clearCache()
 
         self.embedTokens = embed

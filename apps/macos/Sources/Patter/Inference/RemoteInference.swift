@@ -330,12 +330,22 @@ actor TextTranslationService {
         let target: String
         let language: String?
         let model: LocalModelSetup
+        let onPartial: ((String) -> Void)?
         let continuation: CheckedContinuation<String, Error>
     }
     private var pending = [Job]()
     private var cancelledIDs = Set<UUID>()
     private var current: UUID?
     private var work: Task<Void,Never>?
+
+    /// Speculatively warms the local translation worker and prompt prefix KV cache when local MLX is selected.
+    /// Safe no-op when a remote endpoint is configured for `source`, or when local MT weights are absent.
+    nonisolated static func prewarm(source: String? = nil, target: String? = nil) {
+        guard let route = try? TextTranslationRoute.selected(source: source),
+              route.endpoint == nil else { return }
+        let resolvedTarget = (target?.isEmpty == false) ? target : TranslationDirection.primary()
+        LocalInferencePool.shared.prewarm(setup: route.model, targetLanguage: resolvedTarget)
+    }
 
     func translateBatch(_ texts: [String], to target: String, source: String? = nil,
                         snapshot: TextTranslationRoute? = nil) async throws -> [String] {
@@ -385,7 +395,7 @@ actor TextTranslationService {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                pending.append(Job(id:id, text:text, target:target, language:language, model:route.model, continuation:continuation))
+                pending.append(Job(id:id, text:text, target:target, language:language, model:route.model, onPartial:onPartial, continuation:continuation))
                 pump()
             }
         } onCancel: { Task { await self.cancel(id) } }
@@ -407,7 +417,13 @@ actor TextTranslationService {
         current = job.id
         work = Task {
             do {
-                let value = try await translateLocally([job.text], target: job.target, language: job.language, model: job.model)[0]
+                let value = try await translateLocally(
+                    [job.text],
+                    target: job.target,
+                    language: job.language,
+                    model: job.model,
+                    onPartial: job.onPartial
+                )[0]
                 try Task.checkCancellation()
                 job.continuation.resume(returning:value)
             } catch {
@@ -420,9 +436,10 @@ actor TextTranslationService {
     }
     /// Yield the shared model slot between micro-batches of long documents so waiting
     /// captions can begin before the remainder of a page or OCR region.
-    private func translateLocally(_ texts: [String], target: String, language: String? = nil, model: LocalModelSetup) async throws -> [String] {
-        try await Self.translateBlocks(texts, target: target, language: language) { input in
-            let reply = try await LocalInferencePool.shared.perform(input, owner: nil, setup: model)
+    private func translateLocally(_ texts: [String], target: String, language: String? = nil,
+                                  model: LocalModelSetup, onPartial: ((String) -> Void)? = nil) async throws -> [String] {
+        try await Self.translateBlocks(texts, target: target, language: language, onPartial: onPartial) { input, partialReply in
+            let reply = try await LocalInferencePool.shared.perform(input, owner: nil, setup: model, original: partialReply)
             let source = input.texts ?? [input.text ?? ""], output = reply.translations ?? [reply.translation].compactMap { $0 }
             if !output.isEmpty, output != source {
                 UsageLedger.shared.record(provider: "", model: model.translationName, usage: TokenUsage(source: source, output: output))
@@ -447,6 +464,14 @@ actor TextTranslationService {
     // Keep whitespace outside the model and return each translation to its original block.
     static func translateBlocks(_ texts: [String], target: String, language: String? = nil,
                                 perform: (LocalInferenceInput) async throws -> InferenceResult) async throws -> [String] {
+        try await translateBlocks(texts, target: target, language: language, onPartial: nil) { input, _ in
+            try await perform(input)
+        }
+    }
+
+    static func translateBlocks(_ texts: [String], target: String, language: String? = nil,
+                                onPartial: ((String) -> Void)?,
+                                perform: (LocalInferenceInput, ((InferenceResult) -> Void)?) async throws -> InferenceResult) async throws -> [String] {
         let destination = TranslationTarget(target)
         var outputs = [String](repeating: "", count: texts.count)
         var tails = outputs
@@ -483,22 +508,40 @@ actor TextTranslationService {
             }
         }
 
+        let streamInteractive = (texts.count == 1 && onPartial != nil)
         var cursor = 0
         while cursor < segments.count {
             try Task.checkCancellation()
             var end = cursor + 1
-            var bytes = segments[cursor].source.utf8.count
-            while end < segments.count && end - cursor < 8 {
-                bytes += segments[end].source.utf8.count
-                if bytes > 32_768 { break }
-                end += 1
+            // When streaming interactive text to the user, decode segment 0 immediately with Token-1
+            // partials rather than waiting for an entire 8-paragraph batch to complete before showing text.
+            if !(streamInteractive && cursor == 0) {
+                var bytes = segments[cursor].source.utf8.count
+                while end < segments.count && end - cursor < 8 {
+                    bytes += segments[end].source.utf8.count
+                    if bytes > 32_768 { break }
+                    end += 1
+                }
             }
             let slice = segments[cursor..<end]
             var input = slice.count == 1
                 ? LocalInferenceInput(targetLanguage: target, text: segments[cursor].source)
                 : LocalInferenceInput(targetLanguage: target, texts: slice.map(\.source))
             if let language { input.sourceLanguage = language; input.requiresTranslation = true }
-            let reply = try await perform(input)
+            let partialBridge: ((InferenceResult) -> Void)?
+            if streamInteractive, slice.count == 1, let onPartial {
+                let prefixOutput = outputs[0] + segments[cursor].leadingWhitespace
+                let tailSuffix = (end == segments.count) ? tails[0] : ""
+                partialBridge = { reply in
+                    guard reply.stage == "partial",
+                          let partial = reply.translation,
+                          !partial.isEmpty else { return }
+                    onPartial(prefixOutput + partial + tailSuffix)
+                }
+            } else {
+                partialBridge = nil
+            }
+            let reply = try await perform(input, partialBridge)
             try Task.checkCancellation()
             if let error = reply.translationError { throw PatterError(error) }
             let results = slice.count == 1 ? (reply.translation ?? reply.text).map { [$0] } : reply.translations
@@ -508,6 +551,9 @@ actor TextTranslationService {
             }
             for (segment, translated) in zip(slice, results) {
                 outputs[segment.index] += segment.leadingWhitespace + translated
+            }
+            if streamInteractive, end < segments.count, let onPartial {
+                onPartial(outputs[0])
             }
             cursor = end
         }

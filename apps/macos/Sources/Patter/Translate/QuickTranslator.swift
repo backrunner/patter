@@ -77,6 +77,7 @@ final class QuickTranslator: ObservableObject {
     let clock: () -> Date
     let translate: (String, String, String?, String?, @escaping (String) -> Void) async throws -> String
     let applyInput: (InputDestination, String, Set<String>) async throws -> Void
+    let prewarm: (String?, String?) -> Void
 
     init(voiceInput: VoiceInput = VoiceInput(),
          defaults: UserDefaults = .standard,
@@ -84,12 +85,15 @@ final class QuickTranslator: ObservableObject {
         try await TextTranslationService.shared.translate(text, to: target, source: app, from: language, onPartial: partial)
     }, applyInput: @escaping (InputDestination, String, Set<String>) async throws -> Void = { destination, text, excluded in
         try await SelectionAccess.apply(destination, translation: text, excluded: excluded)
+    }, prewarm: @escaping (String?, String?) -> Void = { app, target in
+        TextTranslationService.prewarm(source: app, target: target)
     }, clock: @escaping () -> Date = Date.init) {
         self.voiceInput = voiceInput
         self.defaults = defaults
         self.clock = clock
         self.translate = translate
         self.applyInput = applyInput
+        self.prewarm = prewarm
     }
 
     func resolved(_ text: String) -> TranslationDirection {
@@ -167,8 +171,13 @@ final class QuickTranslator: ObservableObject {
     func edited() {
         guard input != translated else { return }
         markTyped()
-        if input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
             resetManualLanguages(refreshing: false)
+        } else if engine?.exposure != .thirdParty {
+            // Wake the local worker immediately on the first keystroke so the 300 ms typing pause
+            // overlaps with model loading and prompt prefix KV warmup.
+            prewarm(sourceApp, target.isEmpty ? nil : target)
         }
         schedule(after: engine?.exposure == .thirdParty ? .milliseconds(800) : .milliseconds(300))
     }

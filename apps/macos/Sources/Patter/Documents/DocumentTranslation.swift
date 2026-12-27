@@ -39,6 +39,7 @@ final class DocumentTranslation: ObservableObject {
 
     func open(_ url: URL, target: String, state: AppState) {
         close()
+        TextTranslationService.prewarm(target: target)
         do {
             let translate: ([String], String) async throws -> [String] = { [weak state] texts, language in
                 guard let state else { throw CancellationError() }

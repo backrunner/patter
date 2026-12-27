@@ -160,6 +160,45 @@ private struct TranslationPart {
     let destination: TranslationTarget
 }
 
+/// Caches parsed `Tokenizer` instances (9–16 MB `tokenizer.json` BPE merges & vocab) across
+/// idle weight evictions so reloading a translation model skips JSON deserialization completely.
+private actor CachingTokenizerLoader: TokenizerLoader {
+    static let shared = CachingTokenizerLoader()
+    private let underlying = #huggingFaceTokenizerLoader()
+    private var cached: [String: (signature: String, tokenizer: any MLXLMCommon.Tokenizer)] = [:]
+
+    private static func signature(for directory: URL) -> String {
+        var parts = [String]()
+        for name in ["tokenizer.json", "tokenizer_config.json", "chat_template.jinja"] {
+            let url = directory.appending(path: name)
+            if let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+               let sz = vals.fileSize {
+                let mtime = Int64((vals.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000)
+                parts.append("\(name):\(sz):\(mtime)")
+            }
+        }
+        return parts.joined(separator: "|")
+    }
+
+    func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
+        let key = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let sig = Self.signature(for: directory)
+        if let entry = cached[key], entry.signature == sig {
+            return entry.tokenizer
+        }
+        let loaded = try await underlying.load(from: directory)
+        if cached.count >= 8, let firstKey = cached.keys.first {
+            cached.removeValue(forKey: firstKey)
+        }
+        cached[key] = (sig, loaded)
+        return loaded
+    }
+
+    func clear() {
+        cached.removeAll()
+    }
+}
+
 /// Thread-safe memory pressure flag bridged from GCD's memory pressure source into the serial worker loop.
 private final class PressureMonitor: @unchecked Sendable {
     private let lock = NSLock()
@@ -239,7 +278,9 @@ private final class Runtime {
     private var lastSep3Use: UInt64 = 0
     private var lastVoiceprintUse: UInt64 = 0
     private var lastOCRUse: UInt64 = 0
-    private static let idleEvictNS: UInt64 = 60_000_000_000 // 60 seconds
+    private static let idleEvictNS: UInt64 = 60_000_000_000 // 60s for auxiliary audio/OCR models
+    private static let heavyMTIdleEvictNS: UInt64 = 300_000_000_000 // 5m for >2.5 GB primary MT
+    private static let lightMTIdleEvictNS: UInt64 = 900_000_000_000 // 15m for <=2.5 GB lightweight/draft MT
     private static let cacheTrimWatermark = 24 * 1024 * 1024 // 24 MiB
 
     private static func currentFootprintBytes() -> Int {
@@ -405,10 +446,12 @@ private final class Runtime {
         activeOCR: Bool
     ) {
         let events = pressure.takePending()
+        let mtIsLight = options.mt.map(Self.isLightweightMT) ?? true
         if events.contains(.critical) {
             speech.clearTransientCaches()
             translationEngine.clearCachesForPressure()
             draftTranslationEngine.clearCachesForPressure()
+            Task { await CachingTokenizerLoader.shared.clear() }
             if !activeDraftMT { evictDraftMT() }
             if !activeMT { evictMT() }
             if !activeDiar { evictDiarizer() }
@@ -425,8 +468,9 @@ private final class Runtime {
             speech.clearTransientCaches()
             translationEngine.shrinkForPressure()
             draftTranslationEngine.shrinkForPressure()
-            if !activeDraftMT { evictDraftMT() }
-            if !activeMT && lastMTUse > 0 && now &- lastMTUse > 15_000_000_000 { evictMT() }
+            let mtWarnBudget: UInt64 = mtIsLight ? 60_000_000_000 : 15_000_000_000
+            if !activeDraftMT && lastDraftMTUse > 0 && now &- lastDraftMTUse > 60_000_000_000 { evictDraftMT() }
+            if !activeMT && lastMTUse > 0 && now &- lastMTUse > mtWarnBudget { evictMT() }
             if !activeDiar && lastDiarUse > 0 && now &- lastDiarUse > 15_000_000_000 { evictDiarizer() }
             if !activeSep && lastSepUse > 0 && now &- lastSepUse > 15_000_000_000 { evictSeparator() }
             if !activeSep3 && lastSep3Use > 0 && now &- lastSep3Use > 15_000_000_000 { evictSeparator3() }
@@ -438,11 +482,12 @@ private final class Runtime {
         }
         // Evict long-idle auxiliary models when the worker stays alive for another stage
         // (e.g. ASR running in native-only mode after an earlier translation or diarization).
+        let mtIdleBudget = mtIsLight ? Self.lightMTIdleEvictNS : Self.heavyMTIdleEvictNS
         var evicted = false
-        if !activeDraftMT && draftTranslator != nil && lastDraftMTUse > 0 && now &- lastDraftMTUse > Self.idleEvictNS {
+        if !activeDraftMT && draftTranslator != nil && lastDraftMTUse > 0 && now &- lastDraftMTUse > Self.lightMTIdleEvictNS {
             evictDraftMT(); evicted = true
         }
-        if !activeMT && translator != nil && lastMTUse > 0 && now &- lastMTUse > Self.idleEvictNS {
+        if !activeMT && translator != nil && lastMTUse > 0 && now &- lastMTUse > mtIdleBudget {
             evictMT(); evicted = true
         }
         if !activeDiar && speakers.isLoaded && lastDiarUse > 0 && now &- lastDiarUse > Self.idleEvictNS {
@@ -535,15 +580,66 @@ private final class Runtime {
                 speech.clearTransientCaches()
                 translationEngine.shrinkForPressure()
                 draftTranslationEngine.shrinkForPressure()
-                evictDraftMT()
                 memoryTuning.applyIdleLimits()
                 Memory.clearCache()
                 return Response(id: request.id, stage: "reclaimed")
+            }
+            if control == "prewarm" {
+                return try await prewarmTranslation(request)
             }
             throw WorkerError.invalid("Unsupported control command.")
         }
         return try await memoryTuning.withActiveInference(activeWeightBytes: activeResidentWeightBytes(for: request)) {
             try await self.processActive(request, emit: emit)
+        }
+    }
+
+    private func prewarmTranslation(_ request: Request) async throws -> Response {
+        guard let mt = options.mt else {
+            return Response(id: request.id, stage: "prewarmed")
+        }
+        let rawTarget = request.targetLanguage?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let destination = TranslationTarget((rawTarget?.isEmpty == false) ? rawTarget! : "Chinese")
+        let weightBytes = memoryTuning.weightsBytes(in: mt)
+        return try await memoryTuning.withActiveInference(activeWeightBytes: weightBytes) {
+            let newlyLeased = translator == nil
+            if newlyLeased {
+                try leases.hold(mt)
+                hymtVariant = HYMTAdapter.variant(in: mt)
+                isTranslateGemma = hymtVariant == nil && TranslateGemmaAdapter.isTranslateGemma(in: mt)
+            }
+            if translator == nil {
+                do {
+                    translator = try await LLMModelFactory.shared.loadContainer(
+                        from: mt, using: CachingTokenizerLoader.shared)
+                } catch {
+                    if newlyLeased { leases.release(mt) }
+                    throw error
+                }
+                mtLoads += 1
+                Memory.clearCache()
+            }
+            lastMTUse = DispatchTime.now().uptimeNanoseconds
+            if let loaded = translator {
+                let targetSupported: Bool
+                if let variant = hymtVariant {
+                    targetSupported = HYMTAdapter.language(destination.modelLanguage, variant: variant) != nil
+                } else if isTranslateGemma {
+                    targetSupported = TranslateGemmaAdapter.languageCode(for: destination.modelLanguage, script: destination.script) != nil
+                } else {
+                    targetSupported = true
+                }
+                if targetSupported {
+                    try? await translationEngine.prewarm(
+                        target: destination.modelLanguage,
+                        targetScript: destination.script,
+                        model: loaded,
+                        modelKey: mt.path,
+                        hymtVariant: hymtVariant
+                    )
+                }
+            }
+            return Response(id: request.id, stage: "prewarmed")
         }
     }
 
@@ -645,7 +741,7 @@ private final class Runtime {
                 if translator == nil {
                     do {
                         translator = try await LLMModelFactory.shared.loadContainer(
-                            from: mt, using: #huggingFaceTokenizerLoader())
+                            from: mt, using: CachingTokenizerLoader.shared)
                     } catch {
                         if newlyLeased { leases.release(mt) }
                         throw error
@@ -1284,7 +1380,7 @@ private final class Runtime {
                 if draftTranslator == nil {
                     do {
                         draftTranslator = try await LLMModelFactory.shared.loadContainer(
-                            from: activeMTFolder, using: #huggingFaceTokenizerLoader())
+                            from: activeMTFolder, using: CachingTokenizerLoader.shared)
                     } catch {
                         if newlyLeased { leases.release(activeMTFolder) }
                         throw error
@@ -1299,6 +1395,58 @@ private final class Runtime {
                 activeVariant = draftHymtVariant
                 activeEngine = draftTranslationEngine
             } else {
+                // Tiered cold-start preview: if a heavy primary MT (e.g. 7B) was evicted on idle while the
+                // lightweight draft MT (1.8B) is already resident, stream an instant ~25 ms draft preview
+                // before loading the multi-GB primary weights for final refinement.
+                let canPreviewWithWarmDraft = translator == nil
+                    && request.text != nil
+                    && request.emitOriginal == true
+                    && request.streamPartials != false
+                    && parts.count == 1
+                    && parts[0].understoodText == nil
+                if canPreviewWithWarmDraft,
+                   let warmDraft = draftTranslator,
+                   let draftFolder = options.draftMT {
+                    let part = parts[0]
+                    let draftSupported: Bool
+                    if let dVar = draftHymtVariant {
+                        draftSupported = HYMTAdapter.language(part.destination.modelLanguage, variant: dVar) != nil
+                    } else if draftIsTranslateGemma {
+                        draftSupported = TranslateGemmaAdapter.languageCode(for: part.destination.modelLanguage, script: part.destination.script) != nil
+                    } else {
+                        draftSupported = true
+                    }
+                    if draftSupported {
+                        usedDraftMT = true
+                        lastDraftMTUse = DispatchTime.now().uptimeNanoseconds
+                        let baseResponse = response
+                        let dest = part.destination
+                        if let quickDraft = try? await translate(
+                            part.text,
+                            target: dest.modelLanguage,
+                            targetScript: dest.script,
+                            source: part.language,
+                            using: warmDraft,
+                            engine: draftTranslationEngine,
+                            hymtVariant: draftHymtVariant,
+                            modelKey: draftFolder.path,
+                            written: true,
+                            isDraft: false,
+                            onPartial: { @Sendable partialText in
+                                var update = baseResponse
+                                update.stage = "partial"
+                                update.translation = dest.display(partialText)
+                                try? emit(update)
+                            }
+                        ) {
+                            var update = baseResponse
+                            update.stage = "partial"
+                            update.translation = dest.display(quickDraft)
+                            try? emit(update)
+                        }
+                    }
+                }
+
                 let newlyLeased = translator == nil
                 if newlyLeased {
                     try leases.hold(activeMTFolder)
@@ -1318,7 +1466,7 @@ private final class Runtime {
                 if translator == nil {
                     do {
                         translator = try await LLMModelFactory.shared.loadContainer(
-                            from: activeMTFolder, using: #huggingFaceTokenizerLoader())
+                            from: activeMTFolder, using: CachingTokenizerLoader.shared)
                     } catch {
                         if newlyLeased { leases.release(activeMTFolder) }
                         throw error
@@ -1713,21 +1861,42 @@ enum Worker {
                 case "voiceprint": _ = try VoiceprintFactory.load(from: directory)
                 case "ocr": _ = try await DocumentTextReader(directory: directory).read([DocumentTextReader.probe])
                 case "mt":
-                    let model = try await LLMModelFactory.shared.loadContainer(from: directory, using: #huggingFaceTokenizerLoader())
-                    // Also probe the tokenizer chat template expected by the translation path.
-                    if let variant = HYMTAdapter.variant(in: directory) {
-                        _ = try await HYMTAdapter.translate("Bonjour.", target: "English", source: "French", model: model, variant: variant, maxTokens: 2)
-                    } else if TranslateGemmaAdapter.isTranslateGemma(in: directory) {
+                    let model = try await LLMModelFactory.shared.loadContainer(from: directory, using: CachingTokenizerLoader.shared)
+                    let variant = HYMTAdapter.variant(in: directory)
+                    if variant == nil && TranslateGemmaAdapter.isTranslateGemma(in: directory) {
                         try await TranslateGemmaAdapter.validateProbe(model: model)
-                    } else {
-                        let chat = ChatSession(
-                            model,
-                            instructions: "Translate into English.",
-                            generateParameters: GenerateParameters(maxTokens: 2, temperature: 0),
-                            additionalContext: ["enable_thinking": false]
-                        )
-                        _ = try await chat.respond(to: "Bonjour.")
                     }
+                    // Warm & verify the exact fused FastTextTranslationRunner + custom Metal kernels
+                    // (both scalar prefill/decode and masked batched prefill/decode) + template boundary cache
+                    // so first real translation never stalls on runtime Metal shader compilation.
+                    let engine = TranslationEngine()
+                    _ = try await engine.translate(
+                        "Bonjour.",
+                        target: "English",
+                        source: "French",
+                        model: model,
+                        modelKey: directory.path,
+                        hymtVariant: variant,
+                        written: true,
+                        maxTokens: 6
+                    )
+                    try? await engine.prewarm(
+                        target: "Chinese",
+                        targetScript: .simplified,
+                        model: model,
+                        modelKey: directory.path,
+                        hymtVariant: variant
+                    )
+                    _ = try? await engine.translateBatch(
+                        [("Bonjour.", "French"), ("The library opens on Friday.", "English")],
+                        target: "Chinese",
+                        targetScript: .simplified,
+                        model: model,
+                        modelKey: directory.path,
+                        hymtVariant: variant,
+                        written: true,
+                        maxTokens: 6
+                    )
                 default: throw WorkerError.invalid("Unsupported model role.")
                 }
                 return

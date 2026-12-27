@@ -127,6 +127,7 @@ final class BrowserNativeHost {
             guard permitted else { revoke(); return }
             BrowserShortcuts.record(m.shortcuts)
             if m.type == "info" {
+                TextTranslationService.prewarm(source: "com.google.Chrome", target: m.target)
                 var row = Self.engine(); row["id"] = m.id
                 reply(row); return
             }
@@ -145,6 +146,7 @@ final class BrowserNativeHost {
             if m.type == "open" {
                 guard sessions.count < 48, sessions[m.session] == nil, !sessions.values.contains(where: {$0.tab == m.tab}),
                       let target = m.target, !target.isEmpty, target.utf8.count <= 64 else { throw PatterError("Invalid tab session") }
+                TextTranslationService.prewarm(source: "com.google.Chrome", target: target)
                 let title = String((m.name ?? "").split(whereSeparator: \.isNewline).joined(separator: " ").prefix(100))
                 sessions[m.session] = Session(tab:m.tab,target:target,name:title.isEmpty ? "Chrome · \(m.tab)" : "Chrome · " + title)
                 var row = Self.engine(); row["id"] = m.id

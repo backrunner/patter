@@ -169,6 +169,7 @@ final class TextRewriter {
     func rewrite(_ source: SelectionSource, excluded: Set<String>) {
         // Pressing the key again while it works cancels.
         if let task { task.cancel(); self.task = nil; notice.dismiss(); return }
+        TextTranslationService.prewarm(target: TranslationDirection.primary())
         task = Task {
             do {
                 let selection = try await SelectionAccess.grab(source, excluded: excluded)

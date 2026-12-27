@@ -169,4 +169,90 @@ final class LocalServiceLifecycleTests: XCTestCase {
             XCTAssertNotEqual(kill(stubbornPID, 0), 0, "SIGKILL escalation must terminate SIGTERM-ignoring child")
         }
     }
+
+    func testPrewarmDeduplicatesAndNeverBlocksBehindActiveInference() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let mtDir = dir.appending(path: "mt", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: mtDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data().write(to: mtDir.appending(path: "model.safetensors"))
+
+        let countFile = dir.appending(path: "prewarm.count")
+        let workerScript = dir.appending(path: "prewarm-worker")
+        try """
+        #!/usr/bin/env python3
+        import json, pathlib, sys
+        cpath = pathlib.Path(\(String(reflecting: countFile.path)))
+        for line in sys.stdin:
+            req = json.loads(line)
+            if req.get("control") == "prewarm":
+                cur = int(cpath.read_text()) if cpath.exists() else 0
+                cpath.write_text(str(cur + 1))
+                sys.stdout.write(json.dumps({"id": req["id"], "stage": "prewarmed"}) + "\\n")
+            else:
+                sys.stdout.write(json.dumps({"id": req["id"], "translation": "ok"}) + "\\n")
+            sys.stdout.flush()
+        """.write(to: workerScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: workerScript.path)
+
+        let setup = LocalModelSetup(asr: dir, mt: mtDir, diarizer: nil, executable: workerScript)
+        let pool = LocalInferencePool()
+        defer { pool.shutdown() }
+
+        // First prewarm wakes worker once; immediate duplicate for the same target is skipped in O(1).
+        _ = try await pool.perform(LocalInferenceInput(control: "prewarm", targetLanguage: "zh-Hans"), owner: nil, setup: setup)
+        _ = try await pool.perform(LocalInferenceInput(control: "prewarm", targetLanguage: "zh-Hans"), owner: nil, setup: setup)
+        let countAfterDup = try Int(String(contentsOf: countFile, encoding: .utf8))
+        XCTAssertEqual(countAfterDup, 1)
+
+        // While an active job owns the pool, a new prewarm target yields immediately without queueing.
+        let activeStarted = expectation(description: "Active job holds slot")
+        let gate = DispatchSemaphore(value: 0)
+        let activeJob = Task {
+            try await pool.run(owner: nil, setup: setup) { _, finish in
+                activeStarted.fulfill()
+                DispatchQueue.global().async {
+                    _ = gate.wait(timeout: .now() + 3)
+                    finish(.success(.init(id: "done", translation: "完成")))
+                }
+            }
+        }
+        await fulfillment(of: [activeStarted], timeout: 3)
+        let yielded = try await pool.perform(LocalInferenceInput(control: "prewarm", targetLanguage: "Japanese"), owner: nil, setup: setup)
+        XCTAssertEqual(yielded.stage, "prewarmed")
+        gate.signal()
+        _ = try await activeJob.value
+        let countAfterYield = try Int(String(contentsOf: countFile, encoding: .utf8))
+        XCTAssertEqual(countAfterYield, 1, "Prewarm must not queue behind active inference")
+    }
+
+    func testUnloadIfIdleReleasesWarmWorkerOnlyWhenNoOwnersOrActiveJobsRemain() async throws {
+        let model = try fixtureModel()
+        let pool = LocalInferencePool()
+        defer { pool.shutdown() }
+
+        // Warm an unowned text worker (`owners.isEmpty`).
+        let identity = try await pool.run(owner: nil, setup: model) { worker, finish in
+            finish(.success(.init(id: String(worker.process.processIdentifier))))
+        }
+        let idlePID = try XCTUnwrap(pid_t(identity.id))
+        XCTAssertEqual(kill(idlePID, 0), 0)
+        XCTAssertTrue(pool.unloadIfIdle())
+        for _ in 0..<100 where kill(idlePID, 0) == 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotEqual(kill(idlePID, 0), 0, "Idle warm worker must exit so ModelFolderLeases drops LOCK_SH")
+        XCTAssertFalse(pool.unloadIfIdle(), "Second call with no worker returns false")
+
+        // When a live caption owner retains the pool, `unloadIfIdle` must refuse to evict it.
+        let owner = UUID()
+        pool.retain(owner: owner)
+        let owned = try await pool.run(owner: owner, setup: model) { worker, finish in
+            finish(.success(.init(id: String(worker.process.processIdentifier))))
+        }
+        let ownedPID = try XCTUnwrap(pid_t(owned.id))
+        XCTAssertFalse(pool.unloadIfIdle())
+        XCTAssertEqual(kill(ownedPID, 0), 0)
+        pool.release(owner: owner)
+    }
 }

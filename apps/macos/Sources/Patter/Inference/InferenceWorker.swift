@@ -176,6 +176,11 @@ final class InferenceWorker {
         submit(LocalInferenceInput(control: "reclaim"), original: nil, completion: completion)
     }
 
+    func prewarm(targetLanguage: String? = nil,
+                 completion: @escaping (Result<InferenceResult, Error>) -> Void = { _ in }) {
+        submit(LocalInferenceInput(control: "prewarm", targetLanguage: targetLanguage), original: nil, completion: completion)
+    }
+
     func translate(_ text: String, to target: String, language: String? = nil,
                    completion: @escaping (Result<InferenceResult, Error>) -> Void) {
         let message = LocalInferenceInput(targetLanguage: target, text: text, sourceLanguage: language)

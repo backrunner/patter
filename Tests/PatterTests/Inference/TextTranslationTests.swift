@@ -54,4 +54,29 @@ final class TextTranslationTests: XCTestCase {
         do { _ = try await task.value; XCTFail("Returned cancelled work") }
         catch is CancellationError {}
     }
+
+    func testInteractiveStreamingEmitsTokenOnePartialsAndProgressiveParagraphs() async throws {
+        var streamed = [String]()
+        var callSizes = [Int]()
+        let results = try await TextTranslationService.translateBlocks(
+            ["  First paragraph.\nSecond paragraph.\nThird paragraph.  "],
+            target: "Chinese",
+            onPartial: { streamed.append($0) }
+        ) { input, partialHandler in
+            if let single = input.text {
+                callSizes.append(1)
+                partialHandler?(.init(id: "p0", stage: "original", text: single))
+                partialHandler?(.init(id: "p1", stage: "partial", translation: "第一"))
+                partialHandler?(.init(id: "p2", stage: "partial", translation: "第一段。"))
+                return .init(id: "done-0", translation: "第一段。")
+            }
+            let batch = try XCTUnwrap(input.texts)
+            callSizes.append(batch.count)
+            return .init(id: "done-batch", translations: ["第二段。", "第三段。"])
+        }
+        // Segment 0 runs immediately as a 1-item streaming call, followed by a 2-item batch for remaining paragraphs.
+        XCTAssertEqual(callSizes, [1, 2])
+        XCTAssertEqual(streamed, ["  第一", "  第一段。", "  第一段。"])
+        XCTAssertEqual(results, ["  第一段。\n第二段。\n第三段。  "])
+    }
 }

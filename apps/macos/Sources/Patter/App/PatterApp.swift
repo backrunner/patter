@@ -242,7 +242,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         let work = NSWorkspace.shared.notificationCenter
         for notice in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             observers.append(work.addObserver(forName: notice, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.state.suspendCapture(); self?.state.screenTranslation.stop() }
+                MainActor.assumeIsolated {
+                    self?.state.suspendCapture()
+                    self?.state.screenTranslation.stop()
+                    LocalInferencePool.shared.reclaimMemory()
+                }
             })
         }
         observers.append(DistributedNotificationCenter.default().addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
@@ -257,6 +261,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             MainActor.assumeIsolated { self?.state.resumeAutomaticCaptions() }
         })
         resumeAutomaticCaptions()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+            guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
+                  ProcessInfo.processInfo.thermalState != .critical else { return }
+            TextTranslationService.prewarm(target: TranslationDirection.primary())
+        }
         if !UserDefaults.standard.bool(forKey: "openedBefore") || CommandLine.arguments.contains("--show-controls") {
             showControls()
             UserDefaults.standard.set(true, forKey: "openedBefore")
@@ -323,6 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     private func toggleQuickPanel() {
         if popover.isShown { popover.performClose(nil); return }
         guard Date().timeIntervalSince(popoverClosedAt) > 0.3, let button = statusItem.button else { return }
+        TextTranslationService.prewarm(target: TranslationDirection.primary())
         state.refresh()
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -440,6 +450,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         if quickWindow.isKeyWindow { quickWindow.close() } else { openQuickTranslate() }
     }
     @objc private func openQuickTranslate() {
+        TextTranslationService.prewarm(target: TranslationDirection.primary())
         let yieldFirst = NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid()
         if !quickWindow.isVisible, state.quickTranslator.origin != .typed {
             state.quickTranslator.clear()
@@ -484,6 +495,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     /// Translates text sent through macOS Services, attaching one-click replacement when the source field is editable.
     private func translateFromService(_ text: String) {
+        TextTranslationService.prewarm(target: TranslationDirection.primary())
         selectionTask?.cancel()
         let translator = state.quickTranslator
         selectionTask = Task { @MainActor [weak self] in
@@ -515,6 +527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
 
     /// The selection if there is one, otherwise the newest clipboard text.
     @objc private func quickSelection() {
+        TextTranslationService.prewarm(target: TranslationDirection.primary())
         selectionTask?.cancel()
         let translator = state.quickTranslator
         selectionTask = Task {

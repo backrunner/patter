@@ -14,20 +14,28 @@ private struct LocalServiceFrame: Codable {
 }
 
 private enum LocalServiceSocket {
-    static let directory: String = {
-        let key = (Bundle.main.executableURL?.standardizedFileURL.path ?? "") + "|" + ModelLibrary.root.standardizedFileURL.path
-        let digest = SHA256.hash(data: Data(key.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
-        return "/private/tmp/patter-\(getuid())-\(digest)"
-    }()
-    static var path: String { directory + "/inference.sock" }
     static let flags = SecCSFlags(rawValue: 0)
-    static let requirement: SecRequirement? = {
-        var code: SecCode?, reference: SecStaticCode?, signing: CFDictionary?, requirement: SecRequirement?
+    static let cdhashHex: String? = {
+        var code: SecCode?, reference: SecStaticCode?, signing: CFDictionary?
         guard SecCodeCopySelf(flags, &code) == errSecSuccess, let code,
               SecCodeCopyStaticCode(code, flags, &reference) == errSecSuccess, let reference,
               SecCodeCopySigningInformation(reference, flags, &signing) == errSecSuccess,
               let hash = (signing as? [String: Any])?[kSecCodeInfoUnique as String] as? Data else { return nil }
-        let hex = hash.map { String(format: "%02x", $0) }.joined()
+        return hash.map { String(format: "%02x", $0) }.joined()
+    }()
+    static let directory: String = {
+        // Include `cdhashHex` so an in-place app update or dev rebuild immediately uses an isolated
+        // socket without colliding with a warm daemon from the previous binary revision.
+        let key = (Bundle.main.executableURL?.standardizedFileURL.path ?? "") + "|"
+            + ModelLibrary.root.standardizedFileURL.path + "|"
+            + (cdhashHex ?? "")
+        let digest = SHA256.hash(data: Data(key.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "/private/tmp/patter-\(getuid())-\(digest)"
+    }()
+    static var path: String { directory + "/inference.sock" }
+    static let requirement: SecRequirement? = {
+        guard let hex = cdhashHex else { return nil }
+        var requirement: SecRequirement?
         guard SecRequirementCreateWithString("cdhash H\"\(hex)\"" as CFString, flags, &requirement) == errSecSuccess else { return nil }
         return requirement
     }()
@@ -100,7 +108,7 @@ private final class LocalServiceCall: @unchecked Sendable {
     }
     func connect() throws -> Int32 {
         try LocalServiceSocket.checkDirectory()
-        for attempt in 0..<100 {
+        for attempt in 0..<135 {
             try checkCancellation()
             let fd = try LocalServiceSocket.make()
             if LocalServiceSocket.address({ Darwin.connect(fd, $0, $1) }) == 0 {
@@ -119,14 +127,21 @@ private final class LocalServiceCall: @unchecked Sendable {
             let error = LocalServiceSocket.posix()
             Darwin.close(fd)
             guard error.code == .ENOENT || error.code == .ECONNREFUSED else { throw error }
-            if attempt == 0 || attempt == 50 {
+            if attempt == 0 || attempt == 80 {
                 let child = Process()
                 child.executableURL = Bundle.main.executableURL
                 child.arguments = ["--local-inference-service"]
                 child.standardInput = FileHandle.nullDevice; child.standardOutput = FileHandle.nullDevice; child.standardError = FileHandle.nullDevice
                 try child.run()
             }
-            Thread.sleep(forTimeInterval: 0.04)
+            // Fast micro-backoff (2 ms -> 5 ms -> 15 ms -> 40 ms) connects as soon as the daemon binds
+            // (~4–8 ms) instead of burning 40–80 ms on a fixed polling interval, while keeping a ~4 s budget.
+            let pause: TimeInterval
+            if attempt < 10 { pause = 0.002 }
+            else if attempt < 25 { pause = 0.005 }
+            else if attempt < 50 { pause = 0.015 }
+            else { pause = 0.04 }
+            Thread.sleep(forTimeInterval: pause)
         }
         throw PatterError(l("The local inference service did not start.", "本机推理服务未能启动。"))
     }
@@ -198,6 +213,31 @@ final class SharedInferenceClient: @unchecked Sendable {
         }
         for call in affected.0 { call.cancel() }
         for lease in affected.1 { lease.release() }
+    }
+
+    /// Asks a running local daemon to unload any idle worker (releasing `ModelFolderLeases` and RAM)
+    /// without ever spawning a new daemon if none is running.
+    @discardableResult
+    func unloadIdleIfConnected() -> Bool {
+        guard let fd = try? LocalServiceSocket.make() else { return false }
+        defer { Darwin.close(fd) }
+        guard LocalServiceSocket.address({ Darwin.connect(fd, $0, $1) }) == 0 else { return false }
+        guard (try? LocalServiceSocket.authenticate(fd)) != nil else { return false }
+        var timeout = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+        let dummy = ModelLibrary.root.appending(path: "asr", directoryHint: .isDirectory)
+        let req = LocalServiceRequest(
+            input: LocalInferenceInput(control: "unload_idle"),
+            asr: dummy, mt: nil, draftMT: nil, diarizer: nil, vad: nil,
+            separator: nil, separator3: nil, voiceprint: nil, ocr: nil, original: false
+        )
+        guard (try? LocalServiceSocket.send(LocalServiceFrame(owner: nil, request: req), fd: fd)) != nil,
+              let data = try? LengthPrefixedJSON.read(from: fd, limit: 4096),
+              let reply = try? JSONDecoder().decode(InferenceResult.self, from: data) else {
+            return false
+        }
+        return reply.stage == "unloaded"
     }
     func perform(_ input: LocalInferenceInput, owner: UUID?, setup: LocalModelSetup,
                  original: ((InferenceResult) -> Void)?) async throws -> InferenceResult {
@@ -285,14 +325,26 @@ final class LocalInferenceService: @unchecked Sendable {
         unlink(LocalServiceSocket.path)
         guard LocalServiceSocket.address({ Darwin.bind(listener, $0, $1) }) == 0,
               chmod(LocalServiceSocket.path, 0o600) == 0, listen(listener, 32) == 0 else { throw LocalServiceSocket.posix() }
+        let executablePath = Bundle.main.executableURL?.path
+        var startupStat = stat()
+        let hasStartupStat = executablePath.map { stat($0, &startupStat) == 0 } ?? false
         while true {
             var event = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
             let ready = poll(&event, 1, 250)
             if ready < 0 && errno == EINTR { continue }
             guard ready >= 0 else { throw LocalServiceSocket.posix() }
             if ready == 0 {
+                // Exit promptly if the app bundle on disk was updated/replaced while idle, or after
+                // the 15.5-minute unwired translation retention window expires.
+                let binarySuperseded: Bool = {
+                    guard hasStartupStat, let executablePath else { return false }
+                    var cur = stat()
+                    guard stat(executablePath, &cur) == 0 else { return true }
+                    return cur.st_dev != startupStat.st_dev || cur.st_ino != startupStat.st_ino
+                }()
                 let shouldExit = lock.withLock {
-                    connections == 0 && owners.isEmpty && DispatchTime.now().uptimeNanoseconds - lastWork > 30_000_000_000
+                    connections == 0 && owners.isEmpty
+                        && (binarySuperseded || DispatchTime.now().uptimeNanoseconds - lastWork > 930_000_000_000)
                 }
                 if shouldExit {
                     // Unlink first so incoming clients launch a successor, then drain any
@@ -338,6 +390,11 @@ final class LocalInferenceService: @unchecked Sendable {
                 guard let key else { throw POSIXError(.EINVAL) }
                 try holdSource(key, fd: fd)
                 return true
+            }
+            if request.input.control == "unload_idle" {
+                let unloaded = pool.unloadIfIdle()
+                try LocalServiceSocket.send(InferenceResult(id: "", stage: unloaded ? "unloaded" : "busy"), fd: fd)
+                return false
             }
             let owner = try key.map { key in
                 guard let owner = lock.withLock({ owners[key] }) else { throw POSIXError(.ENOTCONN) }

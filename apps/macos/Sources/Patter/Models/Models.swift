@@ -486,11 +486,19 @@ final class ModelLibrary: ObservableObject {
 
     func select(_ model: ModelPreset) {
         guard installed.contains(model.id) else { return }
+        let changed = selection[model.kind] != model.id
         var choices = selection
         choices[model.kind] = model.id
         // The latest choice wins over a download that was going to take this place.
         switching.removeValue(forKey: model.kind)
         saveSelection(choices)
+        if changed, !sessionActive, directory.standardizedFileURL == Self.root.standardizedFileURL {
+            let isMT = (model.kind == "mt")
+            Task.detached(priority: .utility) {
+                _ = LocalInferencePool.shared.unloadIfIdle()
+                if isMT { TextTranslationService.prewarm() }
+            }
+        }
     }
 
     /// Makes `model` the one in use: now, after its download, or when captions stop.
@@ -811,8 +819,16 @@ final class ModelLibrary: ObservableObject {
     private nonisolated static func lockDirectory(_ url: URL) throws -> Int32 {
         let fd = open(url.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        var locked = (flock(fd, LOCK_EX | LOCK_NB) == 0)
+        if !locked, errno == EWOULDBLOCK, LocalInferencePool.shared.unloadIfIdle() {
+            // Give the terminated idle worker a brief moment to close its `LOCK_SH` descriptors.
+            for _ in 0..<25 where !locked {
+                Thread.sleep(forTimeInterval: 0.01)
+                locked = (flock(fd, LOCK_EX | LOCK_NB) == 0)
+            }
+        }
         var held = stat(), current = stat()
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0, fstat(fd, &held) == 0,
+        guard locked, fstat(fd, &held) == 0,
               stat(url.path, &current) == 0, held.st_dev == current.st_dev, held.st_ino == current.st_ino else {
             close(fd)
             throw PatterError(l("This model is in use. Stop its session or download and try again.", "模型正在使用中。请停止相关会话或下载后重试。"))

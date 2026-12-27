@@ -427,4 +427,21 @@ final class QuickTranslateTests: XCTestCase {
         XCTAssertEqual(QuickTranslateWindow.regrown(below, bottom: nil, height: 300, in: area), below)
         XCTAssertEqual(QuickTranslateWindow.regrown(NSPoint(x: 300, y: 350), bottom: nil, height: 500, in: area).y, 508, "stays on screen")
     }
+
+    func testEditedTriggersImmediatePrewarmDuringDebounce() async throws {
+        var prewarmed = [(String?, String?)]()
+        let model = QuickTranslator(
+            translate: { text, _, _, _, _ in text.uppercased() },
+            prewarm: { app, target in prewarmed.append((app, target)) }
+        )
+        defer { model.clear() }
+        model.target = "Japanese"
+        model.input = "The library"
+        model.edited()
+        // Prewarm fires synchronously at keystroke time (t = 0 ms), before the 300 ms debounce elapses.
+        XCTAssertEqual(prewarmed.count, 1)
+        XCTAssertEqual(prewarmed.first?.1, "Japanese")
+        XCTAssertTrue(model.pending)
+        try await wait { model.output == "THE LIBRARY" && !model.busy }
+    }
 }
