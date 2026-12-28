@@ -6,8 +6,7 @@ enum SelectionIssue: LocalizedError {
     case permission, blocked, protected, empty, changed, unsupported, tooLong, readOnly
     var errorDescription: String? {
         switch self {
-        case .permission: return l("Allow Patter in Accessibility to translate selected text. Region and image translation are also available.",
-                                   "请在「辅助功能」中允许 Patter 读取选中文字。你也可以使用框选翻译或打开图片。")
+        case .permission: return SystemPrivacy.selectionInstructions
         case .blocked: return l("This application is excluded from translation.", "此应用已被排除，无法翻译其选区。")
         case .protected: return l("This field protects its contents.", "此输入区域保护其内容。")
         case .empty: return l("Select text in the source app, then try again.", "请在来源应用中选中文字，然后重试。")
@@ -179,13 +178,6 @@ final class SelectionSource: ObservableObject {
         try Task.checkCancellation()
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid, !app.isTerminated else { throw SelectionIssue.changed }
         return (selection, source, pid)
-    }
-    /// Shows the system's own explanation the first time, with a button to its settings.
-    static func requestAccess() {
-        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
-    }
-    static func openSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(url) }
     }
 }
 

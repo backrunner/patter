@@ -180,7 +180,15 @@ Patter warns you when a shortcut is already used by another Patter action, by ma
 | `⌘↩` | Quick Translate / Captions / Screen | Insert or replace with translation, start or stop captions, or select region |
 | `⌘←` / `⌘→` | Documents | Previous / next PDF page |
 
-Reading and replacing a selection in other apps requires the Accessibility permission. Patter never reads password fields. Some apps do not expose their selection. For those Patter uses Copy or Paste for a moment and then restores your clipboard.
+### System Permissions
+
+Request access as needed under **Settings → Privacy** in Patter. The development build appears as **Patter (Dev)** in System Settings.
+
+- **Screen translation** requires screen recording. If Patter is missing from Screen & System Audio Recording, click **+** below the list to add it. Use **Show in Finder** to locate the running copy.
+- **Live captions for apps** request system audio access the first time you listen to an app. System Audio Recording Only is enough for captions.
+- **Reading and replacing selected text** requires access to the source app. On macOS 27.3 or later, click **Allow…**, then click **+** in **System & App Protection Override**. Choose Patter under **Recently Requested** and select the apps to translate from. Earlier versions call this pane **Device Control and Data Access** or **Accessibility**.
+
+Patter never reads password fields. Some apps do not expose their selection. For those Patter uses Copy or Paste for a moment and then restores your clipboard.
 
 ### Third-Party Models
 

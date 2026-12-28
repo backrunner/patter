@@ -409,9 +409,10 @@ final class ScreenTranslation: ObservableObject {
     func capture(area: Bool, continuous: Bool, displayID: UInt32?, target: String, state: AppState,
                  onProblem: (() -> Void)? = nil) {
         clear()
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+        guard SystemPrivacy.screenRecording.requestIfNeeded() else {
             needsRecordingPermission = true
-            status = l("Screen recording permission is required. Enable Patter in Privacy & Security and reopen the app.", "需要屏幕录制权限。请在「隐私与安全性」中允许 Patter，再重新打开应用。")
+            status = l("Allow \(SystemPrivacy.appName) in Screen & System Audio Recording. If it isn't listed, click + to add it. Restart the app if prompted.",
+                       "请在「录屏与系统录音」中允许 \(SystemPrivacy.appName)。若未列出，点「＋」添加，再按系统提示重新打开应用。")
             onProblem?()
             return
         }

@@ -187,7 +187,7 @@ final class TextRewriter {
                 notice.dismiss()
             } catch {
                 guard !Task.isCancelled else { return }
-                if case SelectionIssue.permission = error { SelectionSource.requestAccess() }
+                if case SelectionIssue.permission = error { SystemPrivacy.accessibility.requestIfNeeded() }
                 notice.show(error.localizedDescription, symbol: "exclamationmark.triangle.fill", near: nil, seconds: 4)
             }
             if !Task.isCancelled { task = nil }

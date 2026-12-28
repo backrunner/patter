@@ -1,14 +1,10 @@
 import AppKit
-import ApplicationServices
-import CoreGraphics
 import SwiftUI
 
 /// System permissions, what Patter keeps on disk, and which apps it never hears.
 struct PrivacySettingsView: View {
     @ObservedObject var state: AppState
     @AppStorage("saveTranscripts") private var archive = false
-    @State private var screenAllowed = CGPreflightScreenCaptureAccess()
-    @State private var accessibilityAllowed = AXIsProcessTrusted()
     @State private var showManualExclude = false
 
     /// Outside services that receive text or audio, by host.
@@ -35,30 +31,7 @@ struct PrivacySettingsView: View {
                     }
                 }
             } header: { Text(l("Where your data goes", "数据去向")) }
-            Section {
-                LabeledContent {
-                    HStack(spacing: 8) {
-                        StatusBadge(text: screenAllowed ? l("Allowed", "已允许") : l("Not allowed", "未允许"), tint: screenAllowed ? .green : .orange)
-                        Button(l("Open…", "打开…")) { SystemPrivacy.openScreenRecording() }
-                    }
-                } label: {
-                    SettingsLabel(title: l("Screen & System Audio Recording", "屏幕与系统录音"),
-                                  detail: l("To hear apps and read text on screen.",
-                                            "用于收听应用声音和识别屏幕文字。"),
-                                  icon: "rectangle.dashed.badge.record")
-                }
-                LabeledContent {
-                    HStack(spacing: 8) {
-                        StatusBadge(text: accessibilityAllowed ? l("Allowed", "已允许") : l("Not allowed", "未允许"),
-                                    tint: accessibilityAllowed ? .green : .orange)
-                        Button(l("Open…", "打开…")) { SystemPrivacy.openAccessibility() }
-                    }
-                } label: {
-                    SettingsLabel(title: l("Accessibility", "辅助功能"),
-                                  detail: l("To read the text you select, and replace it when you ask.", "用于读取你选中的文字，并在你要求时替换。"),
-                                  icon: "accessibility")
-                }
-            } header: { Text(l("Permissions", "系统权限")) }
+            SystemPermissionsSection()
             Section {
                 Toggle(isOn: $archive) {
                     SettingsLabel(title: l("Save transcripts on this Mac", "在此 Mac 上保存转写记录"),
@@ -88,6 +61,7 @@ struct PrivacySettingsView: View {
               footer: { SettingsFooter(l("Applies everywhere, including automatic captions and System audio.", "在所有模式下生效，包括自动字幕和系统声音。")) }
         }
         .formStyle(.grouped)
+        .labeledContentStyle(CenteredSettingsRowStyle())
         .sheet(isPresented: $showManualExclude) {
             ManualRuleSheet(
                 title: l("Exclude Process or App", "排除进程或应用"),
@@ -98,13 +72,85 @@ struct PrivacySettingsView: View {
                 state.excludeRule(rawInput: input)
             }
         }
-        .onAppear { state.refresh(); refreshPermissions() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshPermissions() }
+        .onAppear { state.refresh() }
+    }
+}
+
+struct SystemPermissionsSection: View {
+    var screenRecording: SystemPrivacy = .screenRecording
+    var accessibility: SystemPrivacy = .accessibility
+    @State private var screenAllowed = false
+    @State private var accessibilityAllowed = false
+
+    var body: some View {
+        Section {
+            row(screenRecording, allowed: screenAllowed, title: l("Screen Recording", "屏幕录制"),
+                detail: l("For region and full-screen translation. Restart Patter if macOS asks.",
+                          "用于框选和全屏翻译。如果系统提示，请重新打开 Patter。"),
+                icon: "rectangle.dashed.badge.record")
+
+            // Core Audio requests its own permission on first use. The screen
+            // preflight cannot tell us whether audio-only capture is allowed.
+            LabeledContent {
+                Button(l("Manage…", "管理…")) { screenRecording.openSettings() }
+                    .accessibilityLabel(l("Manage system audio recording", "管理系统录音权限"))
+            } label: {
+                SettingsLabel(title: l("System Audio Recording Only", "仅系统录音"),
+                              detail: l("Patter asks when you first caption an app. Captions work without screen recording.",
+                                        "首次收听应用声音时申请。生成实时字幕无需录屏。"),
+                              icon: "speaker.wave.2")
+            }
+
+            row(accessibility, allowed: accessibilityAllowed, title: l("Read and Replace Selected Text", "读取和替换选中文字"),
+                detail: accessibilityAllowed
+                    ? l("Manage access in \(SystemPrivacy.accessibilityPane). Text is replaced only when you ask.",
+                        "在「\(SystemPrivacy.accessibilityPane)」中管理权限。仅在你要求时替换文字。")
+                    : SystemPrivacy.selectionInstructions,
+                icon: "accessibility", allowedText: selectionStatus)
+        } header: {
+            Text(l("Permissions", "系统权限"))
+        } footer: {
+            if !screenAllowed || !accessibilityAllowed {
+                HStack {
+                    SettingsFooter(l("If \(SystemPrivacy.appName) isn't listed, click + in System Settings to add it.",
+                                     "如果列表中没有 \(SystemPrivacy.appName)，请在系统设置中点「＋」添加。"))
+                    Button(l("Show in Finder", "在访达中显示")) {
+                        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                    }
+                    .fixedSize()
+                }
+            }
+        }
+        .onAppear(perform: refresh)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
     }
 
-    private func refreshPermissions() {
-        screenAllowed = CGPreflightScreenCaptureAccess()
-        accessibilityAllowed = AXIsProcessTrusted()
+    private var selectionStatus: String {
+        // A positive AX check may apply to just one app on macOS 27.3.
+        if #available(macOS 27.3, *) { return l("Configured", "已配置") }
+        return l("Allowed", "已允许")
+    }
+
+    private func refresh() {
+        screenAllowed = screenRecording.isAllowed()
+        accessibilityAllowed = accessibility.isAllowed()
+    }
+
+    private func row(_ permission: SystemPrivacy, allowed: Bool, title: String, detail: String,
+                     icon: String, allowedText: String = l("Allowed", "已允许")) -> some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                StatusBadge(text: allowed ? allowedText : l("Not allowed", "未允许"), tint: allowed ? .green : .orange)
+                Button(allowed ? l("Manage…", "管理…") : l("Allow…", "允许…")) {
+                    permission.manage()
+                    refresh()
+                }
+                .accessibilityLabel(allowed ? l("Manage \(title)", "管理\(title)权限") : l("Allow \(title)", "允许\(title)"))
+            }
+            .fixedSize()
+        } label: {
+            SettingsLabel(title: title, detail: detail, icon: icon)
+        }
     }
 }
 

@@ -56,7 +56,9 @@ enum InterfacePreview {
         var shots: [(String, AppState.Page, NSAppearance.Name, NSSize)] = [
             ("settings-light", .captions, .aqua, wide),
             ("settings-dark", .captions, .darkAqua, wide),
-            ("settings-compact", .captions, .aqua, NSSize(width: 665, height: 440))
+            ("settings-compact", .captions, .aqua, NSSize(width: 665, height: 440)),
+            ("settings-privacy-dark", .privacy, .darkAqua, wide),
+            ("settings-privacy-compact", .privacy, .aqua, NSSize(width: 665, height: 640))
         ]
         for page in AppState.Page.settings where page != .captions { shots.append(("settings-" + page.rawValue, page, .aqua, wide)) }
         for page in AppState.Page.workspace { shots.append(("window-" + page.rawValue, page, .aqua, wide)) }

@@ -37,10 +37,10 @@ struct ScreenTranslationView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(reader.status).foregroundStyle(.secondary).textSelection(.enabled)
                         if reader.needsRecordingPermission {
-                            Button(l("Open System Settings…", "打开系统设置…")) { SystemPrivacy.openScreenRecording() }
+                            Button(l("Open System Settings…", "打开系统设置…")) { SystemPrivacy.screenRecording.openSettings() }
                         }
                         if reader.needsAccessibilityPermission {
-                            Button(l("Open Accessibility Settings…", "打开辅助功能设置…")) { SelectionSource.openSettings() }
+                            Button(l("Open System Settings…", "打开系统设置…")) { SystemPrivacy.accessibility.manage() }
                         }
                     }
                 }

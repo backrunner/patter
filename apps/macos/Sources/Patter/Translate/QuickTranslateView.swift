@@ -227,7 +227,7 @@ struct QuickTranslateView: View {
         VStack(alignment: .leading, spacing: 10) {
             if model.needsAccessibility, model.issue == nil {
                 HStack {
-                    Text(l("Translated the clipboard. Allow Accessibility to read selected text directly.", "已翻译剪贴板。允许「辅助功能」后可直接读取选中文字。"))
+                    Text(l("Translated the clipboard. ", "已翻译剪贴板。") + SystemPrivacy.selectionInstructions)
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     accessibilityButton.controlSize(.small)
                 }
@@ -268,7 +268,7 @@ struct QuickTranslateView: View {
         }
     }
     private var accessibilityButton: some View {
-        Button(l("Open Accessibility Settings…", "打开辅助功能设置…")) { SelectionSource.requestAccess(); SelectionSource.openSettings() }
+        Button(l("Open System Settings…", "打开系统设置…")) { SystemPrivacy.accessibility.manage() }
     }
 }
 

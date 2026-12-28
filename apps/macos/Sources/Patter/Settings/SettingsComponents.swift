@@ -28,6 +28,18 @@ struct SettingsLabel: View {
     }
 }
 
+/// Grouped forms normally line controls up with the title's first baseline.
+/// Center them on the entire label, even when the description wraps.
+struct CenteredSettingsRowStyle: LabeledContentStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .center, spacing: 0) {
+            configuration.label
+            Spacer(minLength: 12)
+            configuration.content.labelsHidden()
+        }
+    }
+}
+
 /// A continuous slider that snaps to `step` without drawing a tick for every value.
 struct SettingsSlider: View {
     let title: String
@@ -289,23 +301,5 @@ struct RunningNotice: View {
     var body: some View {
         Label(l("Stop captions to change these settings.", "停止字幕后才能修改这些设置。"), systemImage: "lock")
             .font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, inset ? 10 : 0)
-    }
-}
-
-/// Deep links into System Settings privacy panes.
-enum SystemPrivacy {
-    static func openScreenRecording() {
-        open("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-    }
-    static func openMicrophone() {
-        open("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
-    }
-    static func openAccessibility() {
-        open("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-    }
-    private static func open(_ address: String) {
-        let workspace = NSWorkspace.shared
-        if let url = URL(string: address), workspace.open(url) { return }
-        if let fallback = workspace.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") { workspace.open(fallback) }
     }
 }

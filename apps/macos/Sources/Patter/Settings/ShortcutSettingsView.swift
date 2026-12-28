@@ -43,13 +43,13 @@ struct ShortcutSettingsView: View {
                 row(.rewrite)
                 if !accessible {
                     LabeledContent {
-                        Button(l("Allow…", "去允许…")) { SelectionSource.requestAccess(); SystemPrivacy.openAccessibility() }
+                        Button(l("Allow…", "去允许…")) { SystemPrivacy.accessibility.manage() }
                     } label: {
-                        SettingsLabel(title: l("Accessibility is off", "尚未允许「辅助功能」"),
-                                      detail: l("Patter needs it to read and replace selected text. Until then it translates the clipboard.",
-                                                "读取和替换选中文字需要此权限；未允许时只翻译剪贴板。"),
+                        SettingsLabel(title: l("Allow access to selected text", "允许读取和替换选中文字"),
+                                      detail: SystemPrivacy.selectionInstructions,
                                       icon: "exclamationmark.triangle")
                     }
+                    .labeledContentStyle(CenteredSettingsRowStyle())
                 }
             }
             .disabled(!enabled)
