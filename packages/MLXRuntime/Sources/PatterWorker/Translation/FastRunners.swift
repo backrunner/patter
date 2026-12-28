@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import MLX
 import MLXAudioCore
@@ -1844,19 +1845,71 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
         let scale: Float
     }
 
+    private static let fftSize = 400
+    private static let hopLength = 160
+
     /// Per-scope incremental audio encoder & self-speculative decoder cache for growing live drafts:
-    /// - caches completed 100-frame (1.0 s) Conv2d blocks and completed 800-frame (8.0 s) ViT windows;
-    /// - retains `lastDecodedTokens` so subsequent growing drafts / finals verify the stable text prefix
-    ///   in ONE parallel prefill pass (100% lossless greedy speculative verification).
+    /// - cache only complete Conv2d blocks and ViT windows backed by real samples
+    /// - keep decoded tokens separately for verification on the next draft or final
     final class IncrementalAudioCache {
-        var sampleCount: Int = 0
-        var prefixSignature: Data = Data()
-        var gain: Float = 1.0
-        var lastMaxLogMel: Float = -.infinity
+        private var sampleCount = 0
+        private var prefixSignature: SHA256.Digest?
+        private var gain: Float = 1
+        private var lastMaxLogMel: Float = -.infinity
+
+        // The centered STFT reads half a window beyond each frame center. Future samples
+        // replace both the one-second minimum padding and the STFT's reflected right edge.
+        var stableFrameCount: Int {
+            let rightContext = FastQwen3ASRRunner.fftSize / 2
+            guard sampleCount >= rightContext else { return 0 }
+            return (sampleCount - rightContext) / FastQwen3ASRRunner.hopLength + 1
+        }
+
         var completedWindows: [MLXArray] = [] // full nWindowInfer (8.0 s) ViT outputs
         var activeWindowIndex: Int = 0
         var activeWindowConvChunks: [MLXArray] = [] // full chunkSize (1.0 s) Conv2d+posEmb outputs
         var lastDecodedTokens: [Int] = []
+
+        static func signature(_ samples: ArraySlice<Float>) -> SHA256.Digest {
+            samples.withUnsafeBufferPointer { buffer in
+                var hash = SHA256()
+                hash.update(bufferPointer: UnsafeRawBufferPointer(buffer))
+                return hash.finalize()
+            }
+        }
+
+        /// The request already carries the transcript cache's digest. Check all of the
+        /// previous audio on growth, since a correction can leave both ends unchanged.
+        func prepare(_ samples: [Float], signature: SHA256.Digest, gain: Float) {
+            let samePrefix: Bool
+            if samples.count == sampleCount {
+                samePrefix = prefixSignature == signature
+            } else {
+                samePrefix = sampleCount > 0 && samples.count > sampleCount
+                    && prefixSignature == Self.signature(samples.prefix(sampleCount))
+            }
+            if !samePrefix || self.gain != gain {
+                clearFeatures()
+                lastMaxLogMel = -.infinity
+            }
+            if !samePrefix { lastDecodedTokens.removeAll(keepingCapacity: true) }
+            self.gain = gain
+            sampleCount = samples.count
+            prefixSignature = signature
+        }
+
+        func prepareForPeak(_ peak: Float?) -> Bool {
+            if let peak, peak == lastMaxLogMel { return true }
+            clearFeatures()
+            lastMaxLogMel = peak ?? -.infinity
+            return false
+        }
+
+        private func clearFeatures() {
+            completedWindows.removeAll(keepingCapacity: true)
+            activeWindowIndex = 0
+            activeWindowConvChunks.removeAll(keepingCapacity: true)
+        }
     }
 
     private struct FusedAudioEncoder {
@@ -1890,26 +1943,16 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
         /// 1.0 s Conv2d chunks and 8.0 s ViT windows across growing live drafts.
         func encode(_ melSpec: MLXArray, incremental: IncrementalAudioCache? = nil, maxLogMel: Float? = nil) -> MLXArray {
             let totalFrames = melSpec.dim(0)
-            let canReuse: Bool
-            if let inc = incremental, let curMax = maxLogMel,
-               abs(curMax - inc.lastMaxLogMel) < 1e-4 {
-                canReuse = true
-            } else {
-                canReuse = false
-                if let inc = incremental {
-                    inc.completedWindows.removeAll(keepingCapacity: true)
-                    inc.activeWindowIndex = 0
-                    inc.activeWindowConvChunks.removeAll(keepingCapacity: true)
-                    if let curMax = maxLogMel { inc.lastMaxLogMel = curMax }
-                }
-            }
+            let stableFrames = min(totalFrames, incremental?.stableFrameCount ?? 0)
+            let canReuse = incremental?.prepareForPeak(maxLogMel) ?? false
 
             var windows = [MLXArray]()
             var windowIdx = 0
             var startFrame = 0
             while startFrame < totalFrames {
                 let endFrame = min(startFrame + nWindowInfer, totalFrames)
-                let isFullWindow = (endFrame - startFrame) == nWindowInfer
+                let reusableFrames = max(0, min(endFrame, stableFrames) - startFrame)
+                let isFullWindow = reusableFrames == nWindowInfer
                 if canReuse, let inc = incremental, isFullWindow, windowIdx < inc.completedWindows.count {
                     windows.append(inc.completedWindows[windowIdx])
                 } else {
@@ -1918,6 +1961,7 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
                         : nil
                     let (winOut, updatedFullChunks) = encodeWindow(
                         melSpec[startFrame..<endFrame],
+                        reusableFrames: reusableFrames,
                         cachedFullConvChunks: cachedChunks
                     )
                     windows.append(winOut)
@@ -1946,11 +1990,12 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
 
         private func encodeWindow(
             _ melFrames: MLXArray,
+            reusableFrames: Int,
             cachedFullConvChunks: [MLXArray]? = nil
         ) -> (output: MLXArray, fullConvChunks: [MLXArray]) {
             let numFrames = melFrames.dim(0)
             let numChunks = (numFrames + chunkSize - 1) / chunkSize
-            let fullChunkCount = numFrames / chunkSize
+            let fullChunkCount = reusableFrames / chunkSize
             let reuseCount = min(cachedFullConvChunks?.count ?? 0, fullChunkCount)
 
             var hiddenParts = [MLXArray]()
@@ -1999,7 +2044,7 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
                     let validLen = Self.lengthAfterConv(clen)
                     let part = x[localIdx, 0..<validLen]
                     hiddenParts.append(part)
-                    if clen == chunkSize {
+                    if reuseCount + localIdx < fullChunkCount {
                         fullChunksOut.append(part)
                     }
                 }
@@ -2226,10 +2271,10 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
             }
         }
 
-        let hann = MLXAudioCore.hanningWindow(size: 400, periodic: true)
+        let hann = MLXAudioCore.hanningWindow(size: Self.fftSize, periodic: true)
         let filters = MLXAudioCore.melFilters(
             sampleRate: 16_000,
-            nFft: 400,
+            nFft: Self.fftSize,
             nMels: model.config.audioConfig.numMelBins,
             norm: "slaney",
             melScale: .slaney
@@ -2265,7 +2310,9 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
 
     /// Computes exact Whisper-style Slaney log-Mel spectrogram using cached window/filters and zero intermediate syncs.
     func computeMel(_ audio: MLXArray) -> MLXArray {
-        let freqs = MLXAudioCore.stft(audio: audio, window: hannWindow, nFft: 400, hopLength: 160)
+        let freqs = MLXAudioCore.stft(
+            audio: audio, window: hannWindow, nFft: Self.fftSize, hopLength: Self.hopLength
+        )
         let numFrames = freqs.dim(0)
         let kept = numFrames > 1 ? freqs[0..<(numFrames - 1)] : freqs
         let magnitudes = MLX.abs(kept).square()
@@ -2273,9 +2320,11 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
         return FusedOps.whisperLogMel(mel)
     }
 
-    /// Computes log-Mel plus its scalar global peak (needed for bit-exact incremental audio-chunk cache validation).
-    func computeMelWithPeak(_ audio: MLXArray) -> (mel: MLXArray, maxLogMel: Float) {
-        let freqs = MLXAudioCore.stft(audio: audio, window: hannWindow, nFft: 400, hopLength: 160)
+    /// Keep the log-Mel peak on the GPU until a full feature block can be cached.
+    func computeMelWithPeak(_ audio: MLXArray) -> (mel: MLXArray, maxLogMel: MLXArray) {
+        let freqs = MLXAudioCore.stft(
+            audio: audio, window: hannWindow, nFft: Self.fftSize, hopLength: Self.hopLength
+        )
         let numFrames = freqs.dim(0)
         let kept = numFrames > 1 ? freqs[0..<(numFrames - 1)] : freqs
         let magnitudes = MLX.abs(kept).square()
@@ -2283,8 +2332,7 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
         let clipped = MLX.log10(MLX.maximum(mel, Float(1e-10)))
         let maxArr = clipped.max()
         let normalized = (MLX.maximum(clipped, maxArr - Float(8.0)) + Float(4.0)) * Float(0.25)
-        eval(maxArr)
-        return (normalized, maxArr.item(Float.self))
+        return (normalized, maxArr)
     }
 
     private func backbone(inputsEmbeds: MLXArray, cache: [any MLXAudioCore.KVCache]) -> MLXArray {
@@ -2432,7 +2480,13 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
         if let fusedEncoder {
             if let incrementalCache {
                 let (melSpec, maxLogMel) = computeMelWithPeak(paddedAudio)
-                return fusedEncoder.encode(melSpec, incremental: incrementalCache, maxLogMel: maxLogMel)
+                // Keep the peak on the GPU if no full audio chunk is reusable yet.
+                guard incrementalCache.stableFrameCount >= min(fusedEncoder.chunkSize, fusedEncoder.nWindowInfer) else {
+                    return fusedEncoder.encode(melSpec)
+                }
+                return fusedEncoder.encode(
+                    melSpec, incremental: incrementalCache, maxLogMel: maxLogMel.item(Float.self)
+                )
             } else {
                 let melSpec = computeMel(paddedAudio)
                 return fusedEncoder.encode(melSpec)
@@ -2474,7 +2528,7 @@ final class FastQwen3ASRRunner: @unchecked Sendable {
     }
 
     /// Encodes padded 16 kHz audio AND prefills `[audio | suffix | specTokens]` in ONE parallel pass,
-    /// returning greedy argMax predictions `[specTokens.count + 1]` for 100%-lossless self-speculative
+    /// returning greedy argMax predictions `[specTokens.count + 1]` for self-speculative
     /// prefix verification across growing live drafts & finals.
     func prefillAudioAndSpeculate(
         _ paddedAudio: MLXArray,

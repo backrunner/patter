@@ -234,15 +234,10 @@ final class SpeechTranscription {
             }
         }
         func recognize(_ range: Range<Int>, partialPrefix: String = "") -> ASRTranscript {
-            let key = scope.map { _ in
-                pcm.withUnsafeBufferPointer { buffer -> SHA256.Digest in
-                    let bytes = UnsafeRawBufferPointer(UnsafeBufferPointer(rebasing: buffer[range]))
-                    var hash = SHA256()
-                    hash.update(bufferPointer: bytes)
-                    return hash.finalize()
-                }
+            let scoped = scope.map {
+                (id: $0, key: FastQwen3ASRRunner.IncrementalAudioCache.signature(pcm[range]))
             }
-            if let scope, let key, let previous = scopes[scope]?[key] {
+            if let scoped, let previous = scopes[scoped.id]?[scoped.key] {
                 cacheHits += 1
                 return previous
             }
@@ -262,12 +257,12 @@ final class SpeechTranscription {
                 model,
                 audio: chunk,
                 samples: chunkSamples,
-                audioScope: isWholeUtterance ? scope : nil,
+                audioScope: isWholeUtterance ? scoped : nil,
                 onPartialText: chunkPartial
             )
-            if let scope, let key {
-                if scopes[scope, default: [:]].count >= 32 { scopes[scope] = [:] }
-                scopes[scope, default: [:]][key] = result
+            if let scoped {
+                if scopes[scoped.id, default: [:]].count >= 32 { scopes[scoped.id] = [:] }
+                scopes[scoped.id, default: [:]][scoped.key] = result
             }
             return result
         }
@@ -1043,7 +1038,7 @@ final class SpeechTranscription {
         _ model: Qwen3ASRModel,
         audio: MLXArray,
         samples: [Float]? = nil,
-        audioScope: String? = nil,
+        audioScope: (id: String, key: SHA256.Digest)? = nil,
         onPartialText: ((String) -> Void)? = nil
     ) -> ASRTranscript {
         let sampleCount = audio.dim(0)
@@ -1107,32 +1102,16 @@ final class SpeechTranscription {
                 guard let audioScope, let pcm = samples, pcm.count == sampleCount, sampleCount >= 8_000 else {
                     return nil
                 }
-                let slot = qwen3AudioScopes[audioScope] ?? FastQwen3ASRRunner.IncrementalAudioCache()
-                let sameUtterance = slot.sampleCount > 0
-                    && sampleCount >= slot.sampleCount
-                    && Data(Self.prefixSignature(pcm, length: slot.sampleCount)) == slot.prefixSignature
-                let sameGain = sameUtterance && abs(slot.gain - appliedGain) < 1e-4
-                if !sameGain {
-                    slot.completedWindows.removeAll(keepingCapacity: true)
-                    slot.activeWindowIndex = 0
-                    slot.activeWindowConvChunks.removeAll(keepingCapacity: true)
-                    slot.lastMaxLogMel = -.infinity
-                }
-                if !sameUtterance {
-                    slot.lastDecodedTokens.removeAll(keepingCapacity: true)
-                }
-                slot.sampleCount = sampleCount
-                slot.prefixSignature = Data(Self.prefixSignature(pcm, length: sampleCount))
-                slot.gain = appliedGain
-                qwen3AudioScopes[audioScope] = slot
+                let slot = qwen3AudioScopes[audioScope.id] ?? FastQwen3ASRRunner.IncrementalAudioCache()
+                slot.prepare(pcm, signature: audioScope.key, gain: appliedGain)
+                qwen3AudioScopes[audioScope.id] = slot
                 return slot
             }()
 
             if let fast,
                let prev = incCache?.lastDecodedTokens,
                prev.count >= 5 {
-                // 100%-lossless self-speculative prefix verification: verify up to 48 previously
-                // decoded prefix tokens in ONE parallel prefill pass (~1.5 ms instead of ~35 ms).
+                // Verify up to 48 previously decoded prefix tokens in one parallel prefill pass.
                 let specCandidate = Array(prev.prefix(min(prev.count - 2, 48)))
                 let predsArr = fast.prefillAudioAndSpeculate(
                     paddedAudio,
