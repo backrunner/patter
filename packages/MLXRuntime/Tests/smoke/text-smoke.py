@@ -19,7 +19,9 @@ cases = [
     ("The invoice total is 42 euros.", ["发票", "42", "欧元"]),
     ("The train leaves for Boston at ten on Tuesday.", ["周二|星期二", "10点|十点", "(往|向|去|到).{0,8}波士顿"]),
     ("Please bring two notebooks to the meeting on Friday.", ["两本|2本", "笔记本", "周五|星期五", "会议|开会"]),
-    ("This gate will not open before ten.", ["门", "十点|10点", "之前|以前", "不|没"]),
+    ("This gate will not open before ten.", [
+        "门", r"(?<![零〇一二三四五六七八九十百\d])(?:十|10)\s*点(?:钟)?\s*[之以]?前", r"[不没][^。！？；]*开",
+    ]),
     ("No.", ["不|否"]),
     ("Yes.", ["是|对|好"]),
 ]
