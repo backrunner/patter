@@ -29,6 +29,7 @@ final class TranslationEngine {
         var peakOffset: Int
         var draftRetainedTokens: [Int] = []
         var draftOutputTokens: [Int] = []
+        var lookahead: GreedyLookahead?
 
         init(key: String, prefixTokens: [Int], suffixTokens: [Int]?, cache: [KVCache], state: LMOutput.State?) {
             self.key = key
@@ -764,8 +765,19 @@ final class TranslationEngine {
             let dynamicMax = min(maxTokens, max(minHeadroom, effectivePromptTail * 3 + extraHeadroom))
             let eosTokens = Self.eosTokenIDs(for: context, extra: extraEOS)
 
-            // Direct zero-bubble GPU-pipelined greedy decode loop with 100%-lossless self-speculative
-            // output verification on growing live drafts & finals sharing a source-token prefix.
+            // Bind the scheduling hints to this tokenizer and reuse them with its prompt cache.
+            let useHYMTLookahead = isHYMT && fast is FastHunyuanRunner
+            let lookahead: GreedyLookahead?
+            if useHYMTLookahead {
+                lookahead = slot?.lookahead ?? GreedyLookahead(unknownTokenID: context.tokenizer.unknownTokenId) {
+                    context.tokenizer.encode(text: $0, addSpecialTokens: false)
+                }
+                slot?.lookahead = lookahead
+            } else {
+                lookahead = nil
+            }
+
+            // Verify the output prefix on growing drafts and finals sharing a source-token prefix.
             var currentState = activeState
             var generated = [Int]()
             generated.reserveCapacity(min(dynamicMax, 96))
@@ -856,6 +868,14 @@ final class TranslationEngine {
 
             if !hitEOSDuringSpec {
                 for step in generated.count..<dynamicMax {
+                    let earlyToken = lookahead?.readAfterBoundary(generated.last) {
+                        currentTokenArr.item(Int.self)
+                    }
+                    if let earlyToken, eosTokens.contains(earlyToken) { break }
+
+                    // Build the next graph during prefill. Its submission can block on the
+                    // Metal queue, so let the first complete UTF-8 piece reach the client first.
+                    let deferNext = useHYMTLookahead && onPartial != nil && !emittedFirstPartial
                     let nextTokenArr: MLXArray?
                     if step + 1 < dynamicMax {
                         let next: MLXArray
@@ -867,13 +887,13 @@ final class TranslationEngine {
                             currentState = out.state
                             next = out.logits[0..., -1, 0...].argMax(axis: -1)
                         }
-                        asyncEval(next)
+                        if !deferNext { asyncEval(next) }
                         nextTokenArr = next
                     } else {
                         nextTokenArr = nil
                     }
 
-                    let token = currentTokenArr.item(Int.self)
+                    let token = earlyToken ?? currentTokenArr.item(Int.self)
                     if eosTokens.contains(token) {
                         pendingSpeculated = nextTokenArr
                         break
@@ -887,8 +907,7 @@ final class TranslationEngine {
                         break
                     }
 
-                    // True Token-1 streaming TTFT: emit the very first complete valid UTF-8 token
-                    // immediately, then refresh smoothly every 2 tokens (~6 ms).
+                    // Emit the first complete piece, then refresh every two tokens.
                     if let onPartial, (!emittedFirstPartial || generated.count - lastPartialCount >= 2) {
                         let rawPartial = context.tokenizer.decode(tokenIds: generated, skipSpecialTokens: true)
                         let cleaned = Self.cleanOutput(
@@ -902,7 +921,10 @@ final class TranslationEngine {
                         }
                     }
 
-                    if let nextTokenArr { currentTokenArr = nextTokenArr }
+                    if let nextTokenArr {
+                        if deferNext { asyncEval(nextTokenArr) }
+                        currentTokenArr = nextTokenArr
+                    }
                 }
             }
 

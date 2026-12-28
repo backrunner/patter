@@ -20,6 +20,7 @@ final class SpeechTranscription {
     private var cachedModelID: ObjectIdentifier?
     private var promptPrefixTokens: [Int32] = []
     private var promptSuffixTokens: [Int32] = []
+    private var qwen3Lookahead: GreedyLookahead?
     private var fastRunner: FastQwen3ASRRunner?
     private var reusableCache: [KVCache]?
     private var reusableCachePrefixLen = 0
@@ -119,6 +120,7 @@ final class SpeechTranscription {
         cachedModelID = nil
         promptPrefixTokens.removeAll()
         promptSuffixTokens.removeAll()
+        qwen3Lookahead = nil
         fastRunner = nil
         vibeVoiceLongFormRunnerID = nil
         clearTransientCaches()
@@ -969,6 +971,9 @@ final class SpeechTranscription {
         let suffix = "<|audio_end|><|im_end|>\n<|im_start|>assistant\n"
         promptPrefixTokens = tokenizer.encode(text: prefix).map(Int32.init)
         promptSuffixTokens = tokenizer.encode(text: suffix).map(Int32.init)
+        qwen3Lookahead = GreedyLookahead(unknownTokenID: tokenizer.unknownTokenId) {
+            tokenizer.encode(text: $0, addSpecialTokens: false)
+        }
         cachedModelID = modelID
         reusableCache = nil
         reusableCachePeak = 0
@@ -1242,9 +1247,13 @@ final class SpeechTranscription {
                 }
             }
 
-            // True 1-step GPU/CPU async pipeline: submit step t+1 directly from GPU tensor
-            // `currentTokenArr` BEFORE reading step t back to CPU, eliminating inter-token GPU stalls.
+            // Keep the one-step GPU pipeline except when a sentence boundary warrants
+            // checking for EOS before computing another full token.
             for index in generated.count..<maxTokens {
+                let earlyToken = qwen3Lookahead?.readAfterBoundary(generated.last) {
+                    currentTokenArr.item(Int.self)
+                }
+                if let earlyToken, Self.eosTokenIDs.contains(earlyToken) { break }
                 let nextTokenArr: MLXArray?
                 if index + 1 < maxTokens {
                     let next: MLXArray
@@ -1259,7 +1268,7 @@ final class SpeechTranscription {
                 } else {
                     nextTokenArr = nil
                 }
-                let token = currentTokenArr.item(Int.self)
+                let token = earlyToken ?? currentTokenArr.item(Int.self)
                 if Self.eosTokenIDs.contains(token) {
                     pendingSpeculated = nextTokenArr
                     break
