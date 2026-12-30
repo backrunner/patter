@@ -94,7 +94,7 @@ final class VoiceInputTests: XCTestCase {
         XCTAssertFalse(model.voiceActive)
         XCTAssertEqual(model.input, "The library is open today.")
         XCTAssertEqual(model.origin, .typed)
-        XCTAssertEqual(model.destination?.mode, .insertAtCursor)
+        XCTAssertEqual(model.destination?.mode, dest.mode, "Dictating corrections must preserve the original replacement target")
         XCTAssertEqual(translations, ["The library is", model.input])
     }
 

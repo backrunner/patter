@@ -32,7 +32,7 @@ Patter is a native macOS menu bar application built with **Swift**, **Rust**, an
 
 - **Quick Translate** — `⌃⌥D` opens a small window for a word or phrase. Click the pin to keep it open while you work elsewhere. If the input matches your chosen target, Patter switches to the other language for that text without changing your preference. Simplified and Traditional Chinese conversion still works.
 - **Voice input** — With a transcription model ready, click the microphone in Translate or Quick Translate. Speak for up to 30 seconds, then click stop to append the words and translate. Patter uses the default microphone and asks before sending audio to another device or online service.
-- **Selection, Clipboard & Rewrite** — `⌃⌥T` translates the text selected in any app, or the clipboard when nothing is selected. `⌃⌥E` replaces selected text in place, in native apps too. Both are also in the macOS **Services** menu.
+- **Selection & Rewrite** — Press `⌃⌥T` to translate selected text or, with no selection, text or an image on the clipboard. Click **Replace selection** if the original editable selection is still there, or **Insert** to type the translation at an empty caret. Press `⌘↩` for either action. Only **Copy translation** appears when Patter cannot confirm where to write. Press `⌃⌥E` to replace selected text directly.
 - **Immersive Webpage Translation** — Recognizes the page's language from its text, skips passages you can already read, and translates what is near the viewport first. Works on selected text and inside input fields as well.
 - **Usage** — Tokens by model or provider for any day, week, month or year. Only counts are stored, on this Mac.
 - **Multi-Source Live Captions** — Capture one or more audio-producing apps independently via per-process Core Audio taps, follow system audio with pre-capture privacy exclusion rules, transcribe local audio files at 1× speed (no audio capture permission needed), or isolate individual Chrome tabs.
@@ -41,7 +41,7 @@ Patter is a native macOS menu bar application built with **Swift**, **Rust**, an
 - **Smart Bilingual & Code-Switching Support** — Per-source language detection keeps mixed-language utterances intact, lets you choose Simplified or Traditional Chinese output, supports **Original Only** mode, and skips translating languages you mark as already understood.
 - **Customizable Floating Overlay & Transcripts** — Preview layout, font, size, line count, tint, and opacity live. Supports position locking, click-through mode, auto-hide on silence, right-click source focus, full searchable transcripts, and export to **TXT**, **SRT**, and **WebVTT**.
 - **Screen Translation** — Native Vision OCR with region selection (`⌃⌥R`), full-display capture (`⌃⌥F`), and continuous change-aware screen translation that caches static frames.
-- **PDF & Image Translation** — Open or drop a file in **Documents** to translate it page by page, starting from the page you are viewing. PDFs use their own stored text; scans, photos, and pictures inside a page are read with Vision OCR, or with PaddleOCR-VL on MLX, which copes much better with photographed pages and can be turned on there.
+- **Screenshots, Images & PDFs** — Paste a screenshot with `⌘V` or drop a picture in **Translate**, **Quick Translate** or **Documents**. In Finder, use **Open With → Patter** to open several images and PDFs together. Documents translates the current page first, using embedded PDF text and local Vision OCR or optional PaddleOCR-VL for scans and photos.
 - **Chrome Extension (MV3)** — Share Patter's local models with Google Chrome via native messaging for per-tab live captions (even across same-origin tabs), webpage translation, and selected text.
 - **LAN Inference Host & Custom Models** — Offload ASR and/or translation to another Apple Silicon Mac over LAN via one-time pairing links, connect OpenAI-compatible `/v1/audio/transcriptions` and `/v1/chat/completions` endpoints, or import pinned MLX Hugging Face snapshots (`owner/model@revision`) with integrity checks and isolated trial loading.
 - **Privacy & Power Conscious** — Sessions remain memory-only unless you opt into local SQLite history. Adapts draft refresh under Low Power Mode and switches to sentence-by-sentence display under serious thermal pressure.
@@ -163,6 +163,14 @@ Bilingual mode adds the translation below each original passage as you scroll, i
 
 When a player enables its standard captions or subtitles, Patter hides its own inline or fullscreen captions and continues transcribing and translating. Turn off the player’s CC to resume Patter captions. For custom players, cross-origin embeds or burned-in subtitles, turn off **Show captions on page** in the popup. Capturing the entire Chrome process from the desktop app and capturing tab audio from the extension are mutually exclusive. Starting captions in a tab takes over from an automatic capture of Chrome.
 
+### Finding translation in the context menu
+
+Select text and look under **Services → Translate with Patter** in the context menu or the app's menu. For pictures in Finder, use **Translate Image with Patter**. Enable the services under **System Settings → Keyboard → Keyboard Shortcuts → Services**.
+
+Some apps use their own menus. In **Translate**, turn on **Show a Translate button after selecting text** (off by default). In apps that expose the selection range, a button appears after a drag or double-click. Patter reads the words when you click it. You can also press `⌃⌥T`. For text you can't select, press `⌃⌥R` and draw a rectangle around it.
+
+The Chrome extension adds context menu actions for selected text and pictures. If a page restricts extensions but Chrome provides the selected text, the result opens in a separate window. If the site limits image access, click **Translate visible part** to capture the current tab and crop it locally to the image before OCR. For obscured images, paste a copy into Patter or use region translation.
+
 ### Shortcuts
 
 Every global and in-window shortcut can be changed or removed under **Settings → Shortcuts**; Chrome extension shortcuts are synced from Chrome once it connects and edited at `chrome://extensions/shortcuts`. Global shortcuts are on by default.
@@ -172,12 +180,12 @@ Patter warns you when a shortcut is already used by another Patter action, by ma
 | Shortcut | Scope | Action |
 | :--- | :--- | :--- |
 | `⌃⌥D` | Global | Open quick translate |
-| `⌃⌥T` | Global | Translate selected text, or the clipboard |
+| `⌃⌥T` | Global | Translate a selection, or text or an image on the clipboard |
 | `⌃⌥E` | Global | Replace selected text with its translation |
 | `⌃⌥R` | Global | Region capture &amp; translate |
 | `⌃⌥F` | Global | Translate display under cursor |
-| `⇧⌘C` | Quick Translate | Copy translation |
-| `⌘↩` | Quick Translate / Captions / Screen | Insert or replace with translation, start or stop captions, or select region |
+| `⇧⌘C` | Translate / Quick Translate | Copy translation |
+| `⌘↩` | Translate / Quick Translate / Captions / Screen | Replace a selection or insert the translation, start or stop captions, or select a region |
 | `⌘←` / `⌘→` | Documents | Previous / next PDF page |
 
 ### System Permissions

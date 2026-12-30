@@ -60,13 +60,16 @@
     "message": "Translating…"
   },
   "copy": {
-    "message": "Copy"
+    "message": "Copy translation"
   },
   "copied": {
     "message": "Copied"
   },
   "replaceSelection": {
-    "message": "Replace"
+    "message": "Replace selection"
+  },
+  "insertTranslation": {
+    "message": "Insert"
   },
   "selectText": {
     "message": "Select some text first."
@@ -76,6 +79,18 @@
   },
   "fieldChanged": {
     "message": "The text changed while it was being translated, so nothing was replaced."
+  },
+  "menuImage": {
+    "message": "Translate image with Patter"
+  },
+  "imageCaptureHint": {
+    "message": "This site limits image access. Patter can take a tab screenshot and crop it to the visible image on this Mac."
+  },
+  "visibleImage": {
+    "message": "Translate visible part"
+  },
+  "imageUnavailable": {
+    "message": "This image is not accessible. Copy it and paste it into Patter or use Select Region."
   },
   "menuSelection": {
     "message": "Translate “%s”"

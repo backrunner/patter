@@ -4,6 +4,50 @@ import XCTest
 @testable import Patter
 
 final class SelectionTranslationTests: XCTestCase {
+    func testMissingSelectionRepresentationCanUseCopyButKnownEmptyCaretCannot() {
+        func read(role: String, length: Int?) throws -> String {
+            try SelectionPolicy.read(focused: 0, traits: { index in
+                .init(role: index == 0 ? role : kAXWindowRole, subrole: nil, protected: false)
+            }, parent: { _ in 1 }, selectionLength: { length }, verifyFocus: {}, selected: { nil })
+        }
+        for length in [nil, 7] as [Int?] {
+            XCTAssertThrowsError(try read(role: kAXTextAreaRole, length: length)) {
+                XCTAssertEqual($0 as? SelectionIssue, .unsupported)
+            }
+        }
+        XCTAssertThrowsError(try read(role: "AXWebArea", length: 0)) { XCTAssertEqual($0 as? SelectionIssue, .unsupported) }
+        XCTAssertThrowsError(try read(role: kAXTextAreaRole, length: 0)) { XCTAssertEqual($0 as? SelectionIssue, .empty) }
+    }
+
+    @MainActor func testTypedInputUsesTheExactSelectionAndNeverOverwritesANewOne() throws {
+        let element = AXUIElementCreateApplication(getpid())
+        func input(_ text: String?, location: Int = 1, editable: Bool = true) -> FocusedInput {
+            FocusedInput(element: element, editable: editable, settable: true, web: false, selectedText: text,
+                         selectedRange: CFRange(location: location, length: text?.utf16.count ?? 0), bounds: nil)
+        }
+        func focus(_ input: FocusedInput) -> SelectionSource.Focus { (input, "fixture", getpid(), "Fixture") }
+        let selected = input("Bonjour")
+        let target = try XCTUnwrap(InputDestination.focused(focus(selected)))
+        XCTAssertTrue(target.replacesSelection)
+        XCTAssertNoThrow(try target.validate(selected))
+        XCTAssertThrowsError(try target.validate(input("Bonjour", location: 8)))
+        XCTAssertThrowsError(try target.validate(input("Bonsoir")))
+        XCTAssertThrowsError(try target.validate(input(nil)))
+        XCTAssertThrowsError(try target.validate(input("Bonjour", editable: false)))
+        XCTAssertNil(InputDestination.focused(focus(selected), matching: "different service text"))
+        XCTAssertNil(InputDestination.focused(focus(input(nil)), matching: "lost selection"))
+        let cursor = try XCTUnwrap(InputDestination.focused(focus(input(nil))))
+        XCTAssertFalse(cursor.replacesSelection)
+        XCTAssertThrowsError(try cursor.validate(selected))
+        for range in [nil, CFRange(location: -1, length: 0), CFRange(location: 0, length: 4)] as [CFRange?] {
+            let uncertain = FocusedInput(element: element, editable: true, settable: true, web: false,
+                                         selectedText: nil, selectedRange: range, bounds: nil)
+            XCTAssertNil(InputDestination.focused(focus(uncertain)))
+            XCTAssertThrowsError(try cursor.validate(uncertain))
+        }
+        XCTAssertNil(InputDestination.focused(focus(input(nil, editable: false))))
+    }
+
     @MainActor func testControlledAppKitSelectionAndSecureControl() throws {
         let window = NSWindow(contentRect: NSRect(x: 0,y: 0,width: 400,height: 120), styleMask: [.titled], backing: .buffered, defer: false)
         let ordinary = NSTextView(frame: NSRect(x: 0,y: 40,width: 400,height: 70))
@@ -179,6 +223,8 @@ final class SelectionTranslationTests: XCTestCase {
         }
 
         try await stage("ordinary")
+        let hasSelection = try await Task.detached { try SelectedTextReader.hasSelection(pid: pid) }.value
+        XCTAssertTrue(hasSelection)
         let selected = try await Task.detached { try SelectedTextReader.selection(pid: pid) }.value
         XCTAssertEqual(selected.text, "The library opens on Friday.")
         XCTAssertTrue(selected.editable)
@@ -190,6 +236,8 @@ final class SelectionTranslationTests: XCTestCase {
 
         // Deselecting text after capturing a selection must refuse replacement instead of inserting a duplicate.
         try await stage("cursor")
+        let hasCaretSelection = try await Task.detached { try SelectedTextReader.hasSelection(pid: pid) }.value
+        XCTAssertFalse(hasCaretSelection)
         do {
             try await SelectionAccess.apply(replaceDest, translation: "Should not insert")
             XCTFail("Expected SelectionIssue.changed when selection was cleared")
@@ -210,6 +258,8 @@ final class SelectionTranslationTests: XCTestCase {
         XCTAssertFalse(readOnlyFocus.editable)
 
         try await stage("secure")
+        let protectedSelection = await Task.detached { try? SelectedTextReader.hasSelection(pid: pid) }.value
+        XCTAssertNotEqual(protectedSelection, true)
         do {
             _ = try await Task.detached { try SelectedTextReader.read(pid: pid) }.value
             XCTFail("Secure AX control was read")

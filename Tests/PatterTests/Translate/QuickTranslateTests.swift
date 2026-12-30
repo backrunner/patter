@@ -387,30 +387,80 @@ final class QuickTranslateTests: XCTestCase {
         XCTAssertEqual(applied.count, 1)
         XCTAssertEqual(applied.first?.0, .replaceSelection(source: "bonjour", axSelection: "bonjour"))
         XCTAssertEqual(applied.first?.1, "BONJOUR")
-        // After replacing once (e.g. when pinned), subsequent inputs insert at the cursor.
+        // Don't assume that an editor left the cursor there after replacing.
+        XCTAssertNil(model.destination)
+        let caret = FocusedInput(element: AXUIElementCreateApplication(getpid()), editable: true, settable: true, web: false,
+                                 selectedText: nil, selectedRange: CFRange(location: 7, length: 0), bounds: nil)
+        model.updateFocus((caret, editable.bundle, editable.pid, editable.appName))
         XCTAssertEqual(model.destination?.mode, .insertAtCursor)
 
-        // Editing text in the popup preserves the editable destination as cursor-insertion and blocks stale output while debouncing.
+        // Editing a draft must still replace exactly the original selection after translation finishes.
         model.show("salut", origin: .selection("Notes"), app: "com.apple.Notes",
                    destination: InputDestination(pid: 42, bundle: "com.apple.Notes", appName: "Notes",
                                                  mode: .replaceSelection(source: "salut", axSelection: "salut"), element: nil))
         try await wait { model.output == "SALUT" && !model.busy }
         model.input = "bonsoir"; model.edited()
         XCTAssertTrue(model.pending)
-        XCTAssertEqual(model.destination?.mode, .insertAtCursor)
+        XCTAssertEqual(model.destination?.mode, .replaceSelection(source: "salut", axSelection: "salut"))
         let staleAttempt = await model.applyDestination()
         XCTAssertFalse(staleAttempt, "must not insert stale translation while edit debounce is pending")
         try await wait { model.output == "BONSOIR" && !model.busy && !model.pending }
         let inserted = await model.applyDestination()
         XCTAssertTrue(inserted)
-        XCTAssertEqual(applied.last?.0, .insertAtCursor)
+        XCTAssertEqual(applied.last?.0, .replaceSelection(source: "salut", axSelection: "salut"))
         XCTAssertEqual(applied.last?.1, "BONSOIR")
+        XCTAssertNil(model.destination)
+        model.updateFocus((caret, editable.bundle, editable.pid, editable.appName))
+        XCTAssertEqual(model.destination?.mode, .insertAtCursor)
 
         // Underlying error is surfaced to the user without clearing the translation.
         shouldFail = true
         let failed = await model.applyDestination()
         XCTAssertFalse(failed)
         XCTAssertEqual(model.issue, SelectionIssue.readOnly.localizedDescription)
+        XCTAssertNil(model.destination)
+        XCTAssertTrue(model.resultReady, "Copy remains available when the field cannot be updated")
+    }
+
+    func testActionFollowsVerifiedFocusWithoutRetargetingASelection() async throws {
+        let element = AXUIElementCreateApplication(getpid())
+        func focus(_ text: String?, at location: Int = 4, editable: Bool = true, pid: pid_t = 42) -> SelectionSource.Focus {
+            let input = FocusedInput(element: element, editable: editable, settable: true, web: false, selectedText: text,
+                                     selectedRange: CFRange(location: location, length: text?.utf16.count ?? 0), bounds: nil)
+            return (input, "fixture", pid, "Editor")
+        }
+        let model = QuickTranslator { text, _, _, _, _ in text.uppercased() }
+        model.show("bonjour", origin: .typed)
+        try await wait { model.resultReady }
+        model.updateFocus((nil, "fixture", 42, "Editor"))
+        XCTAssertNil(model.destination, "Knowing the app name is not enough")
+        model.updateFocus(focus(nil, editable: false))
+        XCTAssertNil(model.destination)
+        model.updateFocus(focus("Hello"))
+        XCTAssertTrue(model.destination?.replacesSelection == true)
+        model.updateFocus(focus(nil))
+        XCTAssertEqual(model.destination?.mode, .insertAtCursor)
+        model.updateFocus(focus("other"))
+        XCTAssertNil(model.destination)
+        model.updateFocus(focus("Hello", at: 12))
+        XCTAssertNil(model.destination)
+        model.updateFocus(focus("Hello", pid: 54))
+        XCTAssertNil(model.destination)
+        model.updateFocus(focus("Hello"))
+        XCTAssertTrue(model.destination?.replacesSelection == true)
+        model.updateFocus(nil)
+        XCTAssertNil(model.destination)
+        XCTAssertTrue(model.resultReady)
+    }
+
+    @MainActor func testProgrammaticClearPreservesSelectionFailureWhenFieldObservesChange() {
+        let model = QuickTranslator()
+        model.input = "earlier draft"
+        model.clear()
+        model.report(SelectionIssue.protected)
+        model.edited()
+        XCTAssertEqual(model.issue, SelectionIssue.protected.localizedDescription)
+        XCTAssertFalse(model.resultReady)
     }
 
     func testTheWindowStaysOnScreenAndClearOfTheSelection() {

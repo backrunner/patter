@@ -7,7 +7,7 @@ import SwiftUI
 /// The state behind the quick window and the Translate page.
 @MainActor
 final class QuickTranslator: ObservableObject {
-    enum Origin: Equatable { case typed, selection(String), clipboard }
+    enum Origin: Equatable { case typed, selection(String), clipboard, image }
     enum VoiceSurface { case page, window }
     enum VoiceState {
         case idle, preparing, recording(Date), transcribing
@@ -35,12 +35,20 @@ final class QuickTranslator: ObservableObject {
     @Published private(set) var output = ""
     @Published private(set) var direction: TranslationDirection?
     @Published private(set) var busy = false
+    @Published private(set) var readingImage = false
+    @Published private(set) var applying = false
+    var resultReady: Bool {
+        !busy && !pending && !voiceActive && !applying && translated == input &&
+            !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
     @Published private(set) var pending = false
     @Published private(set) var issue: String?
     @Published private(set) var needsAccessibility = false
     @Published private(set) var origin = Origin.typed
     @Published private(set) var engine: TranslationEngineSummary?
     @Published private(set) var destination: InputDestination?
+    /// A draft may follow an empty caret, but it must never overwrite a different selection.
+    private var originalSelection: InputDestination?
     /// Counts how often the window asked for the cursor to be in the text field.
     @Published private(set) var focusRequests = 0
     /// Empty means detect; transient for the current session.
@@ -132,6 +140,8 @@ final class QuickTranslator: ObservableObject {
     func windowClosed() {
         cancelVoice(from: .window)
         task?.cancel()
+        if busy || pending { output = ""; translated = nil }
+        readingImage = false
         busy = false
         pending = false
         resetManualLanguages(refreshing: false)
@@ -141,27 +151,80 @@ final class QuickTranslator: ObservableObject {
         cancelVoice()
         speechLanguage = nil
         task?.cancel()
+        readingImage = false
         lastManualRecord = nil
         self.origin = origin
         sourceApp = app ?? destination?.bundle
         self.destination = destination
+        originalSelection = destination?.replacesSelection == true ? destination : nil
         needsAccessibility = false
         pending = false
         output = ""; issue = nil; translated = nil
         input = text
         refresh()
     }
+    func showImage(_ image: TranslationImage, app: String? = nil,
+                   recognize: @escaping (TranslationImage) async throws -> String = DocumentImageReader.quickText) {
+        show("", origin: .image, app: app)
+        refreshEngine()
+        busy = true
+        readingImage = true
+        task = Task {
+            do {
+                let text = try await recognize(image)
+                try Task.checkCancellation()
+                let note = needsAccessibility
+                show(text, origin: .image, app: app)
+                needsAccessibility = note
+            } catch {
+                if !Task.isCancelled { report(error) }
+            }
+        }
+    }
+
+    func pasteImage() {
+        do {
+            guard let image = try TranslationImage.pasted() else { throw TranslationImage.missing }
+            showImage(image)
+        } catch { issue = error.localizedDescription }
+    }
+
     func setDestination(_ destination: InputDestination?) {
         self.destination = destination
+        originalSelection = destination?.replacesSelection == true ? destination : nil
         if sourceApp != destination?.bundle, input.isEmpty || sourceApp == nil {
             sourceApp = destination?.bundle
             refreshEngine()
         }
     }
+
+    /// Refresh the write action without changing the translation's source or model.
+    func updateFocus(_ focus: SelectionSource.Focus?) {
+        guard !applying else { return }
+        guard let focus, let input = focus.input, input.editable else {
+            destination = nil
+            return
+        }
+        if input.hasCaret {
+            destination = .focused(focus)
+        } else if let originalSelection {
+            guard focus.pid == originalSelection.pid, focus.bundle == originalSelection.bundle,
+                  (try? originalSelection.validate(input)) != nil else {
+                destination = nil
+                return
+            }
+            destination = originalSelection
+        } else if origin == .typed, let target = InputDestination.focused(focus) {
+            originalSelection = target
+            destination = target
+        } else {
+            destination = nil
+        }
+    }
     func report(_ error: Error) {
         cancelVoice()
         task?.cancel()
-        busy = false; pending = false; output = ""; direction = nil
+        busy = false; readingImage = false; pending = false; output = ""; direction = nil
         if case SelectionIssue.permission = error { needsAccessibility = true }
         issue = error.localizedDescription
     }
@@ -182,14 +245,14 @@ final class QuickTranslator: ObservableObject {
         schedule(after: engine?.exposure == .thirdParty ? .milliseconds(800) : .milliseconds(300))
     }
     private func markTyped() {
-        if destination != nil { destination?.mode = .insertAtCursor }
+        // Editing the draft doesn't change the selection in the source app.
         // Appending to a selection must keep its per-app route even in a read-only field.
         if input.isEmpty { sourceApp = destination?.bundle }
         if origin != .typed { origin = .typed }
-        needsAccessibility = false
+        if needsAccessibility { needsAccessibility = !SystemPrivacy.accessibility.isAllowed() }
     }
     func requestFocus() { focusRequests += 1 }
-    func refresh() { schedule(after: .zero) }
+    func refresh() { if !readingImage { schedule(after: .zero) } }
     func refreshEngine() { engine = TranslationEngineSummary.current(source: sourceApp) }
 
     func swap() {
@@ -211,13 +274,23 @@ final class QuickTranslator: ObservableObject {
     }
 
     func applyDestination(excluded: Set<String> = []) async -> Bool {
-        guard let current = destination, !output.isEmpty, !busy, !pending, !voiceActive else { return false }
+        guard resultReady, let current = destination else { return false }
+        let id = translationID
+        applying = true
+        defer { applying = false }
         do {
             try await applyInput(current, output, excluded)
-            // After replacing a selection once (e.g. while pinned), subsequent inputs insert at the cursor.
-            if destination?.replacesSelection == true { destination?.mode = .insertAtCursor }
+            guard id == translationID else { return false }
+            // The editor may have lost focus or selected the new text. Wait for a
+            // fresh caret before offering another write in a pinned window.
+            originalSelection = nil
+            destination = nil
+            issue = nil
             return true
         } catch {
+            guard id == translationID else { return false }
+            destination = nil
+            if case SelectionIssue.permission = error { needsAccessibility = true }
             issue = error.localizedDescription
             return false
         }
@@ -227,9 +300,13 @@ final class QuickTranslator: ObservableObject {
         cancelVoice()
         speechLanguage = nil
         task?.cancel()
+        translationID = UUID()
+        readingImage = false; needsAccessibility = false
         input = ""; output = ""; issue = nil; direction = nil; busy = false; pending = false
-        destination = nil; origin = .typed; sourceApp = nil; translated = nil
+        destination = nil; originalSelection = nil; origin = .typed; sourceApp = nil
         resetManualLanguages(refreshing: false)
+        // The field can deliver onChange after a selection error has been reported.
+        translated = ""
     }
 
     // MARK: Voice input
@@ -319,6 +396,8 @@ final class QuickTranslator: ObservableObject {
 
     private func schedule(after delay: Duration) {
         task?.cancel()
+        readingImage = false
+        translationID = UUID()
         let text = input
         translated = text
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -329,8 +408,7 @@ final class QuickTranslator: ObservableObject {
             busy = false; pending = false; output = ""; direction = nil; issue = SelectionIssue.tooLong.localizedDescription
             return
         }
-        let id = UUID()
-        translationID = id
+        let id = translationID
         pending = true
         task = Task { [weak self] in
             if delay > .zero { try? await Task.sleep(for: delay) }

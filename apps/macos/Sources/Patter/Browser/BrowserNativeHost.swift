@@ -9,6 +9,7 @@ struct BrowserMessage: Decodable {
     let session: String
     let target: String?
     let text: String?
+    let imageBase64: String?
     let texts: [String]?
     let pcm16Base64: String?
     let name: String?
@@ -131,10 +132,17 @@ final class BrowserNativeHost {
                 var row = Self.engine(); row["id"] = m.id
                 reply(row); return
             }
-            if m.type == "selection" {
-                guard let text = m.text, !text.isEmpty, text.utf8.count <= 65_536, let target = m.target,
-                      !target.isEmpty, target.utf8.count <= 64 else { throw PatterError(l("Select less text.", "请少选一些文字。")) }
+            if m.type == "selection" || m.type == "image" {
+                guard let target = m.target, !target.isEmpty, target.utf8.count <= 64 else { throw PatterError("Invalid target") }
                 try translateText(m) { route in
+                    let text: String
+                    if m.type == "image" {
+                        guard let encoded = m.imageBase64, encoded.utf8.count <= 240_000,
+                              let data = Data(base64Encoded: encoded) else { throw TranslationImage.unreadable }
+                        text = try await DocumentImageReader.quickText(.data(data))
+                        try Task.checkCancellation()
+                    } else { text = m.text ?? "" }
+                    guard !text.isEmpty, text.utf8.count <= 65_536 else { throw PatterError(l("Select less text.", "请少选一些文字。")) }
                     let direction = TranslationDirection.resolve(text, primary: target, second: TranslationDirection.second(for: target))
                     let result = try await TextTranslationService.shared.translate(text, to: direction.target, snapshot: route)
                     let summary = TranslationEngineSummary(route)

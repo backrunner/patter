@@ -309,7 +309,7 @@ enum WindowShortcuts {
         var detail: String {
             switch self {
             case .copyTranslation: l("In Quick Translate and the Translate page", "在快速翻译小窗和「翻译」页中")
-            case .applyTranslation: l("Sends the translation from Quick Translate to the focused field", "从快速翻译小窗将译文填入当前输入框")
+            case .applyTranslation: l("In Quick Translate and the Translate page", "在快速翻译小窗和「翻译」页中")
             case .toggleCaptions: l("In the menu bar panel and Live Captions", "在菜单栏面板和「实时字幕」页中")
             case .captureRegion: l("Starts region capture on the Screen Translation page", "在「屏幕翻译」页发起框选")
             case .previousPage: l("While reading a multi-page PDF in Documents", "在「文档翻译」页查看多页 PDF 时")

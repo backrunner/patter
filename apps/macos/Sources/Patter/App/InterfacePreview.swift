@@ -62,6 +62,7 @@ enum InterfacePreview {
         ]
         for page in AppState.Page.settings where page != .captions { shots.append(("settings-" + page.rawValue, page, .aqua, wide)) }
         for page in AppState.Page.workspace { shots.append(("window-" + page.rawValue, page, .aqua, wide)) }
+        shots.append(("window-translate-compact", .translate, .darkAqua, NSSize(width: 665, height: 620)))
         for (name, appearance) in [("window-documents-open", NSAppearance.Name.aqua), ("window-documents-open-dark", .darkAqua)] {
             shots.append((name, .documents, appearance, wide))
         }
@@ -247,6 +248,17 @@ enum InterfacePreview {
             defer { window.close() }
             settle(app)
             try snapshot(window, to: directory.appending(path: name + ".png"))
+            let text = "The library opens on Friday."
+            let destination = InputDestination(pid: 1, bundle: "example.editor", appName: "Example Document Editor",
+                                               mode: .replaceSelection(source: text, axSelection: text), element: nil)
+            translator.show(text, origin: .selection(destination.appName), destination: destination)
+            settle(app)
+            try snapshot(window, to: directory.appending(path: name + "-replace.png"))
+            let cursor = InputDestination(pid: 1, bundle: "example.editor", appName: "Example Document Editor",
+                                          mode: .insertAtCursor, element: nil, range: CFRange(location: 0, length: 0))
+            translator.show(text, origin: .typed, destination: cursor)
+            settle(app)
+            try snapshot(window, to: directory.appending(path: name + "-insert.png"))
         }
     }
 

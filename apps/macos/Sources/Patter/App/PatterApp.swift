@@ -145,11 +145,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             self?.state.page = .connections
             self?.showControls()
         }
-        window.onBecomeKeyWhilePinned = { [weak self] in self?.refreshPinnedDestination() }
+        window.onRegion = { [weak self] in self?.quickRegion() }
         return window
     }()
+    private let translationFocus = TranslationFocusObserver()
     private let rewriter = TextRewriter()
-    private lazy var services = TranslationServices { [weak self] text in
+    private lazy var selectionButton = SelectionButton(excluded: { [weak self] in self?.state.blocked ?? [] }) { [weak self] pid in
+        self?.translateSelection(expectedPID: pid)
+    }
+    private var pasteMonitor: Any?
+    private lazy var services = TranslationServices(blocked: { [weak self] in self?.state.blocked ?? [] }, image: { [weak self] image in
+        self?.showImage(image)
+    }) { [weak self] text in
         self?.translateFromService(text)
     }
     private var selectionTask: Task<Void, Never>?
@@ -201,6 +208,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         NSApp.mainMenu = mainMenu
         UsageLedger.shared.start()
         NSApp.servicesProvider = services
+        selectionButton.configure(enabled: UserDefaults.standard.bool(forKey: SelectionButton.enabledKey))
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            self?.pasteImageIfNeeded(event) == true ? nil : event
+        }
         configureStatusItem()
         browserActive = BrowserCaptureLease.hasOpenSessions
         quickPanel.browserActive = browserActive
@@ -218,7 +229,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             }.store(in: &activityObservers)
         applyScreenShortcuts()
         observers.append(NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.applyCaptionInteraction() }
+            MainActor.assumeIsolated {
+                self?.applyCaptionInteraction()
+                self?.selectionButton.configure(enabled: UserDefaults.standard.bool(forKey: SelectionButton.enabledKey))
+            }
         })
         observers.append(NotificationCenter.default.addObserver(forName: SubtitlePanel.resetPosition, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.resetCaptionPosition() }
@@ -240,6 +254,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         state.onCaption = { [weak self] in self?.captionChanged() }
         state.$page.sink { [weak self] page in self?.refreshVisibleCatalog(page) }.store(in: &activityObservers)
         let work = NSWorkspace.shared.notificationCenter
+        state.quickTranslator.$output.map { !$0.isEmpty }.removeDuplicates()
+            .combineLatest(state.quickTranslator.$applying, state.$page, state.$blocked)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshTranslationFocus() }.store(in: &activityObservers)
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.didChangeOcclusionStateNotification, NSWindow.willCloseNotification] {
+            NotificationCenter.default.publisher(for: name).receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.refreshTranslationFocus() }.store(in: &activityObservers)
+        }
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            work.publisher(for: name).receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.refreshTranslationFocus() }.store(in: &activityObservers)
+        }
         for notice in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             observers.append(work.addObserver(forName: notice, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -302,6 +329,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
         menu.addItem(withTitle: l("Quick translate…", "快速翻译…"), action: #selector(openQuickTranslate), keyEquivalent: "").target = self
         menu.addItem(withTitle: l("Translate selection or clipboard", "翻译选中文字或剪贴板"), action: #selector(quickSelection), keyEquivalent: "").target = self
+        menu.addItem(withTitle: l("Translate clipboard image", "翻译剪贴板图片"), action: #selector(clipboardImage), keyEquivalent: "").target = self
+        menu.addItem(withTitle: l("Select region…", "框选翻译…"), action: #selector(quickRegion), keyEquivalent: "").target = self
         menu.addItem(withTitle: l("Replace selection with its translation", "将选中文字替换为译文"), action: #selector(rewriteSelection), keyEquivalent: "").target = self
         menu.addItem(.separator())
         let automatic = menu.addItem(withTitle: l("Automatic captions", "自动字幕"), action: #selector(toggleAutomaticCaptions), keyEquivalent: "")
@@ -456,6 +485,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             state.quickTranslator.clear()
         } else {
             state.quickTranslator.setDestination(nil)
+            if !state.quickTranslator.input.isEmpty, !state.quickTranslator.resultReady,
+               !state.quickTranslator.pending, !state.quickTranslator.busy { state.quickTranslator.refresh() }
         }
         if !yieldFirst { quickWindow.show(near: nil) }
         selectionTask?.cancel()
@@ -465,31 +496,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
                 excluded: state.blocked, yieldIfSelfFrontmost: yieldFirst
             )
             guard !Task.isCancelled else { return }
-            state.quickTranslator.setDestination(Self.makeDestination(from: focus, mode: .insertAtCursor))
+            state.quickTranslator.setDestination(InputDestination.focused(focus))
+            state.quickTranslator.note(accessibility: focus != nil && !SystemPrivacy.accessibility.isAllowed())
             if yieldFirst { quickWindow.show(near: nil) }
             state.quickTranslator.requestFocus()
         }
     }
-    private func refreshPinnedDestination() {
-        selectionTask?.cancel()
-        selectionTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            let focus = try? await state.screenTranslation.selectionSource.inspectFocus(excluded: state.blocked)
-            guard !Task.isCancelled else { return }
-            if let existing = state.quickTranslator.destination,
-               case let .replaceSelection(source, axSelection) = existing.mode,
-               let focus, focus.pid == existing.pid,
-               let input = focus.input, input.editable,
-               input.selectedText == (axSelection ?? source) {
-                return
-            }
-            state.quickTranslator.setDestination(Self.makeDestination(from: focus, mode: .insertAtCursor))
+    private func refreshTranslationFocus() {
+        let model = state.quickTranslator
+        let pageVisible = state.page == .translate && window?.occlusionState.contains(.visible) == true
+        guard !model.output.isEmpty, !model.applying, pageVisible || quickWindow.isOnScreen else {
+            translationFocus.stop()
+            return
         }
-    }
-    private static func makeDestination(from focus: (input: FocusedInput?, bundle: String, pid: pid_t, name: String)?,
-                                        mode: InputDestination.Mode) -> InputDestination? {
-        guard let focus, let input = focus.input, input.editable else { return nil }
-        return InputDestination(pid: focus.pid, bundle: focus.bundle, appName: focus.name, mode: mode, element: input.element)
+        translationFocus.update(source: state.screenTranslation.selectionSource, model: model, excluded: state.blocked,
+                                isKey: quickWindow.isKeyWindow || (pageVisible && window?.isKeyWindow == true))
     }
     @objc private func rewriteSelection() { rewriter.rewrite(state.screenTranslation.selectionSource, excluded: state.blocked) }
 
@@ -503,9 +524,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
             do {
                 let focus = try await state.screenTranslation.selectionSource.inspectFocus(excluded: state.blocked)
                 guard !Task.isCancelled else { return }
-                let axSelected = (focus.input?.selectedText?.isEmpty == false) ? focus.input?.selectedText : nil
-                let destination = Self.makeDestination(from: focus, mode: .replaceSelection(source: text, axSelection: axSelected))
+                let destination = InputDestination.focused(focus, matching: text)
                 translator.show(text, origin: .selection(focus.name), app: focus.bundle, destination: destination)
+                translator.note(accessibility: !SystemPrivacy.accessibility.isAllowed())
                 quickWindow.show(near: focus.input?.bounds ?? NSRect(origin: NSEvent.mouseLocation, size: .zero))
             } catch {
                 guard !Task.isCancelled else { return }
@@ -525,47 +546,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
         }
     }
 
-    /// The selection if there is one, otherwise the newest clipboard text.
-    @objc private func quickSelection() {
+    @objc private func clipboardImage() {
+        selectionTask?.cancel()
+        state.quickTranslator.pasteImage()
+        quickWindow.show(near: nil)
+    }
+
+    private func showImage(_ image: TranslationImage) {
+        selectionTask?.cancel()
+        state.quickTranslator.showImage(image)
+        quickWindow.show(near: nil)
+    }
+
+    /// Let the field's usual Paste handle text. Image paste also works with a text field focused.
+    private func pasteImageIfNeeded(_ event: NSEvent) -> Bool {
+        guard !ScreenShortcuts.isRecording, !event.isARepeat,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+              event.charactersIgnoringModifiers?.lowercased() == "v",
+              NSApp.keyWindow?.attachedSheet == nil else { return false }
+        let inPanel = quickWindow.isKeyWindow
+        let inMain = window?.isKeyWindow == true && (state.page == .translate || state.page == .documents)
+        guard inPanel || inMain, let image = try? TranslationImage.pasted() else { return false }
+        if !inPanel, state.page == .documents {
+            state.documentTranslation.open(image, target: TranslationDirection.primary(), state: state)
+        } else {
+            selectionTask?.cancel()
+            state.quickTranslator.showImage(image)
+        }
+        return true
+    }
+
+    @objc private func quickSelection() { translateSelection() }
+
+    /// An explicit click on the mouse selection button must never translate unrelated clipboard data.
+    private func translateSelection(expectedPID: pid_t? = nil) {
         TextTranslationService.prewarm(target: TranslationDirection.primary())
         selectionTask?.cancel()
         let translator = state.quickTranslator
         selectionTask = Task {
+            let source = state.screenTranslation.selectionSource
             do {
-                let selection = try await SelectionAccess.grab(state.screenTranslation.selectionSource, excluded: state.blocked)
-                let name = NSRunningApplication(processIdentifier: selection.pid)?.localizedName ?? selection.bundle
-                let destination: InputDestination?
-                if let selected = selection.selected {
-                    destination = selected.editable
-                        ? InputDestination(pid: selection.pid, bundle: selection.bundle, appName: name,
-                                           mode: .replaceSelection(source: selection.text, axSelection: selection.text),
-                                           element: selected.element)
-                        : nil
-                } else {
-                    let focus = try? await state.screenTranslation.selectionSource.inspectFocus(excluded: state.blocked)
-                    let axSelected = (focus?.input?.selectedText?.isEmpty == false) ? focus?.input?.selectedText : nil
-                    destination = Self.makeDestination(from: focus, mode: .replaceSelection(source: selection.text, axSelection: axSelected))
-                }
-                guard !Task.isCancelled else { return }
-                translator.show(selection.text, origin: .selection(name), app: selection.bundle, destination: destination)
-                quickWindow.show(near: selection.selected?.bounds ?? NSRect(origin: NSEvent.mouseLocation, size: .zero))
+                if let expectedPID, NSWorkspace.shared.frontmostApplication?.processIdentifier != expectedPID { throw SelectionIssue.changed }
+                let item = try await SelectionAccess.grab(source, excluded: state.blocked)
+                try Task.checkCancellation()
+                try SelectionPolicy.checkSource(bundle: item.bundle, pid: item.pid, excluded: state.blocked)
+                translator.show(item.text, origin: .selection(item.appName), app: item.bundle, destination: item.destination)
+                quickWindow.show(near: item.selected?.bounds ?? NSRect(origin: NSEvent.mouseLocation, size: .zero))
             } catch {
                 guard !Task.isCancelled else { return }
                 translator.clear()
                 do {
-                    guard let issue = error as? SelectionIssue else { throw error }
-                    // An excluded app or a protected field stays unread, whatever the clipboard holds.
-                    switch issue { case .blocked, .protected: throw issue; default: break }
-                    guard let text = try PasteboardExchange.text(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw issue }
-                    var destination: InputDestination?
-                    if case .permission = issue {} else {
-                        let focus = try? await state.screenTranslation.selectionSource.inspectFocus(excluded: state.blocked)
-                        destination = Self.makeDestination(from: focus, mode: .insertAtCursor)
+                    guard expectedPID == nil, let issue = error as? SelectionIssue,
+                          issue == .empty || issue == .permission else { throw error }
+                    let app = try? source.permittedApplication(excluded: state.blocked)
+                    if let image = try TranslationImage.pasted() {
+                        translator.showImage(image, app: app?.bundle)
+                    } else {
+                        guard let text = try PasteboardExchange.text(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw issue }
+                        let focus = issue == .permission ? nil : try? await source.inspectFocus(excluded: state.blocked)
+                        try Task.checkCancellation()
+                        translator.show(text, origin: .clipboard, app: app?.bundle, destination: InputDestination.focused(focus))
                     }
+                    if issue == .permission { translator.note(accessibility: true) }
+                } catch {
                     guard !Task.isCancelled else { return }
-                    translator.show(text, origin: .clipboard, app: destination?.bundle, destination: destination)
-                    if case .permission = issue { translator.note(accessibility: true) }
-                } catch { translator.report(error) }
+                    translator.report(error)
+                }
                 quickWindow.show(near: nil)
             }
         }
@@ -618,8 +664,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        showSources()
-        state.addFiles(urls.filter(\.isFileURL))
+        let files = urls.filter(\.isFileURL)
+        let documents = files.filter { $0.pathExtension.lowercased() == "pdf" || TranslationImage.accepts($0) }
+        let audio = files.filter { !documents.contains($0) }
+        if !audio.isEmpty { showSources(); state.addFiles(audio) }
+        if !documents.isEmpty {
+            state.page = .documents
+            state.documentTranslation.open(documents.map(TranslationImage.file), target: TranslationDirection.primary(), state: state)
+            showControls()
+        }
     }
 
     private func updateStatusGlyph(screenActive: Bool? = nil, documentActive: Bool? = nil) {
@@ -695,6 +748,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPo
     func applicationDidHide(_ notification: Notification) { state.quickTranslator.cancelVoice() }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
+        selectionButton.configure(enabled: false)
+        translationFocus.stop()
+        selectionTask?.cancel()
         state.quickTranslator.cancelVoice()
         state.updater.shutdown()
         state.inferenceHost.stop()

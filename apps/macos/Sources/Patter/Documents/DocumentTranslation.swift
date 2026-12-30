@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import ImageIO
 import UniformTypeIdentifiers
 
 /// Translates an image or PDF file page by page. It is separate from the screen reader, so a screen shortcut
@@ -38,21 +37,47 @@ final class DocumentTranslation: ObservableObject {
     var isFinished: Bool { pages.allSatisfy(\.isFinished) }
 
     func open(_ url: URL, target: String, state: AppState) {
+        open(.file(url), target: target, state: state)
+    }
+
+    func open(_ image: TranslationImage, target: String, state: AppState) {
+        open([image], target: target, state: state)
+    }
+
+    /// Finder may open several pictures and PDFs together. Decode only the page being read.
+    func open(_ items: [TranslationImage], target: String, state: AppState) {
+        enum Source {
+            case image(TranslationImage)
+            case pdf(PDFPages, Int)
+        }
+        guard let first = items.first else { return }
+        let title: String
+        if items.count > 1 { title = l("\(items.count) files", "\(items.count) 个文件") }
+        else if case .file(let url) = first { title = url.lastPathComponent }
+        else { title = l("Image", "图片") }
         close()
         TextTranslationService.prewarm(target: target)
         do {
-            let translate: ([String], String) async throws -> [String] = { [weak state] texts, language in
+            let sources: [Source] = try items.flatMap { item -> [Source] in
+                if case .file(let url) = item, url.pathExtension.lowercased() == "pdf" {
+                    let pdf = try PDFPages(url: url)
+                    return (0..<pdf.count).map { .pdf(pdf, $0) }
+                }
+                return [.image(item)]
+            }
+            start(title, Work(count: sources.count, read: { [weak self] index in
+                switch sources[index] {
+                case let .pdf(pdf, page): return try await self?.read(page, of: pdf) ?? []
+                case .image(let image):
+                    let decoded = try await image.decode()
+                    try Task.checkCancellation()
+                    return try await self?.read(decoded) ?? []
+                }
+            }, translate: { [weak state] texts, language in
                 guard let state else { throw CancellationError() }
                 return try await state.translateTextBatch(texts, to: language)
-            }
-            if UTType(filenameExtension: url.pathExtension)?.conforms(to: .pdf) == true {
-                let pdf = try PDFPages(url: url)
-                start(url.lastPathComponent, Work(count: pdf.count, read: { [weak self] in try await self?.read($0, of: pdf) ?? [] }, translate: translate), target: target)
-            } else {
-                let image = try Self.image(url)
-                start(url.lastPathComponent, Work(count: 1, read: { [weak self] _ in try await self?.read(image) ?? [] }, translate: translate), target: target)
-            }
-        } catch { name = url.lastPathComponent; status = error.localizedDescription }
+            }), target: target)
+        } catch { name = title; status = error.localizedDescription }
     }
 
     func start(_ name: String, _ work: Work, target: String) {
@@ -159,16 +184,6 @@ final class DocumentTranslation: ObservableObject {
 
     // MARK: Reading
 
-    private static func image(_ url: URL) throws -> CGImage {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 5120
-              ] as CFDictionary) else { throw PatterError(l("The image could not be opened.", "无法打开这张图片。")) }
-        return image
-    }
-
     /// Text stored in the PDF is exact, so only scans and pictures need text recognition.
     private func read(_ index: Int, of pdf: PDFPages) async throws -> [ScreenText] {
         let image = try await pdf.image(index)
@@ -184,9 +199,12 @@ final class DocumentTranslation: ObservableObject {
     }
 
     private func read(_ image: CGImage) async throws -> [ScreenText] {
-        try await withModel { try await DocumentImageReader.read(image, with: $0) } otherwise: {
-            let regions = try await DocumentImageReader.regions(in: image, dividesShortPages: true)
-            return regions.isEmpty ? try await ScreenReader.recognize(image) : DocumentImageReader.blocks(regions, regions.map(\.text))
+        try await withModel { model in
+            let blocks = try await DocumentImageReader.read(image, with: model)
+            try Task.checkCancellation()
+            return blocks.isEmpty ? try await DocumentImageReader.vision(image) : blocks
+        } otherwise: {
+            try await DocumentImageReader.vision(image)
         }
     }
 

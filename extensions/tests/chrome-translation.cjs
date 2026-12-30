@@ -37,6 +37,7 @@ while True:
   if any("échoue" in t for t in m["texts"]) and os.path.exists(${JSON.stringify(broken)}): out["error"]="Service unavailable"
   else: out["translations"]=["译:"+t for t in m["texts"]]
  if m["type"]=="selection": out.update(translation="译:"+m["text"].strip(),source="French",target=m["target"],engine=engine)
+ if m["type"]=="image": out.update(translation="图片译文",source="French",target=m["target"],engine=engine)
  b=json.dumps(out).encode();sys.stdout.buffer.write(struct.pack("<I",len(b))+b);sys.stdout.buffer.flush()
 `);
   fs.chmodSync(native,0o755);
@@ -47,6 +48,10 @@ while True:
     `<section><h3>Chapitre ${i}</h3><div><p>Le lecteur numéro ${i} choisit un livre dans la grande salle.</p><ul><li><a href="#">Suite ${i}</a></li></ul></div></section>`).join("") + "</main></html>";
   server = http.createServer((req,res)=>{
     res.setHeader("Content-Type","text/html; charset=utf-8");
+    if (req.url === "/picture.svg") {
+      res.setHeader("Content-Type","image/svg+xml");
+      return res.end('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="96"><rect width="100%" height="100%" fill="white"/><text x="12" y="50" font-size="24">Bonjour</text></svg>');
+    }
     if (req.url === "/big") return res.end(big);
     if (req.url === "/chinese") return res.end('<!doctype html><html lang="en"><meta charset="utf-8"><title>中文</title><main><p id="own">图书馆周五开放，欢迎大家来借书，也可以参加朗读会。</p></main></html>');
     if (req.url === "/frame") return res.end('<!doctype html><title>Frame</title><p>Parent</p><iframe src="/inner" width="500" height="200"></iframe>');
@@ -143,6 +148,46 @@ while True:
   assert.ok(await page.evaluate(()=>window.inputs) >= 1,"the page hears an input event");
   await page.keyboard.press("Meta+z");
   await poll(()=>page.evaluate(()=>document.querySelector("#note").value === "  Bonjour tout le monde.  "),"one undo restores the original");
+  const selectNote = async()=>{
+    await page.locator("#note").evaluate(node=>{ node.focus(); node.select(); });
+    await menu("selection",{editable:true});
+    await poll(async()=>/替换选区|Replace selection/.test(await bubble()),"replace button appears");
+    const box = await page.locator("[data-patter-owned=selection]").boundingBox();
+    return ()=>page.mouse.click(box.x + box.width - 45,box.y + box.height - 24);
+  };
+  const copyOnly = async()=>{
+    const label = await bubble();
+    return /复制译文|Copy translation/.test(label) && !/替换选区|Replace selection|输入|Insert/.test(label);
+  };
+  await selectNote();
+  await page.locator("#note").evaluate(node=>node.setSelectionRange(2,5));
+  await poll(copyOnly,"another selection leaves only Copy");
+  assert.equal(await page.locator("#note").inputValue(),"  Bonjour tout le monde.  ");
+  await page.locator("#note").evaluate(node=>node.setSelectionRange(2,2));
+  await poll(async()=>/输入|Insert/.test(await bubble()),"editable caret shows Insert");
+  await page.locator("#note").evaluate(node=>node.readOnly=true);
+  await poll(copyOnly,"read-only caret leaves only Copy");
+  await page.locator("#note").evaluate(node=>node.readOnly=false);
+  await poll(async()=>/输入|Insert/.test(await bubble()),"editable again");
+  const insertBox = await page.locator("[data-patter-owned=selection]").boundingBox();
+  await page.mouse.click(insertBox.x + insertBox.width - 30,insertBox.y + insertBox.height - 24);
+  await poll(async()=>await page.locator("#note").inputValue() === "  译:Bonjour tout le monde.Bonjour tout le monde.  ","insert keeps the existing text");
+  await page.keyboard.press("Meta+z");
+  await poll(async()=>await page.locator("#note").inputValue() === "  Bonjour tout le monde.  ","undo insertion");
+  await page.keyboard.press("Escape");
+  const replace = await selectNote();
+  await replace();
+  await poll(()=>page.evaluate(()=>document.querySelector("#note").value === "  译:Bonjour tout le monde.  "),"replace button writes the result");
+  await page.evaluate(()=>{ const e = document.querySelector("#editor"); e.focus(); getSelection().selectAllChildren(e); });
+  await menu("selection",{editable:true});
+  await poll(async()=>/替换选区|Replace selection/.test(await bubble()),"rich text selection");
+  await page.evaluate(()=>getSelection().collapseToEnd());
+  await poll(async()=>/输入|Insert/.test(await bubble()),"rich text caret");
+  const richBox = await page.locator("[data-patter-owned=selection]").boundingBox();
+  await page.mouse.click(richBox.x + richBox.width - 30,richBox.y + richBox.height - 24);
+  await poll(async()=>await page.locator("#editor").textContent() === "Merci pour votre aide.译:Merci pour votre aide.","rich text insert");
+  await page.keyboard.press("Meta+z");
+  await poll(async()=>await page.locator("#editor").textContent() === "Merci pour votre aide.","undo rich text insert");
   await page.evaluate(()=>{ const e = document.querySelector("#editor"); e.focus(); getSelection().selectAllChildren(e); });
   await menu("rewrite");
   await poll(()=>page.evaluate(()=>document.querySelector("#editor").textContent === "译:Merci pour votre aide."),"contenteditable rewritten");
@@ -152,6 +197,102 @@ while True:
   assert.equal(await page.locator("#locked").inputValue(),"Lecture seule");
   await page.keyboard.press("Escape");
   console.log("PASS: selections open a bubble the page cannot read; rewriting fields and editors keeps spacing and undo; read-only fields are not touched.");
+
+  await page.evaluate(()=>{
+    const password = document.createElement("input");
+    password.type = "password"; password.value = "private fixture";
+    document.body.append(password); password.focus(); password.select();
+  });
+  await menu("selection",{selectionText:"private fixture",editable:true});
+  await poll(async()=>/选中文字|Select some text/.test(await bubble()),"password not translated");
+  assert.ok(!entries().some(item=>item.text === "private fixture"));
+  await page.keyboard.press("Escape");
+  await page.evaluate(()=>getSelection().selectAllChildren(document.querySelector("#intro")));
+  await menu("selection",{frameId:9876543,selectionText:"Sélection distante"});
+  await poll(async()=>(await bubble()).includes("译:Sélection distante"),"inaccessible frame beats stale parent selection");
+  await page.keyboard.press("Escape");
+  const source = await page.evaluate(async()=>{
+    const canvas = document.createElement("canvas");
+    canvas.width = 800; canvas.height = 160;
+    const ctx = canvas.getContext("2d"); ctx.font = "bold 44px sans-serif";
+    ctx.fillText("La bibliothèque ouvre vendredi.",15,80);
+    const image = new Image(); image.src = canvas.toDataURL();
+    document.body.prepend(image); await image.decode(); return image.src;
+  });
+  await menu("image",{srcUrl:source});
+  await poll(async()=>(await bubble()).includes("图片译文"),"image context menu");
+  const imageMessage = entries().find(item=>item.type === "image");
+  assert.ok(imageMessage.imageBase64.length <= 240000);
+  assert.equal(Buffer.from(imageMessage.imageBase64,"base64").readUInt16BE(0),0xffd8);
+  assert.ok(!JSON.stringify(imageMessage).includes("data:image"),"no URL sent");
+  await page.keyboard.press("Escape");
+  await menu("image",{srcUrl:"https://example.invalid/never-request.jpg"});
+  await poll(async()=>/无法直接读取|not accessible/.test(await bubble()),"unavailable image has a region fallback");
+  assert.equal(entries().filter(item=>item.type === "image").length,1);
+  console.log("PASS: protected fields, opaque frames, image OCR handoff and inaccessible images.");
+  await page.keyboard.press("Escape");
+  const foreign = await page.evaluate(async url=>{
+    const picture = new Image();
+    picture.src = url.replace("127.0.0.1","localhost") + "/picture.svg";
+    document.body.prepend(picture); await picture.decode(); scrollTo(0,0);
+    return picture.src;
+  },url);
+  const requestVisible = async()=>{
+    await menu("image",{srcUrl:foreign});
+    await poll(async()=>/翻译可见部分|Translate visible part/.test(await bubble()),"offer an explicit capture for a cross-origin picture");
+    const box = await page.locator("[data-patter-owned=selection]").boundingBox();
+    await page.mouse.click(box.x + box.width - 55,box.y + box.height - 24);
+  };
+  // Dispatching a synthetic context menu event cannot grant activeTab. Invoke
+  // Chrome's actual extension action on this tab first, with no extra host grants.
+  const {targetInfos} = await cdp.send("Target.getTargets",{filter:[{type:"tab"}]});
+  const target = targetInfos.find(info=>info.url === page.url());
+  await cdp.send("Extensions.triggerAction",{id,targetId:target.targetId});
+  await page.bringToFront();
+  await page.mouse.click(4,4);
+  await requestVisible();
+  await poll(async()=>(await bubble()).includes("图片译文"),"visible picture translated");
+  const crop = entries().filter(item=>item.type === "image");
+  assert.equal(crop.length,2);
+  const size = await page.evaluate(async bytes=>{
+    const picture = new Image();
+    picture.src = "data:image/jpeg;base64," + bytes; await picture.decode();
+    return [picture.naturalWidth,picture.naturalHeight];
+  },crop[1].imageBase64);
+  assert.ok(Math.abs(size[0]-320) <= 2 && Math.abs(size[1]-96) <= 2,"only picture pixels reach OCR: " + size);
+  await page.keyboard.press("Escape");
+  await worker.evaluate(()=>{
+    const capture = chrome.tabs.captureVisibleTab;
+    chrome.tabs.captureVisibleTab = async(...args)=>{
+      chrome.tabs.captureVisibleTab = capture;
+      const frame = await capture(...args);
+      await new Promise(resolve=>{ globalThis.releaseCapture = resolve; });
+      return frame;
+    };
+  });
+  await delay(550);
+  await requestVisible();
+  await poll(()=>worker.evaluate(()=>!!globalThis.releaseCapture),"hold frame until a tab switch");
+  const other = await context.newPage();
+  await other.bringToFront();
+  await worker.evaluate(()=>{ globalThis.releaseCapture(); delete globalThis.releaseCapture; });
+  await delay(200);
+  await other.close(); await page.bringToFront();
+  await poll(async()=>/无法直接读取|not accessible/.test(await bubble()),"tab switch cancels capture");
+  assert.equal(entries().filter(item=>item.type === "image").length,2);
+  await page.keyboard.press("Escape");
+  console.log("PASS: a cross-origin image needs a click, only the crop reaches OCR and switching tabs aborts capture.");
+
+  const restricted = await context.newPage();
+  await restricted.goto("chrome://version");
+  await restricted.bringToFront();
+  const detached = context.waitForEvent("page",{timeout:10000});
+  await menu("selection",{selectionText:"Sélection sans script"});
+  const popup = await detached;
+  await popup.waitForFunction(()=>globalThis.patterSelection?.text().includes("译:Sélection sans script"));
+  assert.ok(!decodeURIComponent(popup.url()).includes("Sélection sans script"));
+  await popup.close(); await restricted.close(); await page.bringToFront();
+  console.log("PASS: a browser-supplied selection opens in an extension window when the page refuses scripts.");
 
   // --- a selection inside a frame ---
   await page.goto(url + "/frame");

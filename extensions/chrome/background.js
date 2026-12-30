@@ -199,7 +199,51 @@ async function consider(tab) {
 const attempt = tab => void consider(tab).catch(()=>{});
 
 // ---- selections, from the menu or the keyboard ----
-async function translateSelection(tab,{frame,rewrite=false,fallback=""}={}) {
+// A PDF viewer or restricted page may offer selected text to Chrome but reject scripts.
+// Hand the selection to our own window once. Keep it out of URLs and persistent storage.
+const detachedSelections = new Map();
+// A cross-origin image may be visible but unreadable via canvas. Only a click on
+// the separate capture button requests this crop. The tab never receives a full frame.
+async function visibleImage(sender,rect) {
+  const {tab,frameId} = sender;
+  if (!tab?.active || tab.incognito || frameId !== 0 || !/^https?:/.test(sender.url) ||
+      !tab.url || new URL(tab.url).origin !== new URL(sender.url).origin ||
+      !rect || ![rect.left,rect.top,rect.right,rect.bottom].every(Number.isFinite) ||
+      rect.left < 0 || rect.top < 0 || rect.right > 1 || rect.bottom > 1 ||
+      rect.left >= rect.right || rect.top >= rect.bottom) return;
+  const active = async()=>{
+    const [current] = await chrome.tabs.query({active:true,windowId:tab.windowId});
+    // sender.url may still be the original URL after history.pushState().
+    return current?.id === tab.id && current.url === tab.url && !current.pendingUrl;
+  };
+  if (!await active()) return;
+  const frame = await chrome.tabs.captureVisibleTab(tab.windowId,{format:"png"});
+  if (!await active()) return;
+  const bitmap = await createImageBitmap(await (await fetch(frame)).blob());
+  try {
+    const x = Math.ceil(rect.left * bitmap.width), y = Math.ceil(rect.top * bitmap.height);
+    const w = Math.floor(rect.right * bitmap.width) - x, h = Math.floor(rect.bottom * bitmap.height) - y;
+    if (w < 2 || h < 2) return;
+    const scale = Math.min(1,2560 / Math.max(w,h));
+    const canvas = new OffscreenCanvas(Math.max(1,Math.round(w*scale)),Math.max(1,Math.round(h*scale)));
+    canvas.getContext("2d").drawImage(bitmap,x,y,w,h,0,0,canvas.width,canvas.height);
+    const blob = await canvas.convertToBlob();
+    return await new Promise((resolve,reject)=>{
+      const reader = new FileReader();
+      reader.onload = ()=>resolve(reader.result);
+      reader.onerror = ()=>reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+  } finally { bitmap.close(); }
+}
+
+async function showDetached(fallback) {
+  const id = crypto.randomUUID();
+  detachedSelections.set(id,fallback);
+  setTimeout(()=>detachedSelections.delete(id),15000);
+  await chrome.windows.create({type:"popup",width:480,height:350,url:page("selection.html") + "#" + id});
+}
+async function translateSelection(tab,{frame,rewrite=false,fallback="",imageURL,editable=false}={}) {
   const show = (target,options) => chrome.scripting.executeScript({target,args:[options],
     func:options=>void globalThis.patterSelection.translate(options)});
   if (frame === undefined) {
@@ -212,12 +256,16 @@ async function translateSelection(tab,{frame,rewrite=false,fallback=""}={}) {
   }
   try {
     await chrome.scripting.executeScript({target:{tabId:tab,frameIds:[frame]},files:["selection.js"]});
-    return await show({tabId:tab,frameIds:[frame]},{rewrite,fallback});
+    return await show({tabId:tab,frameIds:[frame]},{rewrite,fallback,imageURL});
   } catch (e) {
-    // Frames from another site are closed to us. Chrome still reports their selected text.
-    if (!frame || !fallback) throw e;
-    await chrome.scripting.executeScript({target:{tabId:tab},files:["selection.js"]});
-    return show({tabId:tab},{fallback});
+    if (editable || rewrite || !fallback) throw e;
+    if (frame) {
+      try {
+        await chrome.scripting.executeScript({target:{tabId:tab},files:["selection.js"]});
+        return await show({tabId:tab},{fallback,fallbackOnly:true});
+      } catch {}
+    }
+    return showDetached(fallback);
   }
 }
 async function togglePage(tab) {
@@ -238,12 +286,16 @@ async function perform(tab,action,details) {
 chrome.runtime.onInstalled.addListener(()=>{
   chrome.contextMenus.removeAll(()=>{
     const documentUrlPatterns = ["http://*/*","https://*/*"];
-    chrome.contextMenus.create({id:"selection",title:translate("menuSelection"),contexts:["selection"],documentUrlPatterns});
+    chrome.contextMenus.create({id:"selection",title:translate("menuSelection"),contexts:["selection"]});
+    chrome.contextMenus.create({id:"image",title:translate("menuImage"),contexts:["image"],documentUrlPatterns});
     chrome.contextMenus.create({id:"rewrite",title:translate("menuRewrite"),contexts:["editable"],documentUrlPatterns});
     chrome.contextMenus.create({id:"page",title:translate("menuPage"),contexts:["page"],documentUrlPatterns});
   });
 });
-chrome.contextMenus.onClicked.addListener((info,tab)=>void perform(tab,info.menuItemId,{frame:info.frameId ?? 0,fallback:info.selectionText || ""}));
+chrome.contextMenus.onClicked.addListener((info,tab)=>void perform(tab,info.menuItemId,{
+  frame:info.frameId ?? 0, fallback:info.selectionText || "", editable:info.editable,
+  imageURL:info.menuItemId === "image" ? info.srcUrl : undefined
+}));
 chrome.commands.onCommand.addListener((command,tab)=>{
   if (host && tab?.id) void syncShortcutsIfChanged(tab.id);
   void perform(tab,{"translate-page":"page","translate-selection":"selection","rewrite-selection":"rewrite"}[command]);
@@ -339,6 +391,15 @@ async function transcribe(s, segment) {
 }
 chrome.runtime.onMessage.addListener((m,sender,respond) => {
   if (m?.to !== "background") return;
+  if (m.action === "visibleImage" && sender.id === chrome.runtime.id) {
+    void visibleImage(sender,m.rect).then(value=>respond(value || null),()=>respond(null));
+    return true;
+  }
+  if (m.action === "detached" && sender.url === page("selection.html") + "#" + m.id && sender.id === chrome.runtime.id) {
+    respond(detachedSelections.get(m.id) || "");
+    detachedSelections.delete(m.id);
+    return;
+  }
   if (sender.url === page("popup.html") && !sender.tab && Number.isInteger(m.tab)) {
     // Reading the page or asking about the engine does not wait for a running change.
     const job = ["engine","language"].includes(m.action) ? runPopup(m) : enqueue(m.tab,()=>runPopup(m));
@@ -354,14 +415,15 @@ chrome.runtime.onMessage.addListener((m,sender,respond) => {
     if (m.action === "ended") { remember(s.tab,translate("disconnected")); void closeSession(s); }
     return;
   }
-  if (m.action === "selection" && sender.tab && sender.id === chrome.runtime.id && typeof m.text === "string") {
+  const image = m.action === "image" && typeof m.imageBase64 === "string" && m.imageBase64.length <= 240000;
+  if ((image || (m.action === "selection" && typeof m.text === "string")) && sender.tab && sender.id === chrome.runtime.id) {
     void (async()=>{
       const {target} = await chosenTarget();
       // Keep native frame well within LengthPrefixedJSON's 256 KiB cap while letting BrowserNativeHost
       // return its localized "Select less text." error whenever UTF-8 exceeds 65,536 bytes.
-      const bounded = m.text.length > 70000 ? m.text.slice(0, 70000) : m.text;
+      const payload = image ? {imageBase64:m.imageBase64} : {text:m.text.slice(0,70000)};
       const shortcuts = noteShortcuts(await currentShortcuts());
-      const row = await native("selection",{tab:sender.tab.id,key:crypto.randomUUID(),target},{text:bounded,shortcuts});
+      const row = await native(m.action,{tab:sender.tab.id,key:crypto.randomUUID(),target},{...payload,shortcuts});
       respond({translation:row.translation,source:titleFor(row.source),targetTitle:titleFor(row.target),engine:destination(row.engine)});
     })().catch(e=>respond({error:e.message})).finally(()=>releaseHost(45000));
     return true;

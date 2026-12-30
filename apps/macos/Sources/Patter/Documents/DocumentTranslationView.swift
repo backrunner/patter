@@ -8,7 +8,6 @@ struct DocumentTranslationView: View {
     @ObservedObject private var library: ModelLibrary
     @AppStorage("screenTargetLanguage") private var target = PatterLanguages.localTarget
     @State private var engine: TranslationEngineSummary?
-    @State private var dropping = false
     @State private var previousTitle = WindowShortcuts.Action.previousPage.combination?.title
     @State private var nextTitle = WindowShortcuts.Action.nextPage.combination?.title
 
@@ -20,7 +19,15 @@ struct DocumentTranslationView: View {
         Form {
             Section {
                 LabeledContent {
-                    Button(l("Open…", "打开…"), action: choose)
+                    HStack {
+                        Button(l("Paste Image", "粘贴图片")) {
+                            do {
+                                guard let image = try TranslationImage.pasted() else { throw TranslationImage.missing }
+                                document.open(image, target: target, state: state)
+                            } catch { state.issue = error.localizedDescription }
+                        }.help(l("Paste a screenshot or image (⌘V)", "粘贴截图或图片（⌘V）"))
+                        Button(l("Open…", "打开…"), action: choose)
+                    }
                 } label: {
                     Text(document.name.isEmpty ? l("Image or PDF", "图片或 PDF") : document.name).lineLimit(1).truncationMode(.middle)
                 }
@@ -35,7 +42,7 @@ struct DocumentTranslationView: View {
                     }
                 }
             } footer: {
-                if !document.isOpen { SettingsFooter(l("You can also drop a file here.", "也可以将文件拖到这里。")) }
+                if !document.isOpen { SettingsFooter(l("Drop a file here or paste an image with ⌘V.", "可拖入文件或按 ⌘V 粘贴图片。")) }
             }
             if !document.status.isEmpty {
                 Text(document.status).foregroundStyle(.secondary).textSelection(.enabled)
@@ -44,16 +51,12 @@ struct DocumentTranslationView: View {
         }
         .formStyle(.grouped)
         .floatingBar { if document.busy || document.isOpen && !document.isFinished { progress } }
-        .overlay {
-            if dropping {
-                RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.patter, lineWidth: 2).padding(8).allowsHitTesting(false)
+        .translationDrop(allowPDF: true) { result in
+            switch result {
+            case .success(let image): document.open(image, target: target, state: state)
+            case .failure(let error): state.issue = error.localizedDescription
             }
         }
-        .dropDestination(for: URL.self) { urls, _ in
-            guard let url = urls.first(where: \.isFileURL) else { return false }
-            document.open(url, target: target, state: state)
-            return true
-        } isTargeted: { dropping = $0 }
         .onAppear {
             engine = .current()
             previousTitle = WindowShortcuts.Action.previousPage.combination?.title

@@ -28,6 +28,28 @@ enum DocumentImageReader {
     /// Keeps one request short, so captions running on the same worker don't wait, and within the service's frame limit.
     private static let batchImages = 16, batchPixels = 3_000_000, batchBytes = 1_400_000
 
+    /// Small snippets and UI screenshots don't always produce a Vision document.
+    static func vision(_ image: CGImage) async throws -> [ScreenText] {
+        if let regions = try? await regions(in: image, dividesShortPages: true) {
+            let paragraphs = blocks(regions, regions.map(\.text))
+            if !paragraphs.isEmpty { return paragraphs }
+        }
+        try Task.checkCancellation()
+        return try await ScreenReader.recognize(image)
+    }
+
+    static func quickText(_ source: TranslationImage) async throws -> String {
+        let image = try await source.decode()
+        try Task.checkCancellation()
+        let model = LocalModelSetup.selected
+        var lines = [ScreenText]()
+        if model.ocr != nil { lines = (try? await read(image, with: model)) ?? [] }
+        try Task.checkCancellation()
+        if lines.isEmpty { lines = try await vision(image) }
+        guard !lines.isEmpty else { throw PatterError(l("No readable text found.", "没有识别到可读文字。")) }
+        return lines.map(\.text).joined(separator: "\n")
+    }
+
     static func read(_ image: CGImage, with model: LocalModelSetup) async throws -> [ScreenText] {
         try await read(image, recognize: { try await perform($0, with: model) })
     }
@@ -56,7 +78,10 @@ enum DocumentImageReader {
             try Task.checkCancellation()
             let read = try await recognize(batch.map(\.data))
             guard read.count == batch.count else { throw PatterError(l("The image reader returned incomplete text.", "图片识别结果不完整。")) }
-            for (crop, text) in zip(batch, read) { texts[crop.region] = text }
+            for (crop, text) in zip(batch, read) {
+                texts[crop.region] = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? regions[crop.region].text : text
+            }
         }
         return texts
     }

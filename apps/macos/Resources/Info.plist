@@ -21,6 +21,12 @@
 <key>CFBundleTypeRole</key><string>Viewer</string>
 <key>LSHandlerRank</key><string>Alternate</string>
 <key>LSItemContentTypes</key><array><string>public.audio</string></array>
+</dict>
+<dict>
+<key>CFBundleTypeName</key><string>Image or PDF</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>LSItemContentTypes</key><array><string>public.image</string><string>com.adobe.pdf</string></array>
 </dict></array>
 <key>NSAudioCaptureUsageDescription</key><string>Patter captures the audio processes you select to generate local captions.</string>
 <key>NSMicrophoneUsageDescription</key><string>Patter uses the default microphone for voice input in Translate and the inputs you select for live captions.</string>
@@ -29,17 +35,25 @@
 <key>NSMenuItem</key><dict><key>default</key><string>Translate with Patter</string></dict>
 <key>NSMessage</key><string>translateSelection</string>
 <key>NSPortName</key><string>Patter</string>
-<key>NSSendTypes</key><array><string>public.utf8-plain-text</string></array>
+<key>NSSendTypes</key><array><string>public.utf8-plain-text</string><string>public.rtf</string><string>com.apple.flat-rtfd</string></array>
 <key>NSRequiredContext</key><dict/>
 </dict>
 <dict>
 <key>NSMenuItem</key><dict><key>default</key><string>Replace with Patter Translation</string></dict>
 <key>NSMessage</key><string>replaceSelection</string>
 <key>NSPortName</key><string>Patter</string>
-<key>NSSendTypes</key><array><string>public.utf8-plain-text</string></array>
+<key>NSSendTypes</key><array><string>public.utf8-plain-text</string><string>public.rtf</string><string>com.apple.flat-rtfd</string></array>
 <key>NSReturnTypes</key><array><string>public.utf8-plain-text</string></array>
 <key>NSRequiredContext</key><dict/>
 <key>NSTimeout</key><string>60000</string>
+</dict>
+<dict>
+<key>NSMenuItem</key><dict><key>default</key><string>Translate Image with Patter</string></dict>
+<key>NSMessage</key><string>translateImage</string>
+<key>NSPortName</key><string>Patter</string>
+<key>NSSendTypes</key><array><string>public.png</string><string>public.tiff</string><string>public.jpeg</string><string>public.heic</string><string>public.image</string></array>
+<key>NSSendFileTypes</key><array><string>public.image</string></array>
+<key>NSRequiredContext</key><dict/>
 </dict>
 </array>
 <key>NSPrincipalClass</key><string>NSApplication</string>

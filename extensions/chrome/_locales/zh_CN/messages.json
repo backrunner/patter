@@ -60,13 +60,16 @@
     "message": "正在翻译…"
   },
   "copy": {
-    "message": "复制"
+    "message": "复制译文"
   },
   "copied": {
     "message": "已复制"
   },
   "replaceSelection": {
-    "message": "替换"
+    "message": "替换选区"
+  },
+  "insertTranslation": {
+    "message": "输入"
   },
   "selectText": {
     "message": "请先选中文字。"
@@ -76,6 +79,18 @@
   },
   "fieldChanged": {
     "message": "翻译期间文字已改变，因此没有替换。"
+  },
+  "menuImage": {
+    "message": "用 Patter 翻译图片"
+  },
+  "imageCaptureHint": {
+    "message": "网站限制了图片读取。Patter 可截取当前标签页，在本机裁出图片可见部分再识别。"
+  },
+  "visibleImage": {
+    "message": "翻译可见部分"
+  },
+  "imageUnavailable": {
+    "message": "无法直接读取这张图片。请复制图片后在 Patter 中粘贴，或使用框选翻译。"
   },
   "menuSelection": {
     "message": "翻译“%s”"

@@ -65,6 +65,12 @@ struct SystemPrivacy {
 
     static func openMicrophone() { open("Privacy_Microphone") }
 
+    static func openKeyboard() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     private static func open(_ pane: String) {
         let workspace = NSWorkspace.shared
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)"), workspace.open(url) { return }
