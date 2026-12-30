@@ -227,6 +227,143 @@ private final class PressureMonitor: @unchecked Sendable {
     }
 }
 
+enum WorkerTextChunker {
+    static func splitChunks(_ text: String, maxCharacters: Int = 400) -> [String] {
+        let trimmedInput = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedInput.isEmpty else { return [] }
+        guard trimmedInput.count > maxCharacters else { return [trimmedInput] }
+
+        let tokenizer = NLTokenizer(unit: .sentence)
+        tokenizer.string = trimmedInput
+        let ranges = tokenizer.tokens(for: trimmedInput.startIndex..<trimmedInput.endIndex)
+        let closers = CharacterSet(charactersIn: "”’\"'）)]】》」』")
+
+        func splitLongPiece(_ piece: Substring) -> [String] {
+            var rem = piece
+            var parts = [String]()
+            while !rem.isEmpty {
+                let ws = rem.prefix(while: \.isWhitespace)
+                rem = rem[ws.endIndex...]
+                guard !rem.isEmpty else { break }
+                let window = rem.prefix(maxCharacters)
+                if window.endIndex == rem.endIndex {
+                    parts.append(String(rem).trimmingCharacters(in: .whitespacesAndNewlines))
+                    break
+                }
+                let half = window.dropFirst(window.count / 2)
+                func afterPunct(_ idx: String.Index) -> String.Index {
+                    var next = window.index(after: idx)
+                    while next < window.endIndex, window[next].unicodeScalars.allSatisfy({ closers.contains($0) }) {
+                        next = window.index(after: next)
+                    }
+                    return next
+                }
+                let boundary: String.Index
+                if let major = half.lastIndex(where: { ";；:：—…\n".contains($0) }) {
+                    boundary = afterPunct(major)
+                } else if let minor = half.lastIndex(where: { ",，、".contains($0) }) {
+                    boundary = afterPunct(minor)
+                } else if let term = half.lastIndex(where: { ".!?。！？".contains($0) }) {
+                    boundary = afterPunct(term)
+                } else if let space = half.lastIndex(where: \.isWhitespace) {
+                    boundary = space
+                } else {
+                    boundary = window.endIndex
+                }
+                let end = boundary == rem.startIndex ? window.endIndex : boundary
+                let sub = String(rem[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !sub.isEmpty { parts.append(sub) }
+                rem = rem[end...]
+            }
+            return parts
+        }
+
+        guard !ranges.isEmpty else { return splitLongPiece(trimmedInput[...]) }
+        var atomic = [String]()
+        var cursor = trimmedInput.startIndex
+        let unambiguousClosers = CharacterSet(charactersIn: "”’）)]】》」』")
+        let asciiQuotes = CharacterSet(charactersIn: "\"'")
+        let sentenceTerms = CharacterSet(charactersIn: ".!?。！？…")
+        for idx in ranges.indices {
+            let rawEnd = idx + 1 < ranges.count ? ranges[idx + 1].lowerBound : trimmedInput.endIndex
+            var end = max(cursor, rawEnd)
+            while end < trimmedInput.endIndex {
+                let scalars = trimmedInput[end].unicodeScalars
+                if scalars.allSatisfy({ unambiguousClosers.contains($0) }) {
+                    end = trimmedInput.index(after: end)
+                } else if scalars.allSatisfy({ asciiQuotes.contains($0) }),
+                          end > cursor,
+                          trimmedInput[trimmedInput.index(before: end)].unicodeScalars.allSatisfy({ sentenceTerms.contains($0) }) {
+                    end = trimmedInput.index(after: end)
+                } else {
+                    break
+                }
+            }
+            guard cursor < end else { continue }
+            let slice = trimmedInput[cursor..<end]
+            cursor = end
+            let clean = slice.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { continue }
+            if clean.count <= maxCharacters {
+                atomic.append(clean)
+            } else {
+                atomic.append(contentsOf: splitLongPiece(clean[...]))
+            }
+        }
+        if cursor < trimmedInput.endIndex {
+            let clean = trimmedInput[cursor...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty {
+                atomic.append(contentsOf: clean.count <= maxCharacters ? [clean] : splitLongPiece(clean[...]))
+            }
+        }
+
+        var chunks = [String]()
+        var current = ""
+        for sentence in atomic {
+            if current.isEmpty {
+                current = sentence
+            } else {
+                let sep = (current.last.map { "。！？；，、”’）)】》」』".contains($0) } ?? false) ? "" : " "
+                if current.count + sep.count + sentence.count <= maxCharacters {
+                    current += sep + sentence
+                } else {
+                    chunks.append(current)
+                    current = sentence
+                }
+            }
+        }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks
+    }
+
+    private static func endsWithFullwidthCJKSentenceBoundary(_ text: String) -> Bool {
+        var idx = text.endIndex
+        while idx > text.startIndex {
+            idx = text.index(before: idx)
+            let ch = text[idx]
+            if "。！？；：，、（）【】《》「」『』".contains(ch)
+                || (ch.unicodeScalars.first.map { (0x3001...0x303F).contains($0.value) || (0xFF01...0xFF60).contains($0.value) } ?? false) {
+                return true
+            }
+            if "\"'”’)]".contains(ch) { continue }
+            return false
+        }
+        return false
+    }
+
+    static func joinTranslatedChunks(_ chunks: [String]) -> String {
+        guard var result = chunks.first else { return "" }
+        for piece in chunks.dropFirst() where !piece.isEmpty {
+            if endsWithFullwidthCJKSentenceBoundary(result) {
+                result += piece
+            } else {
+                result += (result.isEmpty ? "" : " ") + piece
+            }
+        }
+        return result
+    }
+}
+
 // Requests are processed sequentially by the pipe loop. Model weights load lazily on demand
 // and unused models are automatically evicted on idle or memory pressure.
 private final class Runtime {
@@ -578,8 +715,8 @@ private final class Runtime {
         if let control = request.control {
             if control == "reclaim" {
                 speech.clearTransientCaches()
-                translationEngine.shrinkForPressure()
-                draftTranslationEngine.shrinkForPressure()
+                translationEngine.reclaimIdleBuffers()
+                draftTranslationEngine.reclaimIdleBuffers()
                 memoryTuning.applyIdleLimits()
                 Memory.clearCache()
                 return Response(id: request.id, stage: "reclaimed")
@@ -1574,21 +1711,12 @@ private final class Runtime {
         return response
     }
 
-    private static func splitChunks(_ text: String) -> [String] {
-        var remainder = text[...]
-        var chunks = [String]()
-        while !remainder.isEmpty {
-            let prefix = remainder.prefix(400)
-            let boundary = prefix.count < remainder.count
-                ? (prefix.lastIndex(where: { ".!?。！？\n".contains($0) }).map { prefix.index(after: $0) }
-                   ?? prefix.lastIndex(where: \.isWhitespace) ?? prefix.endIndex)
-                : prefix.endIndex
-            let end = boundary == remainder.startIndex ? prefix.endIndex : boundary
-            let chunk = String(remainder[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
-            remainder = remainder[end...]
-            if !chunk.isEmpty { chunks.append(chunk) }
-        }
-        return chunks
+    static func splitChunks(_ text: String, maxCharacters: Int = 400) -> [String] {
+        WorkerTextChunker.splitChunks(text, maxCharacters: maxCharacters)
+    }
+
+    static func joinTranslatedChunks(_ chunks: [String]) -> String {
+        WorkerTextChunker.joinTranslatedChunks(chunks)
     }
 
     private func translateBatchItems(
@@ -1637,7 +1765,7 @@ private final class Runtime {
                 joined.append(line)
             }
             cursor += count
-            outputs.append(joined.joined(separator: " "))
+            outputs.append(Self.joinTranslatedChunks(joined))
         }
         return outputs
     }
@@ -1706,7 +1834,7 @@ private final class Runtime {
                 let prefixOut = output
                 let trailPartial: (@Sendable (String) -> Void)? = onPartial.map { handler in
                     { @Sendable partial in
-                        handler((prefixOut + [partial]).joined(separator: " "))
+                        handler(Self.joinTranslatedChunks(prefixOut + [partial]))
                     }
                 }
                 let result = try await engine.translate(
@@ -1724,7 +1852,7 @@ private final class Runtime {
                 let line = result.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !line.isEmpty { output.append(line) }
             }
-            let joined = output.joined(separator: " ")
+            let joined = Self.joinTranslatedChunks(output)
             guard !joined.isEmpty else { throw WorkerError.invalid("Translation model produced an empty response.") }
             return joined
         }
@@ -1747,7 +1875,7 @@ private final class Runtime {
                 guard !line.isEmpty else { throw WorkerError.invalid("Translation model produced an empty response.") }
                 output.append(line)
             }
-            return output.joined(separator: " ")
+            return Self.joinTranslatedChunks(output)
         }
         var output = [String]()
         for (chunkIndex, chunk) in chunks.enumerated() {
@@ -1755,7 +1883,7 @@ private final class Runtime {
             let chunkPartial: (@Sendable (String) -> Void)?
             if let onPartial {
                 chunkPartial = { @Sendable partial in
-                    onPartial((prefixOut + [partial]).joined(separator: " "))
+                    onPartial(Self.joinTranslatedChunks(prefixOut + [partial]))
                 }
             } else {
                 chunkPartial = nil
@@ -1776,7 +1904,7 @@ private final class Runtime {
             guard !line.isEmpty else { throw WorkerError.invalid("Translation model produced an empty response.") }
             output.append(line)
         }
-        return output.joined(separator: " ")
+        return Self.joinTranslatedChunks(output)
     }
 }
 

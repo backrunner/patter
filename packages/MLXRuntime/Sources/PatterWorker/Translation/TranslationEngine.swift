@@ -144,8 +144,8 @@ final class TranslationEngine {
     private static let kvCacheStep = 256
     private static let compactCacheThreshold = 512
     private static let maxBatchSize = 8
-    private static let maxResultEntries = 512
-    private static let maxResultBytes = 512 * 1024
+    private static let maxResultEntries = 2_048
+    private static let maxResultBytes = 2 * 1024 * 1024
 
     // Reused tokenizer on the worker's serial loop.
     private nonisolated(unsafe) static let wordTokenizer = NLTokenizer(unit: .word)
@@ -195,10 +195,21 @@ final class TranslationEngine {
 
     func shrinkForPressure() {
         clearResultCache()
-        // Keep at most the most recently used prefix slot (2-4 MiB) under warning pressure.
+        reclaimIdleBuffers()
+    }
+
+    /// Releases extra GPU KV prefix slots and any retained draft source tokens during routine
+    /// 30-second idle reclaim without discarding the lightweight CPU translation result cache.
+    func reclaimIdleBuffers() {
         while prefixLRU.count > 1 {
             let oldest = prefixLRU.removeFirst()
             prefixSlots.removeValue(forKey: oldest)
+        }
+        for slot in prefixSlots.values where !slot.draftRetainedTokens.isEmpty {
+            let excess = (slot.cache.first?.offset ?? 0) - slot.prefixTokens.count
+            if excess > 0 { _ = trimPromptCache(slot.cache, numTokens: excess) }
+            slot.draftRetainedTokens.removeAll(keepingCapacity: true)
+            slot.draftOutputTokens.removeAll(keepingCapacity: true)
         }
     }
 

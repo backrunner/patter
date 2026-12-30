@@ -308,4 +308,42 @@ final class HYMTAdapterTests: XCTestCase {
             .write(to: jinjaDir.appending(path: "chat_template.jinja"))
         XCTAssertTrue(TranslateGemmaAdapter.isTranslateGemma(in: jinjaDir))
     }
+
+    func testWorkerTextChunkerPreservesSentenceBoundariesQuotesAndCJKJoins() {
+        let sentences = [
+            "Dr. Smith published v2.5 of the runtime in Jan. 2026 with 3.14x higher throughput on Apple Silicon.",
+            "\"Never split a sentence in half!\" she reminded the team during the afternoon architecture review.",
+            "When a long paragraph exceeds four hundred characters, keeping complete sentences intact preserves pronouns and meaning.",
+            "Finally, balanced sentence chunks avoid mid-clause truncation across multilingual translation models.",
+            "Every single sentence in this fixture ends cleanly on terminal punctuation.",
+        ]
+        let paragraph = sentences.joined(separator: " ")
+        XCTAssertGreaterThan(paragraph.count, 400)
+
+        let chunks = WorkerTextChunker.splitChunks(paragraph, maxCharacters: 260)
+        XCTAssertGreaterThan(chunks.count, 1)
+        for chunk in chunks {
+            XCTAssertLessThanOrEqual(chunk.count, 260)
+            let last = chunk.last
+            XCTAssertTrue(last == "." || last == "!" || last == "\"", "Unexpected mid-sentence cut: \(chunk)")
+        }
+        XCTAssertEqual(chunks.joined(separator: " "), paragraph)
+
+        XCTAssertEqual(
+            WorkerTextChunker.joinTranslatedChunks(["第一句完整译文。", "第二句紧接着开始。"]),
+            "第一句完整译文。第二句紧接着开始。"
+        )
+        XCTAssertEqual(
+            WorkerTextChunker.joinTranslatedChunks(["她说：“绝不能牺牲准度！”", "Apple Silicon 统一内存很快。"]),
+            "她说：“绝不能牺牲准度！”Apple Silicon 统一内存很快。"
+        )
+        XCTAssertEqual(
+            WorkerTextChunker.joinTranslatedChunks(["He said “never split mid-sentence.”", "Second sentence follows."]),
+            "He said “never split mid-sentence.” Second sentence follows."
+        )
+
+        // Idle buffer reclaim is callable without throwing or crashing.
+        let engine = TranslationEngine()
+        engine.reclaimIdleBuffers()
+    }
 }
