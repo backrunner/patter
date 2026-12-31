@@ -4,13 +4,14 @@
 
 # Patter
 
-**One local translator for everything on your Mac: text, webpages, screens, and speech.**
+**Local translation on Mac, iPhone, and iPad.**
 
 [![Platform](https://img.shields.io/badge/macOS-14.2%2B%20%7C%20Apple%20Silicon-066E57?style=flat-square&logo=apple&logoColor=white)](#requirements)
+[![iOS](https://img.shields.io/badge/iOS%20%26%20iPadOS-18.4%2B-066E57?style=flat-square&logo=apple&logoColor=white)](apps/ios)
 [![Stack](https://img.shields.io/badge/Swift%206.3%20%2B%20Rust%20%2B%20MLX-1F2937?style=flat-square)](#architecture)
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-2563EB?style=flat-square)](LICENSE)
 
-**English** · [简体中文](README.zh-CN.md) · [Download for Mac](https://github.com/backrunner/patter/releases/latest)
+**English** · [简体中文](README.zh-CN.md) · [Download for Mac](https://github.com/backrunner/patter/releases/latest) · [Build for iOS](apps/ios)
 
 <br />
 
@@ -22,13 +23,19 @@
 
 ## Overview
 
-Patter is a native macOS menu bar application built with **Swift**, **Rust**, and **MLX** for Apple Silicon. It translates what you type, select, read in Chrome, see on screen, or hear. One set of models serves all of it, so a webpage and a video's captions share the same memory instead of each needing a translator of its own.
+Patter shares its **Swift**, **Rust**, and **MLX** translation architecture across Mac, iPhone, and iPad. The Mac app runs in the menu bar. It translates what you type, select, read in Chrome, see on screen, or hear. One set of models serves all of it, so a webpage and a video's captions share the same memory instead of each needing a translator of its own.
 
-**Local by default:** All speech recognition, OCR, and translation run on your Mac. Audio or text is only sent to another machine if you explicitly configure a paired LAN inference host or custom API endpoint under **Settings → Connections**. Before a third-party service is used, Patter names the host that will receive your text and asks you to confirm. Every translation surface then shows where its text goes.
+**The Mac app works locally by default.** Speech recognition, OCR, and translation run on your Mac. Audio or text is only sent to another machine if you explicitly configure a paired LAN inference host or custom API endpoint under **Settings → Connections**. Before a third-party service is used, Patter names the host that will receive your text and asks you to confirm. Every translation surface then shows where its text goes.
 
 ---
 
-## Key Features
+## iPhone and iPad
+
+The [native SwiftUI app](apps/ios) translates typed text, live conversations, photos, and PDFs. Correct individual lines and share a translated image. Import audio or video to generate bilingual subtitles, or open a YouTube link and add a transcript. A personal Gemini API key enables optional transcription of public videos. Practice one line at a time, save your place, and collect words with their original examples. Use Apple's built-in engines, install local models, pair a Patter Mac, or connect your own provider.
+
+Run `make ios-run` on an Apple Silicon Mac with the [iOS build tools](apps/ios#build). iOS 18.4 and later are supported. The Mac download above only contains the desktop app.
+
+## Mac Features
 
 - **Quick Translate** — `⌃⌥D` opens a small window for a word or phrase. Click the pin to keep it open while you work elsewhere. If the input matches your chosen target, Patter switches to the other language for that text without changing your preference. Simplified and Traditional Chinese conversion still works.
 - **Voice input** — With a transcription model ready, click the microphone in Translate or Quick Translate. Speak for up to 30 seconds, then click stop to append the words and translate. Patter uses the default microphone and asks before sending audio to another device or online service.
@@ -89,7 +96,7 @@ Patter is a native macOS menu bar application built with **Swift**, **Rust**, an
 
 ### Requirements
 
-Patter requires a **Mac with Apple Silicon** running **macOS 14.2 or later**.
+The desktop app requires a **Mac with Apple Silicon** running **macOS 14.2 or later**.
 
 ### Install Patter
 
@@ -276,6 +283,7 @@ flowchart LR
 
 | Path | Language | Responsibility |
 | :--- | :--- | :--- |
+| [`apps/ios`](apps/ios) | SwiftUI, Swift, Objective-C++ | iPhone and iPad translation, conversation, video practice, and vocabulary |
 | [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | Organized by domain (`App`, `Captions`, `Inference`, `Models`, `Screen`, `Documents`, `Translate`, `Usage`, `Browser`, `Transcript`, `Settings`, `Updates`, `Benchmarks`) |
 | [`packages/CaptureKit`](packages/CaptureKit) | Swift + Core Audio | Process audio enumeration, hardware/virtual audio inputs, private Core Audio taps, bounded ring buffers |
 | [`packages/LanguageKit`](packages/LanguageKit) | Swift | Target language normalization, Simplified/Traditional Chinese conversion, skip-translation logic |

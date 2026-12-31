@@ -4,13 +4,14 @@
 
 # Patter
 
-**一个本地翻译器，翻译 Mac 上的一切：文字、网页、屏幕与语音。**
+**在 Mac、iPhone 和 iPad 上本地翻译。**
 
 [![Platform](https://img.shields.io/badge/macOS-14.2%2B%20%7C%20Apple%20Silicon-066E57?style=flat-square&logo=apple&logoColor=white)](#环境要求)
+[![iOS](https://img.shields.io/badge/iOS%20%26%20iPadOS-18.4%2B-066E57?style=flat-square&logo=apple&logoColor=white)](apps/ios)
 [![Stack](https://img.shields.io/badge/Swift%206.3%20%2B%20Rust%20%2B%20MLX-1F2937?style=flat-square)](#架构概览)
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-2563EB?style=flat-square)](LICENSE)
 
-[English](README.md) · **简体中文** · [下载 Mac 版](https://github.com/backrunner/patter/releases/latest)
+[English](README.md) · **简体中文** · [下载 Mac 版](https://github.com/backrunner/patter/releases/latest) · [构建 iOS 版](apps/ios/README.zh-CN.md)
 
 <br />
 
@@ -22,13 +23,19 @@
 
 ## 简介
 
-Patter 是一款基于 **Swift**、**Rust** 与 **MLX** 打造的 Apple Silicon 原生 macOS 菜单栏应用。无论是输入的、选中的、在 Chrome 中阅读的、屏幕上看到的还是听到的内容，它都能翻译。所有功能共用同一套模型，网页翻译和视频字幕共享内存，无需各自再运行一个翻译模型。
+Patter 在 Mac、iPhone 和 iPad 上共用 **Swift**、**Rust** 与 **MLX** 翻译架构。Mac 版常驻菜单栏。无论是输入的、选中的、在 Chrome 中阅读的、屏幕上看到的还是听到的内容，它都能翻译。所有功能共用同一套模型，网页翻译和视频字幕共享内存，无需各自再运行一个翻译模型。
 
-**默认完全在本机推理：** 听写、OCR 与翻译均在本地运行。只有在「设置 → 连接」中主动配对另一台局域网推理主机或配置自定义 API 端点后，相应阶段的音频或文本才会发往该设备。启用第三方服务前，Patter 会写明接收文字的主机并请你确认；之后每个翻译界面都会显示文字发往哪里。
+**Mac 版默认在本机推理。** 听写、OCR 与翻译均在本地运行。在「设置 → 连接」中配对局域网推理主机或配置自定义 API 端点后，相应阶段的音频或文字才会发往该设备。启用第三方服务前，Patter 会写明接收文字的主机并请你确认。之后每个翻译界面都会显示文字发往哪里。
 
 ---
 
-## 核心特性
+## iPhone 和 iPad
+
+[iOS 原生应用](apps/ios/README.zh-CN.md)使用 SwiftUI，支持文字、实时对话、拍照、相册图片和 PDF 翻译。可逐行校对识别结果、重译和分享译图。导入音视频可生成双语字幕。YouTube 支持导入转录稿，也可用自己的 Gemini 密钥转写公开视频。可以逐句循环、录音跟读、保存练习进度，再把生词连同双语例句存入单词本。可选用 Apple 内置能力、下载本地模型、配对 Patter Mac 或接入自定义服务。
+
+在 Apple Silicon Mac 上装好[构建工具](apps/ios/README.zh-CN.md#开始使用)后，运行 `make ios-run` 即可在模拟器中打开。最低系统为 iOS 18.4。上方的 Mac 下载包仅包含桌面应用。参阅 [iPhone 和 iPad 使用说明](apps/ios/README.zh-CN.md)了解配对、图片翻译和跟读。
+
+## Mac 核心特性
 
 - **快速翻译** — 按 `⌃⌥D` 打开小窗，点击图钉可在切换应用时保持打开。输入与目标语言相同时，Patter 会为这段文字自动切换到另一种常用语言，保留你的目标语言偏好。需要简繁转换时仍按所选字形转换。
 - **语音输入** — 听写模型就绪后，点击「翻译」页面或快速翻译小窗的麦克风，即可用系统默认麦克风录音，单次最长 30 秒。点击停止，听写文字会追加到输入框并自动翻译。向其他设备或在线服务发送录音前，Patter 会先请你确认。
@@ -89,7 +96,7 @@ Patter 是一款基于 **Swift**、**Rust** 与 **MLX** 打造的 Apple Silicon 
 
 ### 环境要求
 
-Patter 需要搭载 **Apple Silicon** 的 Mac，系统版本为 **macOS 14.2 及以上**。
+桌面版需要搭载 **Apple Silicon** 的 Mac，系统版本为 **macOS 14.2 及以上**。
 
 ### 安装 Patter
 
@@ -276,6 +283,7 @@ flowchart LR
 
 | 路径 | 技术栈 | 职责 |
 | :--- | :--- | :--- |
+| [`apps/ios`](apps/ios) | SwiftUI、Swift、Objective-C++ | iPhone 与 iPad 版翻译、对话、视频跟读与单词本 |
 | [`apps/macos`](apps/macos) | Swift (AppKit / SwiftUI) | 按职责分模块组织（`App`、`Captions`、`Inference`、`Models`、`Screen`、`Documents`、`Translate`、`Usage`、`Browser`、`Transcript`、`Settings`、`Updates`、`Benchmarks`） |
 | [`packages/CaptureKit`](packages/CaptureKit) | Swift + Core Audio | 音频进程枚举、硬件/虚拟音频输入、私有 Core Audio tap 与有界环形缓冲 |
 | [`packages/LanguageKit`](packages/LanguageKit) | Swift | 目标语种规范化、简繁字形转换、已懂语种跳译决策 |
