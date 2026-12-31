@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Stream into an untrusted partial file. The model library verifies its full digest before publishing it.
@@ -115,6 +116,25 @@ private final class ModelFileTransfer: NSObject, URLSessionDataDelegate, @unchec
 }
 
 enum ModelTransfer {
+    static func verify(_ url: URL, asset: ModelPreset.Asset) throws {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var hash = SHA256()
+        var blobHash = Insecure.SHA1()
+        if asset.gitBlobSHA1 != nil { blobHash.update(data: Data("blob \(asset.size)\0".utf8)) }
+        var size: Int64 = 0
+        while let data = try file.read(upToCount: 1 << 20), !data.isEmpty {
+            try Task.checkCancellation()
+            size += Int64(data.count)
+            if asset.gitBlobSHA1 != nil { blobHash.update(data: data) } else { hash.update(data: data) }
+        }
+        let bytes = asset.gitBlobSHA1 == nil ? Array(hash.finalize()) : Array(blobHash.finalize())
+        let digest = bytes.map { String(format: "%02x", $0) }.joined()
+        guard size == asset.size, digest == (asset.gitBlobSHA1 ?? asset.sha256) else {
+            throw PatterError(l("File verification failed", "模型文件校验失败") + " · " + asset.path)
+        }
+    }
+
     static func retrieve(_ asset: ModelPreset.Asset, at path: URL, token: String = "", configuration: URLSessionConfiguration = .ephemeral,
                          progress: @escaping @Sendable (Int64) -> Void) async throws {
         var offset = Int64((try? path.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)

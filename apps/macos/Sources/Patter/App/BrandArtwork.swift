@@ -1,4 +1,6 @@
+#if os(macOS)
 import AppKit
+#endif
 import SwiftUI
 
 enum PatterIconPalette: String, CaseIterable {
@@ -122,6 +124,7 @@ struct PatterAppIcon: View {
     }
 }
 
+#if os(macOS)
 /// AppKit tints both quotes. The lower second quote leaves room for the activity dot.
 enum StatusGlyph {
     static let size = NSSize(width: 20, height: 18)
@@ -141,3 +144,4 @@ enum StatusGlyph {
         return image
     }
 }
+#endif

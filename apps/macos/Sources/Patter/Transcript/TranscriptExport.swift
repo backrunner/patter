@@ -1,4 +1,8 @@
+#if os(macOS)
 import AppKit
+#else
+import Foundation
+#endif
 import UniformTypeIdentifiers
 import PatterLanguageKit
 
@@ -120,6 +124,7 @@ enum TranscriptExport {
         else { try fm.moveItem(at: stage, to: url) }
     }
 
+    #if os(macOS)
     @MainActor static func destination(format: TranscriptFormat, split: Bool) -> URL? {
         if split {
             let panel = NSOpenPanel()
@@ -137,4 +142,5 @@ enum TranscriptExport {
         panel.nameFieldStringValue = "Patter." + format.rawValue
         return panel.runModal() == .OK ? panel.url : nil
     }
+    #endif
 }

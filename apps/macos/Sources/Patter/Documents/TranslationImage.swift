@@ -1,6 +1,9 @@
-import AppKit
+import Foundation
 import ImageIO
+#if os(macOS)
+import AppKit
 import SwiftUI
+#endif
 import UniformTypeIdentifiers
 
 /// A local file or a snapshot of the image bytes. Never follow a URL from webpage text.
@@ -14,6 +17,7 @@ enum TranslationImage: Sendable {
             || (try? url.resourceValues(forKeys: [.contentTypeKey]).contentType?.conforms(to: .image)) == true
     }
 
+    #if os(macOS)
     @MainActor static func pasted(_ board: NSPasteboard = .general) throws -> TranslationImage? {
         try PasteboardExchange.checkPrivacy(board)
         if board.types?.contains(.fileURL) == true,
@@ -25,6 +29,8 @@ enum TranslationImage: Sendable {
         }
         return nil
     }
+
+    #endif
 
     static var unreadable: PatterError { PatterError(l("The image could not be opened.", "无法打开这张图片。")) }
     static var missing: PatterError { PatterError(l("Copy an image or screenshot first.", "请先复制图片或截图。")) }
@@ -50,6 +56,7 @@ enum TranslationImage: Sendable {
     }
 }
 
+#if os(macOS)
 extension View {
     /// File drops from Finder and inline image drops from apps such as Safari.
     func translationDrop(allowPDF: Bool = false, receive: @escaping @MainActor (Result<TranslationImage, Error>) -> Void) -> some View {
@@ -91,3 +98,4 @@ private struct TranslationDrop: ViewModifier {
         }
     }
 }
+#endif

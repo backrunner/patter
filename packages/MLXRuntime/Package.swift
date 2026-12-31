@@ -3,8 +3,11 @@ import PackageDescription
 
 let package = Package(
     name: "PatterMLXRuntime",
-    platforms: [.macOS(.v14)],
-    products: [.executable(name: "patter-mlx-worker", targets: ["PatterWorker"])],
+    platforms: [.macOS(.v14), .iOS(.v17)],
+    products: [
+        .executable(name: "patter-mlx-worker", targets: ["PatterWorkerCLI"]),
+        .library(name: "PatterMLX", targets: ["PatterWorker"]),
+    ],
     dependencies: [
         .package(path: "../LanguageKit"),
         .package(url: "https://github.com/Neywa-Labs/mlx-audio-swift", revision: "ea001a1087a813abd1d73d7267fb9f807bddb319"),
@@ -13,7 +16,8 @@ let package = Package(
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.4.0"),
     ],
     targets: [
-        .executableTarget(
+        .executableTarget(name: "PatterWorkerCLI", dependencies: ["PatterWorker"]),
+        .target(
             name: "PatterWorker",
             dependencies: [
                 .product(name: "PatterLanguageKit", package: "LanguageKit"),

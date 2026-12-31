@@ -1,14 +1,6 @@
 import PatterLanguageKit
 import SwiftUI
 
-extension SpeakerTurn {
-    var label: String {
-        if speakers.isEmpty { return l("Unknown speaker", "说话人待定") }
-        let numbers = speakers.map(String.init).joined(separator: " + ")
-        return (speakers.count > 1 ? l("Overlap ", "同时发言 ") : l("Speaker ", "说话人 ")) + numbers
-    }
-}
-
 struct CaptionView: View {
     @ObservedObject var state: AppState
     @Environment(\.displayScale) private var scale

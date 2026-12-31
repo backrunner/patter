@@ -4,26 +4,6 @@ import CoreAudio
 import PatterCore
 import PatterLanguageKit
 
-struct Caption: Identifiable {
-    struct ID: Hashable {
-        let source, epoch, segment: UInt64
-    }
-    let id: ID
-    let sourceID: UInt64
-    let source: String
-    let start: UInt64
-    let end: UInt64
-    let text: String
-    let translation: String?
-    var speakerTurns: [SpeakerTurn] = []
-    var languages: [String] = []
-    var words: [TimedWord]?
-    var timelineOrigin: UInt64? = nil
-    var translationPending = false
-    // Only populated on the live view's copy. Never archive a draft as a translation.
-    var retainedTranslation: String? = nil
-}
-
 enum PipelineEvent {
     case started(UInt64, UInt64, String)
     case stopped(UInt64, UInt64?)
@@ -183,70 +163,9 @@ private final class InputTrack {
     }
 }
 
-/// Converts one input stream to the mono 16 kHz format used by speech recognition.
-final class InputResampler {
-    private var converter: AVAudioConverter?
-    private var resampleInput: AVAudioPCMBuffer?
-    private var resampleOutput: AVAudioPCMBuffer?
-    private var outputStart: UInt64 = 0
-    private var expectedInput: UInt64?
-
-    func reset() {
-        converter?.reset()
-        expectedInput = nil
-    }
-
+extension InputResampler {
     func resample(_ chunk: CapturedPCM) throws -> (UInt64, [Float]) {
-        if let expectedInput, expectedInput != chunk.sampleStart {
-            converter?.reset()
-            let gap = chunk.sampleStart > expectedInput ? chunk.sampleStart - expectedInput : 0
-            outputStart += max(1, UInt64(Double(gap) * 16000 / chunk.sampleRate))
-        }
-        expectedInput = chunk.sampleStart + UInt64(chunk.samples.count)
-        let start = outputStart
-        if chunk.sampleRate == 16_000 {
-            outputStart += UInt64(chunk.samples.count)
-            return (start, chunk.samples)
-        }
-        if converter == nil || converter?.inputFormat.sampleRate != chunk.sampleRate {
-            guard let input = AVAudioFormat(standardFormatWithSampleRate: chunk.sampleRate, channels: 1),
-                  let output = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1),
-                  let resampler = AVAudioConverter(from: input, to: output) else {
-                throw PatterError(l("Unsupported audio format.", "不支持的音频格式。"))
-            }
-            resampler.primeMethod = .none
-            converter = resampler
-            resampleInput = nil
-            resampleOutput = nil
-        }
-        let resampler = converter!
-        let inputFrames = AVAudioFrameCount(chunk.samples.count)
-        let capacity = AVAudioFrameCount(ceil(Double(chunk.samples.count) * 16000 / chunk.sampleRate)) + 128
-        if resampleInput == nil || resampleInput!.frameCapacity < inputFrames {
-            resampleInput = AVAudioPCMBuffer(pcmFormat: resampler.inputFormat, frameCapacity: max(inputFrames, 4096))
-        }
-        if resampleOutput == nil || resampleOutput!.frameCapacity < capacity {
-            resampleOutput = AVAudioPCMBuffer(pcmFormat: resampler.outputFormat, frameCapacity: max(capacity, 2048))
-        }
-        guard let input = resampleInput, let output = resampleOutput else {
-            throw PatterError(l("Audio buffer unavailable.", "音频缓冲不可用。"))
-        }
-        input.frameLength = inputFrames
-        output.frameLength = 0
-        chunk.samples.withUnsafeBufferPointer {
-            input.floatChannelData![0].update(from: $0.baseAddress!, count: $0.count)
-        }
-        var provided = false
-        var error: NSError?
-        let status = resampler.convert(to: output, error: &error) { _, flag in
-            if provided { flag.pointee = .noDataNow; return nil }
-            provided = true
-            flag.pointee = .haveData
-            return input
-        }
-        if status == .error { throw error ?? PatterError(l("Resampling failed.", "音频重采样失败。")) as NSError }
-        outputStart += UInt64(output.frameLength)
-        return (start, Array(UnsafeBufferPointer(start: output.floatChannelData![0], count: Int(output.frameLength))))
+        try resample(chunk.samples, start: chunk.sampleStart, rate: chunk.sampleRate)
     }
 }
 

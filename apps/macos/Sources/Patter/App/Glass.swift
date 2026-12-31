@@ -6,7 +6,7 @@ import SwiftUI
 extension View {
     /// A glass surface in `shape`; translucent material before macOS 26.
     @ViewBuilder func glassSurface<S: Shape>(in shape: S, tint: Color? = nil, interactive: Bool = false) -> some View {
-        if #available(macOS 26, *) {
+        if #available(macOS 26, iOS 26, *) {
             glassEffect(Glass.regular.tint(tint).interactive(interactive), in: shape)
         } else {
             background {
@@ -21,7 +21,7 @@ extension View {
 
     /// Glass buttons; bordered buttons before macOS 26.
     @ViewBuilder func glassButtonStyle(prominent: Bool = false) -> some View {
-        if #available(macOS 26, *) {
+        if #available(macOS 26, iOS 26, *) {
             if prominent { buttonStyle(.glassProminent) } else { buttonStyle(.glass) }
         } else {
             if prominent { buttonStyle(.borderedProminent) } else { buttonStyle(.bordered) }
@@ -31,7 +31,7 @@ extension View {
     /// Controls that float over the bottom of scrolling content. On macOS 26 the content
     /// fades beneath them; earlier systems get a bar material with a hairline.
     @ViewBuilder func floatingBar<Content: View>(edge: VerticalEdge = .bottom, @ViewBuilder _ content: () -> Content) -> some View {
-        if #available(macOS 26, *) {
+        if #available(macOS 26, iOS 26, *) {
             safeAreaBar(edge: edge) { content() }
         } else {
             safeAreaInset(edge: edge, spacing: 0) {
@@ -50,7 +50,7 @@ struct GlassGroup<Content: View>: View {
     var spacing: CGFloat = 8
     @ViewBuilder let content: Content
     var body: some View {
-        if #available(macOS 26, *) {
+        if #available(macOS 26, iOS 26, *) {
             GlassEffectContainer(spacing: spacing) { content }
         } else {
             content

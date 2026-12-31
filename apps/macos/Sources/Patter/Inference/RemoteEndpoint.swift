@@ -340,7 +340,12 @@ final class RemoteEndpoint {
         return models.compactMap { $0["id"] as? String }
     }
     func pair(code: String) async throws -> String {
-        let body = try JSONSerialization.data(withJSONObject: ["code":code,"name":Host.current().localizedName ?? "Patter"])
+        #if os(macOS)
+        let name = Host.current().localizedName ?? "Patter"
+        #else
+        let name = "Patter iOS"
+        #endif
+        let body = try JSONSerialization.data(withJSONObject: ["code":code,"name":name])
         let result = try await send(request(profile.baseURL.deletingLastPathComponent().appending(path:"patter/v1/pair"),
                                             method:"POST", body:body, contentType:"application/json"))
         guard let value = result["token"] as? String, !value.isEmpty else { throw PatterError(l("Pairing failed.", "配对失败。")) }

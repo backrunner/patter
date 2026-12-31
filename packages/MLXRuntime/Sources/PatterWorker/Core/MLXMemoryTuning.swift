@@ -67,10 +67,15 @@ final class MLXMemoryTuning {
         if Memory.cacheLimit != targetCache {
             Memory.cacheLimit = targetCache
         }
+        #if os(iOS)
+        // iOS controls residency. A desktop wired-memory budget is inappropriate here.
+        return try await body()
+        #else
         let wiredSize = Self.desiredWiredBytes(activeWeightBytes: activeWeightBytes)
         let ticket = WiredMemoryTicket(size: wiredSize, policy: policy, kind: .active)
         return try await ticket.withWiredLimit {
             try await body()
         }
+        #endif
     }
 }

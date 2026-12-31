@@ -3,7 +3,13 @@ import MLXLMCommon
 
 /// Implements the translation interface for Tencent's HY-MT model family
 /// (HY-MT1.5 / Hy-MT2 with 38 languages, and Hy-MT3 with 102 languages).
-enum HYMTAdapter {
+public enum HYMTAdapter {
+    /// Use the same localized instruction for an HTTP deployment and the
+    /// embedded model, including Chinese scripts and language aliases.
+    public static func hyMT3Prompt(_ text: String, target: String, source: String) throws -> String {
+        try prompt(text, target: target, source: source, variant: .v3)
+    }
+
     enum Variant: String, Equatable, Sendable {
         case v15 = "hy-mt1.5-1.8b"
         case v3 = "hy-mt3"

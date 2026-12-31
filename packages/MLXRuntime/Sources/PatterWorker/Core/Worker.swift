@@ -12,6 +12,9 @@ import MLXLLM
 import MLXLMCommon
 import NaturalLanguage
 import Tokenizers
+#if os(iOS)
+import os
+#endif
 
 private enum WorkerError: LocalizedError {
     case invalid(String)
@@ -217,6 +220,8 @@ private final class PressureMonitor: @unchecked Sendable {
         source = monitor
     }
 
+    deinit { source?.cancel() }
+
     func takePending() -> DispatchSource.MemoryPressureEvent {
         let raw = lock.withLock {
             let value = pendingLevel
@@ -421,6 +426,16 @@ private final class Runtime {
     private static let cacheTrimWatermark = 24 * 1024 * 1024 // 24 MiB
 
     private static func currentFootprintBytes() -> Int {
+        #if os(iOS)
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let status = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return status == KERN_SUCCESS ? Int(info.phys_footprint) : 0
+        #else
         var info = rusage_info_v2()
         let status = withUnsafeMutablePointer(to: &info) { pointer in
             pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
@@ -428,6 +443,7 @@ private final class Runtime {
             }
         }
         return status == 0 ? Int(info.ri_phys_footprint) : 0
+        #endif
     }
 
     func metrics() -> [String: Int] {
@@ -469,6 +485,20 @@ private final class Runtime {
     }
 
     init(_ options: Options) { self.options = options }
+
+    #if os(iOS)
+    /// Only charge for weights that still need loading. Checking total device
+    /// RAM would miss a reduced process limit and double-count warm models.
+    func hasLoadHeadroom(for request: Request) -> Bool {
+        var incoming: Int64 = 0
+        if recognizer == nil, request.isAudio { incoming += memoryTuning.weightsBytes(in: options.asr) }
+        if translator == nil, request.text != nil || request.texts != nil {
+            incoming += memoryTuning.weightsBytes(in: options.mt)
+        }
+        let scratch: Int64 = (incoming > 0 ? 384 : 96) * 1024 * 1024
+        return Int64(os_proc_available_memory()) >= incoming + scratch
+    }
+    #endif
 
     private func activeResidentWeightBytes(for request: Request) -> Int64 {
         var total: Int64 = 0
@@ -1908,8 +1938,8 @@ private final class Runtime {
     }
 }
 
-@main
-enum Worker {
+#if os(macOS)
+package enum Worker {
     private static func write(_ response: Response, to output: FileHandle) throws {
         var data = try JSONEncoder().encode(response)
         data.append(10)
@@ -1926,7 +1956,7 @@ enum Worker {
         return nil
     }
 
-    static func main() async {
+    package static func main() async {
         // Some MLX loaders print status messages. Keep stdout exclusively for the protocol.
         let saved = dup(STDOUT_FILENO)
         guard saved >= 0, dup2(STDERR_FILENO, STDOUT_FILENO) >= 0 else { exit(1) }
@@ -2052,3 +2082,75 @@ enum Worker {
         }
     }
 }
+#endif
+
+#if os(iOS)
+/// The same single-consumer contract as the worker pipe. Actor reentrancy alone
+/// would allow a second request into MLX when the first awaits a tokenizer.
+public final class EmbeddedInference: @unchecked Sendable {
+    public static let shared = EmbeddedInference()
+    public enum Failure: Error { case insufficientMemory }
+
+    private actor Gate {
+        var occupied = false
+        var waiting: [CheckedContinuation<Void, Never>] = []
+        func acquire() async {
+            if !occupied { occupied = true; return }
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        func release() {
+            if waiting.isEmpty { occupied = false } else { waiting.removeFirst().resume() }
+        }
+    }
+
+    private let gate = Gate()
+    private var runtime: Runtime?
+    private var configuration: [String] = []
+    private init() {}
+
+    public func unload() async {
+        await gate.acquire()
+        if runtime != nil {
+            runtime = nil
+            configuration = []
+            await CachingTokenizerLoader.shared.clear()
+            Memory.clearCache()
+        }
+        await gate.release()
+    }
+
+    /// Uses the worker's existing request and response schema without spawning
+    /// a helper or granting a separate process access to the app container.
+    public func perform(_ data: Data, transcription: URL?, translation: URL?,
+                        emit: @escaping @Sendable (Data) -> Void = { _ in }) async throws -> Data {
+        await gate.acquire()
+        do {
+            try Task.checkCancellation()
+            var arguments = [String]()
+            if let transcription { arguments += ["--asr", transcription.path] }
+            if let translation { arguments += ["--mt", translation.path] }
+            let request = try JSONDecoder().decode(Request.self, from: data)
+            // Drop the idle engine before declining to load another model.
+            if arguments != configuration || runtime?.hasLoadHeadroom(for: request) != true {
+                runtime = nil
+                await CachingTokenizerLoader.shared.clear()
+                Memory.clearCache()
+                try Task.checkCancellation()
+                runtime = Runtime(try Options(arguments: arguments))
+                configuration = arguments
+            }
+            guard let runtime else { throw WorkerError.invalid("No model loaded.") }
+            guard runtime.hasLoadHeadroom(for: request) else { throw Failure.insufficientMemory }
+            let response = try await runtime.process(request) { partial in
+                emit(try JSONEncoder().encode(partial))
+            }
+            let result = try JSONEncoder().encode(response)
+            await gate.release()
+            return result
+        } catch {
+            await gate.release()
+            throw error
+        }
+    }
+}
+#endif

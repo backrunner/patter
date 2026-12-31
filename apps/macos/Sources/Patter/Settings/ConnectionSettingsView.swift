@@ -159,6 +159,7 @@ private struct InferenceHostSection: View {
     @ObservedObject var library: ModelLibrary
     @State private var audio = true
     @State private var text = true
+    @State private var showingCode = false
 
     private var hasModels: Bool { !library.ready.isDisjoint(with: ["asr", "mt"]) }
     private var canInvite: Bool { (audio && library.ready.contains("asr")) || (text && library.ready.contains("mt")) }
@@ -169,9 +170,9 @@ private struct InferenceHostSection: View {
                 if value { host.start(asr: ModelLibrary.selectedURL(for: "asr"), mt: ModelLibrary.selectedURL(for: "mt")) }
                 else { host.stop() }
             })) {
-                SettingsLabel(title: l("Share models with my other Macs", "与我的其他 Mac 共享模型"),
+                SettingsLabel(title: l("Share models with my devices", "与我的其他设备共享模型"),
                               detail: hasModels || host.running
-                                ? l("Macs you pair can use them over the local network.", "已配对的 Mac 可通过局域网使用。")
+                                ? l("Pair a Mac, iPhone or iPad on your local network.", "可配对局域网内的 Mac、iPhone 和 iPad。")
                                 : l("Download a transcription or translation model first.", "请先下载听写或翻译模型。"),
                               icon: "antenna.radiowaves.left.and.right")
             }.disabled(!host.running && !hasModels)
@@ -191,6 +192,29 @@ private struct InferenceHostSection: View {
                 LabeledContent {
                     if let invitation = host.invitation {
                         HStack(spacing: 6) {
+                            Button { showingCode = true } label: { Image(systemName: "qrcode") }
+                                .help(l("Show pairing code", "显示配对二维码"))
+                                .accessibilityLabel(l("Show pairing code", "显示配对二维码"))
+                                .popover(isPresented: $showingCode) {
+                                    VStack(spacing: 12) {
+                                        if let code = TransferCode.image(for: invitation) {
+                                            Image(decorative: code, scale: 1).resizable().interpolation(.none)
+                                                .frame(width: 220, height: 220)
+                                                .padding(20).background(.white, in: RoundedRectangle(cornerRadius: 16))
+                                                .privacySensitive()
+                                            Text(l("On iPhone or iPad, open Patter → Settings → Pair a Mac.",
+                                                   "在 iPhone 或 iPad 上打开 Patter → 设置 → 配对 Mac。"))
+                                            if let fingerprint = TransferCode.fingerprint(in: invitation) {
+                                                VStack(spacing: 4) {
+                                                    Text(l("Fingerprint", "指纹")).font(.caption)
+                                                    Text(fingerprint).font(.caption.monospaced())
+                                                        .fixedSize(horizontal: false, vertical: true)
+                                                        .textSelection(.enabled)
+                                                }.foregroundStyle(.secondary)
+                                            }
+                                        } else { Text(l("Copy the pairing link instead.", "请复制配对链接。")) }
+                                    }.frame(width: 260).multilineTextAlignment(.center).padding(18)
+                                }
                             CopyButton(title: l("Copy Pairing Link", "复制配对链接"), value: invitation)
                             Button { host.createInvitation(audio: audio && library.ready.contains("asr"), text: text && library.ready.contains("mt")) }
                                 label: { Image(systemName: "arrow.clockwise") }
@@ -206,7 +230,7 @@ private struct InferenceHostSection: View {
                 } label: {
                     SettingsLabel(title: l("Pairing link", "配对链接"),
                                   detail: host.invitation == nil
-                                    ? l("On the other Mac, choose Add Service or Mac and paste it.", "在另一台 Mac 上选择「添加服务或 Mac」并粘贴。")
+                                    ? l("Scan the code on iPhone or iPad, or copy the link.", "用 iPhone 或 iPad 扫码，或复制链接配对。")
                                     : l("Single use · expires in 5 minutes", "单次使用 · 5 分钟内有效"))
                 }
                 ForEach(host.devices) { device in
@@ -222,6 +246,7 @@ private struct InferenceHostSection: View {
             }
             if let error = host.error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
         } header: { Text(l("Sharing", "共享")) }
+        .onChange(of: host.invitation) { _, _ in showingCode = false }
     }
 }
 

@@ -9,7 +9,7 @@ destination=$(cd "$1" && pwd)
 cd "$(dirname "$0")/.."
 swift package resolve --force-resolved-versions
 build_runtime() {
-    xcodebuild "$@" -scheme PatterMLXRuntime -configuration Release \
+    xcodebuild "$@" -scheme patter-mlx-worker -configuration Release \
     -destination 'platform=macOS,arch=arm64' \
     -clonedSourcePackagesDirPath .build -derivedDataPath .xcode-build \
     -disableAutomaticPackageResolution -skipPackageUpdates \
