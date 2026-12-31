@@ -1,0 +1,31 @@
+#!/bin/bash
+# Both static frameworks come from the same signed-off dependency archive.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version=1.13.4
+sha=dcc5f1748144e88bdb17dfb7b9e5d06d194f478cdb6047adc133f9480c473b1a
+root=".build/patter-ios/assets"
+mkdir -p "$root"
+cd "$root"
+if [[ -f ready && $(cat ready) == "$sha" && -d sherpa-onnx.xcframework && -d onnxruntime.xcframework ]]; then
+  exit 0
+fi
+check() { echo "$sha  $1" | shasum -a 256 -c - >/dev/null; }
+scratch=$(mktemp -d ./native.XXXXXX)
+trap 'rm -rf "$scratch"' EXIT
+if [[ ! -f sherpa.tar.bz2 ]] || ! check sherpa.tar.bz2; then
+  curl --fail --location --proto '=https' --retry 3 -o "$scratch/native.tar.bz2" \
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/v$version/sherpa-onnx-v$version-ios-no-tts.tar.bz2"
+  check "$scratch/native.tar.bz2"
+  mv "$scratch/native.tar.bz2" sherpa.tar.bz2
+fi
+tar -xjf sherpa.tar.bz2 -C "$scratch" ./build-ios-no-tts/sherpa-onnx.xcframework \
+    ./build-ios-no-tts/ios-onnxruntime/1.27.0/onnxruntime.xcframework
+src="$scratch/build-ios-no-tts"
+for slice in ios-arm64 ios-arm64_x86_64-simulator; do
+  ln -sf sherpa-onnx.a "$src/sherpa-onnx.xcframework/$slice/libsherpa-onnx.a"
+done
+rm -rf sherpa-onnx.xcframework onnxruntime.xcframework
+mv "$src/sherpa-onnx.xcframework" .
+mv "$src/ios-onnxruntime/1.27.0/onnxruntime.xcframework" .
+echo "$sha" > ready

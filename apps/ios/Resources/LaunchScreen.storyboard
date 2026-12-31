@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="25408" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" useSafeAreas="YES" colorMatched="YES" initialViewController="PCr-Nv-kVr">
+    <device id="retina6_12" orientation="portrait" appearance="light"/>
+    <dependencies>
+        <deployment identifier="iOS"/>
+        <plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="23042"/>
+        <capability name="Safe area layout guides" minToolsVersion="9.0"/>
+        <capability name="System colors in document resources" minToolsVersion="11.0"/>
+    </dependencies>
+    <scenes>
+        <scene sceneID="zSB-Kb-5Hr">
+            <objects>
+                <viewController id="PCr-Nv-kVr" sceneMemberID="viewController">
+                    <view key="view" contentMode="scaleToFill" id="P12-2w-pO7">
+                        <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+                        <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
+                        <subviews>
+                            <imageView clipsSubviews="YES" userInteractionEnabled="NO" contentMode="scaleToFill" image="LaunchTint" translatesAutoresizingMaskIntoConstraints="NO" id="93t-4k-Koq">
+                                <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
+                            </imageView>
+                            <imageView clipsSubviews="YES" userInteractionEnabled="NO" contentMode="scaleAspectFit" image="LaunchTitle" translatesAutoresizingMaskIntoConstraints="NO" id="O0a-FN-jAq">
+                                <rect key="frame" x="16" y="65" width="120" height="32"/>
+                                <constraints>
+                                    <constraint firstAttribute="width" constant="120" id="Zz1-ww-yZ2"/>
+                                    <constraint firstAttribute="height" constant="32" id="Oeu-IG-Lnz"/>
+                                </constraints>
+                            </imageView>
+                        </subviews>
+                        <viewLayoutGuide key="safeArea" id="yH5-vG-Mxd"/>
+                        <color key="backgroundColor" systemColor="systemGroupedBackgroundColor"/>
+                        <constraints>
+                            <constraint firstItem="93t-4k-Koq" firstAttribute="top" secondItem="P12-2w-pO7" secondAttribute="top" id="dVi-8W-ua3"/>
+                            <constraint firstItem="93t-4k-Koq" firstAttribute="leading" secondItem="P12-2w-pO7" secondAttribute="leading" id="vUX-mp-f7U"/>
+                            <constraint firstAttribute="bottom" secondItem="93t-4k-Koq" secondAttribute="bottom" id="ap5-tb-27U"/>
+                            <constraint firstAttribute="trailing" secondItem="93t-4k-Koq" secondAttribute="trailing" id="xZX-09-498"/>
+                            <constraint firstItem="O0a-FN-jAq" firstAttribute="top" secondItem="yH5-vG-Mxd" secondAttribute="top" constant="6" id="Fo4-P9-FyO"/>
+                            <constraint firstItem="O0a-FN-jAq" firstAttribute="leading" secondItem="P12-2w-pO7" secondAttribute="leadingMargin" id="ML2-yp-Dnx"/>
+                        </constraints>
+                    </view>
+                </viewController>
+                <placeholder placeholderIdentifier="IBFirstResponder" id="DJm-Ws-jCB" userLabel="First Responder" sceneMemberID="firstResponder"/>
+            </objects>
+        </scene>
+    </scenes>
+    <resources>
+        <image name="LaunchTint" width="4" height="512"/>
+        <image name="LaunchTitle" width="360" height="96"/>
+        <systemColor name="systemGroupedBackgroundColor">
+            <color red="0.9490196078" green="0.9490196078" blue="0.9686274510" alpha="1" colorSpace="custom" customColorSpace="sRGB"/>
+        </systemColor>
+    </resources>
+</document>

@@ -1,0 +1,5 @@
+"NSCameraUsageDescription" = "拍摄菜单、路牌等进行翻译，或扫描配置和配对二维码。";
+"NSPhotoLibraryAddUsageDescription" = "在你选择保存图片时，将叠加译文的图片存入相册。";
+"NSMicrophoneUsageDescription" = "在对话和语音输入时翻译你说的话，或录下跟读内容与视频字幕对照。";
+"NSSpeechRecognitionUsageDescription" = "使用 Apple 语音识别在设备上听写。";
+"NSLocalNetworkUsageDescription" = "连接你配对的 Patter Mac 或本地网络中的翻译服务。";

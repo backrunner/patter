@@ -1,0 +1,142 @@
+name: Patter
+options:
+  bundleIdPrefix: app.patter
+  deploymentTarget:
+    iOS: "18.4"
+  generateEmptyDirectories: true
+  developmentLanguage: en
+  xcodeVersion: "27.0"
+packages:
+  LanguageKit:
+    path: ../../packages/LanguageKit
+  MLXRuntime:
+    path: ../../packages/MLXRuntime
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_EMIT_LOC_STRINGS: NO
+targets:
+  Patter:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+      - Native
+      - path: Resources
+        excludes:
+          - Licenses
+          - ModelFiles
+      - path: Resources/ModelFiles
+        type: folder
+      - path: Resources/Licenses
+        type: folder
+      - path: ../../packages/MLXRuntime/models.json
+      - path: ../macos/Resources/Assets.xcassets
+      - path: ../macos/Sources/Patter
+        includes:
+          - App/Glass.swift
+          - Captions/InputResampler.swift
+          - Captions/Caption.swift
+          - Transcript/TranscriptExport.swift
+          - App/BrandArtwork.swift
+          - Inference/InferenceTypes.swift
+          - Inference/RemoteEndpoint.swift
+          - Inference/RemoteTuning.swift
+          - Inference/TransferCode.swift
+          - Usage/UsageLedger.swift
+          - Models/ModelPreset.swift
+          - Models/ModelFileTransfer.swift
+          - Models/HubAuthorization.swift
+          - Screen/ScreenReader.swift
+          - Screen/ScreenTextGeometry.swift
+          - Documents/TranslationImage.swift
+          - Documents/PDFPages.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.patter.ios
+        PRODUCT_MODULE_NAME: Patter
+        PATTER_ICLOUD: NO
+        PATTER_CLOUD_CONDITIONS_YES: PATTER_ICLOUD
+        PATTER_CLOUD_ENTITLEMENTS_YES: Patter-iCloud.entitlements
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(PATTER_CLOUD_CONDITIONS_$(PATTER_ICLOUD))"
+        CODE_SIGN_ENTITLEMENTS: "$(PATTER_CLOUD_ENTITLEMENTS_$(PATTER_ICLOUD))"
+        INFOPLIST_FILE: Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SWIFT_OBJC_BRIDGING_HEADER: Native/PatterModelsBridge.h
+        CLANG_CXX_LANGUAGE_STANDARD: c++20
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../crates/patter-core/include"
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../../.build/patter-ios/assets/sherpa-onnx.xcframework/Headers"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(BUILT_PRODUCTS_DIR)"
+        OTHER_LDFLAGS: "$(inherited) -lpatter_core -lc++ -weak_framework CoreML"
+        GENERATE_INFOPLIST_FILE: YES
+    preBuildScripts:
+      - name: Build Rust audio core
+        script: '"$SRCROOT/../../scripts/build-ios-core"'
+        inputFiles:
+          - $(SRCROOT)/../../crates/patter-core/src/lib.rs
+          - $(SRCROOT)/../../crates/patter-core/src/audio.rs
+          - $(SRCROOT)/../../crates/patter-core/Cargo.toml
+          - $(SRCROOT)/../../Cargo.lock
+          - $(SRCROOT)/../../scripts/build-ios-core
+        outputFiles:
+          - $(BUILT_PRODUCTS_DIR)/libpatter_core.a
+    postBuildScripts:
+      - name: Collect dependency licenses
+        script: '"$SRCROOT/../../scripts/ios-notices"'
+        inputFiles:
+          - $(SRCROOT)/../../packages/MLXRuntime/Package.resolved
+          - $(SRCROOT)/../../scripts/ios-notices
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Swift-Packages.txt
+    dependencies:
+      - package: LanguageKit
+        product: PatterLanguageKit
+      - package: MLXRuntime
+        product: PatterMLX
+      - framework: ../../.build/patter-ios/assets/onnxruntime.xcframework
+        embed: false
+      - framework: ../../.build/patter-ios/assets/sherpa-onnx.xcframework
+        embed: false
+      - sdk: Accelerate.framework
+      - sdk: AVFoundation.framework
+  PatterTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: app.patter.ios.tests
+        SWIFT_INCLUDE_PATHS: "$(inherited) $(SRCROOT)/../../crates/patter-core/include"
+    dependencies:
+      - target: Patter
+  PatterUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: app.patter.ios.uitests
+        TEST_TARGET_NAME: Patter
+    dependencies:
+      - target: Patter
+schemes:
+  Patter:
+    build:
+      targets:
+        Patter: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets: [PatterTests, PatterUITests]
+    archive:
+      config: Release

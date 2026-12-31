@@ -1,0 +1,33 @@
+#!/bin/bash
+# Package the release simulator build and synthetic examples from make ios-preview.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+build=.build/patter-ios
+app="$build/Xcode/Build/Products/Release-iphonesimulator/Patter.app"
+output=dist/Patter-iOS
+name=Patter-Simulator-arm64.zip
+if [[ $(plutil -extract DTPlatformName raw "$app/Info.plist") != iphonesimulator ||
+      $(xcrun lipo -archs "$app/Patter") != arm64 || -d "$app/PlugIns" || -f "$app/Patter.debug.dylib" ]]; then
+    echo "Expected an arm64 Release simulator build. Run make ios-preview." >&2
+    exit 1
+fi
+codesign --verify --strict "$app"
+tmp=$(mktemp -d "$build/preview.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+root="$tmp/Patter-iOS"
+mkdir -p "$root/Samples" "$output"
+ditto --noextattr "$app" "$root/Patter.app"
+cp apps/ios/Simulator.zh-CN.txt "$root/README.zh-CN.txt"
+# Never copy the fixture directory wholesale. It can contain pairing markers
+# and encrypted test settings during an integration run.
+for file in library.png menu.png note.png question.mp4 question.vtt two-questions.wav; do
+    cp "$build/fixtures/$file" "$root/Samples/"
+done
+ditto -ck --keepParent --norsrc --noextattr "$root" "$tmp/$name"
+ditto -xk "$tmp/$name" "$tmp/unpacked"
+codesign --verify --strict "$tmp/unpacked/Patter-iOS/Patter.app"
+cmp "$app/Patter" "$tmp/unpacked/Patter-iOS/Patter.app/Patter"
+cmp "$root/README.zh-CN.txt" "$tmp/unpacked/Patter-iOS/README.zh-CN.txt"
+mv "$tmp/$name" "$output/$name"
+(cd "$output" && shasum -a 256 "$name" > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+echo "Simulator preview ready at $output/$name"

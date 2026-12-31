@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Choose an installed iPhone for a run or create a clean simulator for one test run."""
+import argparse
+import json
+import subprocess
+import sys
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("action", choices=["select", "create"])
+parser.add_argument("--device-type", help="e.g. iPhone-17 or iPhone-SE-3rd-generation")
+parser.add_argument("--runtime", help="e.g. 26.5")
+options = parser.parse_args()
+
+
+def simctl(*args):
+    return subprocess.check_output(["xcrun", "simctl", *args], text=True).strip()
+
+
+def matches(device_type):
+    if options.device_type:
+        return device_type.split(".")[-1] == options.device_type
+    return "SimDeviceType.iPhone-" in device_type
+
+
+runtimes = json.loads(simctl("list", "runtimes", "-j"))["runtimes"]
+devices = {} if options.action == "create" else json.loads(simctl("list", "devices", "available", "-j"))["devices"]
+choices = []
+for runtime in runtimes:
+    rt = runtime["identifier"]
+    if not runtime["isAvailable"] or "SimRuntime.iOS-" not in rt:
+        continue
+    version = tuple(map(int, runtime["version"].split(".")))
+    if version < (18, 4) or options.runtime and options.runtime != runtime["version"]:
+        continue
+    if options.action == "create":
+        for kind in runtime["supportedDeviceTypes"]:
+            if matches(kind["identifier"]):
+                choices.append((False, version, kind["identifier"], rt))
+    else:
+        for device in devices.get(rt, []):
+            if matches(device["deviceTypeIdentifier"]):
+                choices.append((device["state"] == "Booted", version, device["udid"], rt))
+
+if not choices:
+    sys.exit("No matching iOS simulator. Check installed runtimes and device types with xcrun simctl list.")
+_, _, identifier, rt = max(choices, key=lambda choice: choice[:2])
+if options.action == "create":
+    print(f"Testing {identifier.split('.')[-1]} on {rt.split('.')[-1]}", file=sys.stderr)
+    identifier = simctl("create", "Patter QA", identifier, rt)
+print(identifier)

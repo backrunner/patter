@@ -1,4 +1,23 @@
+.DEFAULT_GOAL := build
 .PHONY: build build-dev test test-rust test-swift test-packaging package-dmg release-dmg clean
+.PHONY: ios-prepare ios-build ios-test ios-run ios-preview
+
+ios-prepare:
+	./scripts/ios prepare
+
+ios-build:
+	./scripts/ios build
+
+ios-test:
+	./scripts/ios test
+
+ios-run:
+	./scripts/ios run
+
+ios-preview:
+	PATTER_SIMULATOR= CONFIGURATION=Release ./scripts/ios build
+	./scripts/ios-fixtures --samples-only
+	./scripts/package-ios-preview
 
 build:
 	./scripts/build-app release

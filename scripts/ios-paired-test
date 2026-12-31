@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Opt-in, end-to-end iOS test with real local Patter models and synthetic data.
+
+Creates a disposable iPhone and host identity, listens only on loopback, never
+touches an existing pairing, and removes the simulator and credentials on exit.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess as sub
+import sys
+import tempfile
+import time
+
+project = Path(__file__).resolve().parents[1]
+base = project / ".build/patter-ios"
+fixtures = base / "fixtures"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--models", type=Path, default=Path.home() / "Library/Application Support/Patter/Models")
+parser.add_argument("--worker", type=Path, help="Prebuilt patter-mlx-worker (with adjacent bundles)")
+parser.add_argument("--download", action="store_true", help="Also test downloading the public PP-OCR model")
+parser.add_argument("--youtube", action="store_true", help="Also check the official YouTube iframe without starting playback")
+parser.add_argument("--full", action="store_true", help="Include the local model, interface and provider tests")
+parser.add_argument("--device-type", help="Optional simulator device type such as iPhone-SE-3rd-generation")
+parser.add_argument("--runtime", help="Installed iOS simulator version, for example 26.5. Defaults to the newest matching runtime.")
+parser.add_argument("--dark", action="store_true", help="Run with dark appearance")
+options = parser.parse_args()
+asr = options.models.resolve() / "qwen3-asr-17b"
+mt = options.models.resolve() / "hy-mt3-18b-4bit"
+if not asr.is_dir() or not mt.is_dir():
+    sys.exit("Install qwen3-asr-17b and hy-mt3-18b-4bit in Patter on this Mac first.")
+worker = options.worker.resolve() if options.worker else base / "mac-worker/patter-mlx-worker"
+os.chdir(project)
+os.umask(0o077)
+sub.run(["scripts/ios-fixtures"], check=True)
+sub.run(["cargo", "build", "-p", "patter-host", "--locked"], check=True)
+if not options.worker:
+    sub.run(["packages/MLXRuntime/scripts/build-worker.sh", worker.parent], check=True)
+if not worker.is_file():
+    sys.exit("Missing MLX worker")
+
+def simctl(*args):
+    return sub.check_output(["xcrun", "simctl", *args], text=True).strip()
+
+def run_checks(device, host):
+    def event(name):
+        for line in host.stdout:
+            row = json.loads(line)
+            if row.get("event") == name:
+                return row
+        raise RuntimeError(f"Local host stopped before {name}")
+
+    ready = event("ready")
+
+    def invite():
+        host.stdin.write('{"action":"invite","text":true,"audio":true}\n')
+        host.stdin.flush()
+        code = event("invite")["code"]
+        return f"patter-pair://127.0.0.1:{ready['port']}?pin={ready['pin']}&code={code}"
+
+    marker = fixtures / "mac-test.ready"
+    trigger = fixtures / "pair.request"
+    unit = fixtures / "unit.request"
+    link = fixtures / "unit.invite"
+    fetch = fixtures / "download-test.ready"
+    web = fixtures / "youtube-test.ready"
+    cmd = ["scripts/ios", "test", "-parallel-testing-enabled", "NO"]
+    if not options.full:
+        cmd += ["-only-testing:PatterTests/IntegrationTests/testLoopbackMac",
+                "-only-testing:PatterUITests/WorkflowTests/testPairedMac"]
+        if options.download:
+            cmd.append("-only-testing:PatterTests/IntegrationTests/testDownloadAndResumeOCR")
+        if options.youtube:
+            cmd.append("-only-testing:PatterUITests/WorkflowTests/testYouTubePlayer")
+    try:
+        trigger.unlink(missing_ok=True)
+        unit.unlink(missing_ok=True)
+        link.unlink(missing_ok=True)
+        marker.write_text(device)
+        if options.download:
+            fetch.write_text(device)
+        if options.youtube:
+            web.write_text(device)
+        with sub.Popen(cmd, env={**os.environ, "PATTER_SIMULATOR": device}) as tests:
+            while tests.poll() is None:
+                if unit.exists():
+                    unit.unlink()
+                    pending = Path(host.args[2]) / "invite"
+                    pending.write_text(invite())
+                    pending.replace(link)
+                if trigger.exists():
+                    trigger.unlink()
+                    status = sub.run(["xcrun", "simctl", "openurl", device, invite()],
+                                     stdout=sub.DEVNULL, stderr=sub.DEVNULL)
+                    if status.returncode:
+                        raise RuntimeError("Cannot send test invitation to simulator")
+                time.sleep(0.25)
+            return tests.returncode
+    finally:
+        for file in [unit, trigger, link, marker, fetch, web]:
+            file.unlink(missing_ok=True)
+
+create = ["scripts/ios-simulator", "create"]
+if options.runtime:
+    create.extend(["--runtime", options.runtime])
+if options.device_type:
+    create.extend(["--device-type", options.device_type])
+device = sub.check_output(create, text=True).strip()
+try:
+    simctl("bootstatus", device, "-b")
+    if options.dark:
+        simctl("ui", device, "appearance", "dark")
+    simctl("addmedia", device, fixtures / "menu.png", fixtures / "question.mp4")
+    with tempfile.TemporaryDirectory(dir=base) as folder:
+        args = [project / "target/debug/patter-host", "127.0.0.1:0", folder, worker, asr, mt]
+        with sub.Popen(args, text=True, stdin=sub.PIPE, stdout=sub.PIPE, stderr=sub.DEVNULL) as proc:
+            try:
+                status = run_checks(device, proc)
+            finally:
+                proc.stdin.close()
+                try:
+                    proc.wait(timeout=12)
+                except sub.TimeoutExpired:
+                    proc.terminate()
+    sys.exit(status)
+finally:
+    sub.run(["xcrun", "simctl", "shutdown", device], stderr=sub.DEVNULL)
+    simctl("delete", device)

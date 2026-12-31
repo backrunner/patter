@@ -1,0 +1,24 @@
+Patter · iOS 模拟器预览
+
+适用于安装 Xcode 的 Apple Silicon Mac 和 iOS 18.4 及以上模拟器。此包不用于 iPhone 真机安装。
+
+1. 打开 Xcode → Open Developer Tool → Simulator，启动一台 iPhone 或 iPad。
+2. 把解压后的 Patter.app 拖入模拟器，点按主屏幕上的 Patter。
+3. 把 Samples 中的 library.png、menu.png、note.png 和 question.mp4 拖到模拟器的照片 App。素材为合成文字和系统合成语音。
+
+先试一次本机识图，无需配对或密钥
+
+在「翻译」把语言设为中文 → 繁體中文。输入「图书馆公告」即可看到「圖書館公告」。点相册选取 library.png，图片页会自动反转方向，用 Vision 读出繁体公告，并在原位置显示简体中文。点「逐行」可核对、修改和选词。简繁转换在本机完成。
+
+跨语言翻译
+
+在 Patter「设置 → 配对 Mac」使用 Mac 版 Patter 生成的邀请，或配置自己的翻译引擎。测试视频需同时启用转写和翻译。模拟器支持 Vision 识图、Whisper 和 SenseVoice 本地语音识别。Apple 翻译和端侧 MLX 需要真机。
+
+试用建议
+
+· 在「翻译」把语言设为中文 → 日语，点相册选择 menu.png。图片页会自动改成日语 → 中文。双击价格放大，轻点一行可校对文字，再点分享导出译图。
+· 在「视频」选择英语 → 中文，导入 question.mp4。点「跟读」可逐句练习。也可以从「粘贴转录稿」粘贴 question.vtt 的内容，并从「更多 → 关联音视频」选择原片。
+· 在「更多 → 校对当前句」修改字幕，点「应用」。在「更多 → 保存练习」保存双语字幕和位置，关掉应用后从视频页继续。点书签选取一个词，切到单词本复习。
+· YouTube 使用官方播放器。自带字幕、粘贴转录稿或导入自己的文件无需 Gemini。直接转写公开视频需要自己配置 Gemini API 密钥，可能产生费用。
+
+应用不包含模型权重、配对凭据或 API 密钥。开发与真机安装说明位于仓库 apps/ios/README.zh-CN.md。

@@ -1,0 +1,58 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$PWD"
+project="$root/apps/ios/Patter.xcodeproj"
+build="$root/.build/patter-ios"
+command=${1:-build}
+if [[ $# -gt 0 ]]; then shift; fi
+action=build
+case "$command" in
+    test) action=test ;;
+    run|prepare|device|build) ;;
+    *) echo "Usage: scripts/ios [prepare | build | device | run | test] [xcodebuild flags]" >&2; exit 2 ;;
+esac
+scripts/prepare-ios-runtime
+xcodegen generate --spec apps/ios/project.yml
+pins="$project/project.xcworkspace/xcshareddata/swiftpm"
+mkdir -p "$pins"
+cp packages/MLXRuntime/Package.resolved "$pins/Package.resolved"
+if [[ "$command" == prepare ]]; then exit; fi
+configuration=${CONFIGURATION:-Debug}
+device=${PATTER_SIMULATOR:-}
+sdk=iphonesimulator
+defaults=()
+if [[ "$command" == device ]]; then
+    sdk=iphoneos
+    destination='generic/platform=iOS'
+elif [[ "$command" == test || "$command" == run || -n "$device" ]]; then
+    if [[ -z "$device" && "$command" == test ]]; then
+        # The tests open settings and exercise a real review schedule. Leave
+        # existing simulators and their Keychain, words and pairings alone.
+        device=$(scripts/ios-simulator create)
+        cleanup_test_device() {
+            xcrun simctl shutdown "$device" >/dev/null 2>&1 || true
+            xcrun simctl delete "$device"
+        }
+        trap cleanup_test_device EXIT
+        xcrun simctl bootstatus "$device" -b
+    elif [[ -z "$device" ]]; then
+        device=$(scripts/ios-simulator select)
+    fi
+    destination="platform=iOS Simulator,id=$device"
+else
+    destination='generic/platform=iOS Simulator'
+    defaults+=("ARCHS=$(uname -m)")
+fi
+# Share the pinned SwiftPM checkouts with the macOS MLX build, but not DerivedData.
+xcodebuild -project "$project" -scheme Patter -configuration "$configuration" \
+    -destination "$destination" -derivedDataPath "$build/Xcode" \
+    -clonedSourcePackagesDirPath "$root/packages/MLXRuntime/.build" \
+    -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
+    -skipMacroValidation COMPILER_INDEX_STORE_ENABLE=NO \
+    ${defaults[@]+"${defaults[@]}"} ${PATTER_BUILD_FLAGS:-} "$@" "$action"
+if [[ "$command" == run ]]; then
+    xcrun simctl bootstatus "$device" -b
+    xcrun simctl install "$device" "$build/Xcode/Build/Products/$configuration-$sdk/Patter.app"
+    xcrun simctl launch --terminate-running-process "$device" app.patter.ios
+fi

@@ -10,3 +10,5 @@ DerivedData/
 __pycache__/
 *.pyc
 *.profraw
+
+/apps/ios/Patter.xcodeproj/

@@ -3,10 +3,10 @@ import AppKit
 import SwiftUI
 
 @MainActor
-private func png(_ view: some View, size: CGSize, scale: CGFloat = 1) throws -> Data {
+private func png(_ view: some View, size: CGSize, scale: CGFloat = 1, opaque: Bool = false) throws -> Data {
     let renderer = ImageRenderer(content: view.frame(width: size.width, height: size.height))
     renderer.scale = scale
-    renderer.isOpaque = false
+    renderer.isOpaque = opaque
     guard let image = renderer.cgImage,
           let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
         throw NSError(domain: "render-icon", code: 1)
@@ -144,6 +144,50 @@ enum RenderIcon {
     @MainActor static func main() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let args = Array(CommandLine.arguments.dropFirst())
+        if args == ["--ios"] {
+            // iOS supplies the outer mask and the dark appearance's background.
+            let brand = PatterBrand.regular
+            let assets = root.appending(path: "apps/ios/Resources/Patter.xcassets")
+            let directory = assets.appending(path: "AppIcon.appiconset")
+            let size = CGSize(width: 1024, height: 1024)
+            for variant in ["Patter", "PatterDark", "PatterTinted"] {
+                let tile = ZStack {
+                    if variant == "PatterTinted" {
+                        Color.black
+                        Path(brand.first).fill(.white)
+                        Path(brand.second).fill(LinearGradient(colors: [Color(white: 0.88), Color(white: 0.68)],
+                                                                startPoint: .top, endPoint: .bottom))
+                    } else {
+                        if variant == "Patter" {
+                            LinearGradient(colors: [.white, Color(red: 0.96, green: 0.995, blue: 0.99),
+                                                    Color(red: 0.85, green: 0.94, blue: 0.94)],
+                                           startPoint: .top, endPoint: .bottom)
+                        }
+                        Path(brand.first).fill(PatterBrand.palette.firstQuote)
+                        Path(brand.second).fill(PatterBrand.palette.secondQuote)
+                    }
+                }.frame(width: size.width, height: size.height).scaleEffect(1.06)
+                try png(tile, size: size, opaque: variant != "PatterDark")
+                    .write(to: directory.appending(path: variant + ".png"))
+            }
+            // The launch screen shows the same fixed wordmark and tint as
+            // Translate. The system renders it before SwiftUI is running.
+            for dark in [false, true] {
+                let suffix = dark ? "Dark.png" : ".png"
+                let titleSize = CGSize(width: 120, height: 32)
+                let title = BrandTitle(font: .system(size: 22, weight: .bold, design: .rounded))
+                    .foregroundStyle(dark ? Color.white : Color.black)
+                    .frame(width: titleSize.width, height: titleSize.height, alignment: .leading)
+                try png(title, size: titleSize, scale: 3)
+                    .write(to: assets.appending(path: "LaunchTitle.imageset/LaunchTitle" + suffix))
+                let color = dark ? Color(red: 0.075, green: 0.522, blue: 0.408) : PatterBrand.palette.ink
+                let tint = LinearGradient(colors: [color.opacity(dark ? 0.14 : 0.075), .clear],
+                                          startPoint: .top, endPoint: .init(x: 0.5, y: 0.58))
+                try png(tint, size: CGSize(width: 4, height: 512))
+                    .write(to: assets.appending(path: "LaunchTint.imageset/LaunchTint" + suffix))
+            }
+            return
+        }
         if args.count == 2, args[0] == "--sheet" {
             let directory = URL(fileURLWithPath: args[1])
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -163,7 +207,7 @@ enum RenderIcon {
             return
         }
         guard args.isEmpty || (args.count == 2 && args[0] == "--iconset") else {
-            throw NSError(domain: "Usage: scripts/render-icon [--sheet DIR | --iconset DIR]", code: 2)
+            throw NSError(domain: "Usage: scripts/render-icon [--ios | --sheet DIR | --iconset DIR]", code: 2)
         }
         let resources = root.appending(path: "apps/macos/Resources/Assets")
         try icon(pixels: 1024).write(to: resources.appending(path: "Patter.png"), options: .atomic)

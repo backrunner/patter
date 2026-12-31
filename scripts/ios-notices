@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Collect license texts from the exact pinned Swift packages used by Xcode."""
+from pathlib import Path
+import json
+import os
+import sys
+
+source = Path(os.environ["SRCROOT"])
+runtime = source.parent.parent / "packages" / "MLXRuntime"
+pins = json.loads((runtime / "Package.resolved").read_text())["pins"]
+# A project opened in Xcode has its own package directory. scripts/ios uses
+# the runtime's package directory to share large MLX checkouts with macOS.
+roots = [Path(os.environ["BUILD_DIR"]).parent.parent / "SourcePackages" / "checkouts",
+         runtime / ".build" / "checkouts"]
+output = Path(os.environ["SCRIPT_OUTPUT_FILE_0"])
+sections = []
+for pin in sorted(pins, key=lambda p: p["identity"]):
+    name = pin["identity"]
+    choices = (folder for root in roots if root.exists() for folder in root.iterdir()
+               if folder.name.lower() == name.lower())
+    folder = next(choices, None)
+    if folder is None:
+        sys.exit(f"error: Missing checkout for {name}")
+    files = [folder / item for item in ("LICENSE", "LICENSE.txt", "LICENSE.md", "NOTICE", "NOTICE.txt")]
+    if name == "mlx-swift":
+        files.extend(sorted((folder / "Source" / "Cmlx").glob("*/LICENSE*")))
+    texts = [f"{path.relative_to(folder)}\n\n{path.read_text().strip()}" for path in files if path.is_file()]
+    if not texts:
+        sys.exit(f"error: Missing license for {name}")
+    sections.append("\n\n".join([name, pin["location"], pin["state"]["revision"]] + texts))
+content = ("\n\n" + "─" * 32 + "\n\n").join(sections) + "\n"
+if not output.exists() or output.read_text() != content:
+    output.parent.mkdir(exist_ok=True, parents=True)
+    output.write_text(content)

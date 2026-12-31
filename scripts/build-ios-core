@@ -1,0 +1,25 @@
+#!/bin/bash
+# Called by Xcode. Keep the Rust deployment target, SDK and architecture in sync.
+set -euo pipefail
+cd "$SRCROOT/../.."
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+if command -v rustup >/dev/null; then
+    export PATH="$(dirname "$(rustup which cargo)"):$PATH"
+fi
+export IPHONEOS_DEPLOYMENT_TARGET
+profile=debug
+flags=()
+if [[ $CONFIGURATION == Release ]]; then profile=release; flags+=(--release); fi
+libs=()
+for arch in $ARCHS; do
+    case "$PLATFORM_NAME:$arch" in
+        iphoneos:arm64) target=aarch64-apple-ios ;;
+        iphonesimulator:arm64) target=aarch64-apple-ios-sim ;;
+        iphonesimulator:x86_64) target=x86_64-apple-ios ;;
+        *) echo "error: unsupported Rust target $PLATFORM_NAME:$arch"; exit 1 ;;
+    esac
+    cargo build -p patter-core --target "$target" --locked --target-dir "$OBJROOT/Rust" ${flags[@]+"${flags[@]}"}
+    libs+=("$OBJROOT/Rust/$target/$profile/libpatter_core.a")
+done
+mkdir -p "$BUILT_PRODUCTS_DIR"
+xcrun lipo -create "${libs[@]}" -output "$BUILT_PRODUCTS_DIR/libpatter_core.a"
